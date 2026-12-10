@@ -2528,6 +2528,7 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'sr-toast', 'data-level': notice.level ?? 'info', role: notice.level === 'error' ? 'alert' : 'status' },
         notice.title ? h('span', { className: 'sr-toast-title' }, notice.title) : null,
         notice.text ? h('span', { className: 'sr-toast-detail' }, notice.text) : null,
+        notice.detail ? h('span', { className: 'sr-toast-detail' }, notice.detail) : null,
         error !== null ? h('span', { className: 'sr-toast-detail' }, `${errorText(error, t)} (${error.code})`) : null)
     }
 
@@ -2841,7 +2842,10 @@ window.__ModuleLoader__.load({
         title,
         disabled: disabled === true,
         'aria-invalid': error ? 'true' : 'false',
-        'aria-describedby': `${id}-hint`,
+        // The `-hint` line only exists for an error: `Field` is given no
+        // `hint` for the text inputs (the tooltip carries it), so the
+        // reference would dangle without one.
+        ...(error ? { 'aria-describedby': `${id}-hint` } : {}),
         onChange: event => onChange(event?.target?.value ?? ''),
         ...(typeof onKeyDown === 'function' ? { onKeyDown } : {}),
       })
@@ -4024,7 +4028,7 @@ window.__ModuleLoader__.load({
         if (issues.length > 0) {
           // Nothing is sent: the inline errors already name every field.
           setSaveStatus('error')
-          setSaveResult({ level: 'error', title: t('save.invalid'), detail: t('save.invalidDetail', { n: formatInt(issues.length, locale) }) })
+          setSaveResult({ level: 'error', title: t('save.invalid', { n: formatInt(issues.length, locale) }), detail: t('save.invalidDetail', { n: formatInt(issues.length, locale) }) })
           return
         }
         inFlight.current.save = true

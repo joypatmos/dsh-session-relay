@@ -1,0 +1,1745 @@
+/**
+ * Client side (docs/PLAN.md §12, §16 `client.test.mjs`).
+ *
+ * In the browser the shell's module loader runs `client.js` through
+ * `window.__ModuleLoader__.load({ id, factory })` and hands the factory its
+ * module table (`require('react')`). Here the same source is run in a fresh
+ * V8 context with:
+ *
+ * - a `window` / `document` stub whose `<head>` records style tags, whose
+ *   elements record clicks / focus / attachment, and which counts event
+ *   listeners;
+ * - a small React stand-in: `createElement` plus dependency-aware
+ *   `useState` / `useEffect` / `useMemo` / `useCallback` / `useRef`, so the
+ *   panel goes through real "load → render → effect → re-render" passes
+ *   and its effect cleanups can be counted;
+ * - fake timers, so the auto-refresh interval and the toast / copy / download
+ *   timeouts can be inspected and fired deterministically;
+ * - a `fetch` that forwards every call to the **real** router of
+ *   `src/http.js` (same-origin guard, route table, JSON and error handling)
+ *   over fake `req` / `res` objects with stubbed host dependencies. A route
+ *   the client invents is a real 404 here, and a refused write is the real
+ *   `{ error: { code, message, details } }` body.
+ *
+ * The element tree of every tab is expanded (function components are
+ * called, refs are attached) and must not throw; the locale dictionaries
+ * must be complete in both languages; the stylesheet may only use the
+ * host theme tokens; and every resource the plugin registers through
+ * `ctx.effect` must be gone after disposal.
+ *
+ * Run: node --test test/client.test.mjs
+ */
+
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { describe, it } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import vm from 'node:vm'
+
+import { HttpError, PREFIX, createRouter } from '../src/http.js'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const root = resolve(here, '..')
+const CLIENT_SOURCE = readFileSync(join(root, 'client.js'), 'utf8')
+const readJson = name => JSON.parse(readFileSync(join(root, 'locale', name), 'utf8'))
+
+/** Loopback origin of the fake web server (the guard refuses writes elsewhere). */
+const ORIGIN = 'http://127.0.0.1:54216'
+const PLUGIN_ID = 'dsh-session-relay'
+const NS = 'plugin.sessionRelay'
+const PANEL_ID = 'session-relay'
+const VERSION = '0.2.0'
+/** A fixed "now": 2026-12-10 12:00:00 local time. */
+const NOW = new Date(2026, 11, 10, 12, 0, 0).getTime()
+const MINUTE = 60_000
+const HOUR =  3_600_000
+const DAY = 86_400_000
+
+const immediate = () => new Promise(resolvePromise => setImmediate(resolvePromise))
+const clone = value => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)))
+const sameDeps = (left, right) => left === right || (
+  Array.isArray(left) && Array.isArray(right) && left.length === right.length && left.every((item, index) => Object.is(item, right[index]))
+)
+
+// ---------------------------------------------------------------------------
+// Fixtures (shapes of index.js `stateView` / `statsView` / `handoffView` and
+// src/stats.js events; every path and id is a placeholder)
+// ---------------------------------------------------------------------------
+
+function defaultConfig() {
+  return {
+    enabled: true,
+    workspaces: [
+      { id: 'legacy-project', match: 'project-id', projectId: 'demo-project', label: 'Demo project' },
+      { id: 'ws-demo-path', match: 'path', path: '/workspace/demo', label: 'Demo path' },
+    ],
+    thresholdTokens: 450_000,
+    softThresholdTokens: 430_000,
+    emergencyThresholdTokens: 480_000,
+    injectOnThreshold: true,
+    autoFullAccess: true,
+    autoFailover: true,
+    maxFailovers: 2,
+    excludeSubagents: true,
+    reviewers: {
+      strategy: 'first-available',
+      effort: 'high',
+      candidates: [
+        { id: 'kimi-a/k3.1-pro', provider: 'kimi-a', model: 'k3.1-pro', label: 'Kimi A · K3.1 Pro', enabled: true },
+        { id: 'kimi-b/k3.1-pro', provider: 'kimi-b', model: 'k3.1-pro', label: 'Kimi B · K3.1 Pro', enabled: true },
+        { id: 'kimi-c/k3.1-pro', provider: 'kimi-c', model: 'k3.1-pro', label: 'Kimi C · K3.1 Pro', enabled: false },
+      ],
+    },
+    policy: { policyPath: 'docs/SESSION_RELAY_POLICY_demo.md', bootstrapMarker: '[DSH-RELAY-BOOTSTRAP]', approvalSuffix: '.approval.json' },
+    stats: { retentionDays: 180, maxSessions: 2_000, rescanMinutes: 5, autoBackfill: true },
+    ui: { refreshMs: 15_000 },
+  }
+}
+
+const SESSION_ALPHA = 'sess-00000000-aaaa-4000-8000-000000000001'
+const SESSION_GAMMA = 'sess-00000000-cccc-4000-8000-000000000003'
+
+const sessionRows = [
+  {
+    id: SESSION_ALPHA, cwd: '/workspace/demo/packages/app', workspaceId: 'ws-demo-path',
+    firstSeen: NOW - 2 * HOUR, lastSeen: NOW - 5 * MINUTE, activeMs: 95 * MINUTE, wallMs: 115 * MINUTE,
+    pressurePeak: 452_300, relayDue: 1, failovers: 1, bootstrap: true, bootstrapKind: 'granted',
+  },
+  {
+    id: 'sess-00000000-bbbb-4000-8000-000000000002', cwd: '/workspace/other', workspaceId: 'legacy-project',
+    firstSeen: NOW - 2 * DAY, lastSeen: NOW - DAY, activeMs: 30 * MINUTE, wallMs: DAY,
+    pressurePeak: 0, relayDue: 0, failovers: 0, bootstrap: false, bootstrapKind: 'seen',
+  },
+]
+
+const SHA_A = 'a1b2c3d4e5f6'.repeat(5) + 'a1b2c3d4'
+const SHA_C = 'c3d4e5f6a7b8'.repeat(5) + 'c3d4e5f6'
+
+/** Newest first, as `stats.recent()` returns them. */
+const events = [
+  { v: 1, id: 'evt-6', at: NOW - MINUTE, kind: 'reviewer_pick', sessionId: SESSION_ALPHA, provider: 'kimi-a', model: 'k3.1-pro', strategy: 'first-available' },
+  { v: 1, id: 'evt-5', at: NOW - 2 * MINUTE, kind: 'failover', sessionId: SESSION_ALPHA, from: 'A', to: { provider: 'ollama-b' }, code: 'route_error', origin: 'live' },
+  {
+    v: 1, id: 'evt-4', at: NOW - 3 * MINUTE, kind: 'relay_due', sessionId: SESSION_ALPHA, cwd: '/workspace/demo', workspaceId: 'ws-demo-path',
+    pressureTokens: 455_000, thresholdTokens: 450_000, soft: 430_000, emergency: 480_000, model: 'demo-model', provider: 'demo', meta: {}, origin: 'live',
+  },
+  {
+    v: 1, id: 'evt-3', at: NOW - 4 * MINUTE, kind: 'relay_due', sessionId: SESSION_ALPHA, cwd: '/workspace/other', workspaceId: 'legacy-project',
+    pressureTokens: 481_000, thresholdTokens: 450_000, soft: 430_000, emergency: 480_000, model: 'demo-model', provider: 'demo', meta: {}, origin: 'backfill',
+  },
+  { v: 1, id: 'evt-2', at: NOW - 5 * MINUTE, kind: 'bootstrap_grant', sessionId: SESSION_ALPHA, handoff: 'docs/relay/HANDOFF_demo-01.md', reviewer: 'kimi-a/k3.1-pro', verdict: 'READY' },
+  { v: 1, id: 'evt-1', at: NOW - 6 * MINUTE, kind: 'bootstrap_seen', sessionId: SESSION_ALPHA },
+  { v: 1, id: 'evt-0', at: NOW - 7 * MINUTE, kind: 'handoff_seen', sessionId: SESSION_ALPHA, handoff: 'docs/relay/HANDOFF_demo-02.md' },
+]
+
+const handoffRows = [
+  {
+    id: 'ho-1', workspaceId: 'ws-demo-path', file: 'docs/relay/HANDOFF_demo-01.md', name: 'HANDOFF_demo-01.md', relayStatus: 'CONTINUE',
+    oldSession: 'sess-old-0001', sha256: SHA_A, shaPartial: false, size: 2_048, mtimeMs: NOW - DAY, at: NOW - DAY + HOUR, approvedAt: NOW - DAY + HOUR,
+    approval: { reviewer: 'kimi-a/k3.1-pro', verdict: 'READY', handoff_sha256: SHA_A, relay_id: 'demo-01', approved_at: new Date(NOW - DAY + HOUR).toISOString(), matchesFile: true },
+  },
+  {
+    id: 'ho-2', workspaceId: 'legacy-project', file: 'docs/evidence/round-2/HANDOFF_demo-02.md', name: 'HANDOFF_demo-02.md', relayStatus: 'BLOCKED',
+    oldSession: null, sha256: SHA_C, shaPartial: true, size: 70_000, mtimeMs: NOW - 2 * DAY, at: NOW - 2 * DAY, approvedAt: null, approval: null,
+  },
+  {
+    id: 'ho-3', workspaceId: 'ws-demo-path', file: 'docs/relay/HANDOFF_demo-03.md', name: 'HANDOFF_demo-03.md', relayStatus: null,
+    oldSession: null, sha256: SHA_C, shaPartial: false, size: 512, mtimeMs: NOW - 3 * DAY, at: NOW - 3 * DAY, approvedAt: null,
+    approval: { reviewer: 'kimi-b/k3.1-pro', verdict: 'NEEDS_WORK', handoff_sha256: SHA_A, relay_id: 'demo-03', approved_at: null, matchesFile: false },
+  },
+]
+
+/** `/state.reviewers.candidates` after a catalog read (src/reviewers.js `describe`). */
+const reviewerCatalog = [
+  { id: 'kimi-a/k3.1-pro', provider: 'kimi-a', model: 'k3.1-pro', label: 'Kimi A · K3.1 Pro', enabled: true, catalogAvailable: true, catalogState: 'listed', efforts: ['low', 'high'], effortSupported: true },
+  { id: 'kimi-b/k3.1-pro', provider: 'kimi-b', model: 'k3.1-pro', label: 'Kimi B · K3.1 Pro', enabled: true, catalogAvailable: false, catalogState: 'model-missing', efforts: null, effortSupported: null },
+  { id: 'kimi-c/k3.1-pro', provider: 'kimi-c', model: 'k3.1-pro', label: 'Kimi C · K3.1 Pro', enabled: false, catalogAvailable: null, catalogState: 'not-probed', efforts: null, effortSupported: null },
+]
+
+function statsPayload(range = '7d') {
+  return {
+    ok: true,
+    range,
+    generatedAt: NOW,
+    totals: {
+      monitoredSessions: 3, activeSessions: 1, relayDue: 2, handoffs: 1, failovers: 1, reviewerPicks: 1,
+      avgActiveMs: 62.5 * MINUTE, totalActiveMs: 187.5 * MINUTE, peakPressure: 481_000,
+    },
+    byDay: [
+      { date: '2026-12-08', relayDue: 0, handoffs: 0, failovers: 0, activeSessions: 1 },
+      { date: '2026-12-09', relayDue: 1, handoffs: 1, failovers: 0, activeSessions: 1 },
+      { date: '2026-12-10', relayDue: 1, handoffs: 0, failovers: 1, activeSessions: 1 },
+    ],
+    byWorkspace: [
+      { workspaceId: 'ws-demo-path', label: 'Demo path', sessions: 1, relayDue: 2, handoffs: 1 },
+      { workspaceId: 'legacy-project', label: 'Demo project', sessions: 1, relayDue: 0, handoffs: 0 },
+      // A label a spreadsheet would run as a formula: the CSV export must quote it.
+      { workspaceId: 'ws-formula', label: '=1+1', sessions: 1, relayDue: 0, handoffs: 0 },
+    ],
+    byReviewer: [{ provider: 'kimi-a', model: 'k3.1-pro', picks: 1, handoffs: 1 }],
+    sessions: [
+      sessionRows[0],
+      sessionRows[1],
+      // A cwd with a comma and a quote: the CSV cell must be quoted and the quote doubled.
+      { ...sessionRows[0], id: SESSION_GAMMA, cwd: '/workspace/demo, "v2"', workspaceId: 'ws-formula', relayDue: 0, failovers: 0, bootstrap: false, bootstrapKind: null },
+    ],
+  }
+}
+
+// ---------------------------------------------------------------------------
+// document / timers / React stubs
+// ---------------------------------------------------------------------------
+
+function createDocument() {
+  const listeners = new Map()
+  const removed = []
+  const clicks = []
+  const focused = []
+  const add = (type, listener) => {
+    if (!listeners.has(type)) listeners.set(type, new Set())
+    listeners.get(type).add(listener)
+  }
+  const remove = (type, listener) => listeners.get(type)?.delete(listener)
+  const make = (tagName) => {
+    const element = {
+      tagName: String(tagName).toUpperCase(),
+      attributes: {},
+      children: [],
+      parent: null,
+      textContent: '',
+      style: {},
+      setAttribute(name, value) { this.attributes[name] = String(value) },
+      getAttribute(name) { return Object.hasOwn(this.attributes, name) ? this.attributes[name] : null },
+      appendChild(child) {
+        if (child.parent !== null) child.parent.removeChild(child)
+        child.parent = this
+        this.children.push(child)
+        return child
+      },
+      removeChild(child) {
+        const index = this.children.indexOf(child)
+        if (index !== -1) this.children.splice(index, 1)
+        child.parent = null
+        return child
+      },
+      remove() {
+        if (this.parent !== null) this.parent.removeChild(this)
+        removed.push(this)
+      },
+      click() { clicks.push(this) },
+      focus() { document.activeElement = this; focused.push(this) },
+      querySelector() { return null },
+      querySelectorAll() { return [] },
+      contains() { return false },
+    }
+    return element
+  }
+  const head = make('head')
+  const document = {
+    hidden: false,
+    activeElement: null,
+    head,
+    body: make('body'),
+    createElement: make,
+    /** The one selector the client uses: `style[data-plugin="…"]`. */
+    querySelector(selector) {
+      const match = /^([a-z]+)\[([\w-]+)="([^"]*)"\]$/.exec(selector)
+      if (match === null) return null
+      return head.children.find(node => node.tagName === match[1].toUpperCase() && node.attributes[match[2]] === match[3]) ?? null
+    },
+    addEventListener: add,
+    removeEventListener: remove,
+    listenerCount: type => listeners.get(type)?.size ?? 0,
+    removed,
+    clicks,
+    focused,
+  }
+  return document
+}
+
+/** Timers that never fire on their own: the test fires them and counts clears. */
+function createTimers() {
+  let seq = 1
+  const intervals = new Map()
+  const timeouts = new Map()
+  const counts = { setInterval: 0, clearInterval: 0, setTimeout: 0, clearTimeout: 0, liveClearInterval: 0, liveClearTimeout: 0 }
+  const handle = id => ({ id, unref() { return this }, ref() { return this } })
+  return {
+    counts,
+    setInterval(fn, ms) {
+      const id = seq++
+      counts.setInterval += 1
+      intervals.set(id, { fn, ms })
+      return handle(id)
+    },
+    clearInterval(timer) {
+      counts.clearInterval += 1
+      if (intervals.delete(timer?.id)) counts.liveClearInterval += 1
+    },
+    setTimeout(fn, ms) {
+      const id = seq++
+      counts.setTimeout += 1
+      timeouts.set(id, { fn, ms })
+      return handle(id)
+    },
+    clearTimeout(timer) {
+      counts.clearTimeout += 1
+      if (timeouts.delete(timer?.id)) counts.liveClearTimeout += 1
+    },
+    intervals: () => [...intervals.values()],
+    timeouts: () => [...timeouts.values()],
+    /** Fire every live interval once, as the browser would on its tick. */
+    tick() { for (const entry of [...intervals.values()]) entry.fn() },
+    /** Run and drop every pending timeout. */
+    fireTimeouts() {
+      const due = [...timeouts.values()]
+      timeouts.clear()
+      for (const entry of due) entry.fn()
+    },
+  }
+}
+
+/**
+ * React stand-in. One `mount()` is one component instance; hooks are
+ * dependency-aware like React's, effects run after the render and their
+ * cleanups before a re-run and on unmount.
+ */
+function createReact() {
+  let current = null
+  const renderer = () => {
+    if (current === null) throw new Error('React stub: hook called outside of a render')
+    return current
+  }
+  const React = {
+    Fragment: Symbol('Fragment'),
+    createElement(type, config, ...children) {
+      const props = {}
+      let ref = null
+      if (config !== null && config !== undefined) {
+        for (const name of Object.keys(config)) {
+          if (name === 'key' || name === '__source' || name === '__self') continue
+          if (name === 'ref') { ref = config[name]; continue }
+          props[name] = config[name]
+        }
+      }
+      if (children.length > 0) props.children = children.length === 1 ? children[0] : children
+      return { $$typeof: Symbol.for('react.element'), type, props, ref }
+    },
+    useState: init => renderer().useState(init),
+    useEffect: (effect, deps) => renderer().useEffect(effect, deps),
+    useMemo: (factory, deps) => renderer().useMemo(factory, deps),
+    useCallback: (fn, deps) => renderer().useCallback(fn, deps),
+    useRef: init => renderer().useRef(init),
+  }
+  const NEVER = Symbol('never')
+
+  function mount(Component, props) {
+    const slots = []
+    const pending = []
+    const self = {
+      Component,
+      props,
+      tree: null,
+      dirty: true,
+      renders: 0,
+      cursor: 0,
+      slot(index) {
+        while (slots.length <= index) slots.push({})
+        return slots[index]
+      },
+      useState(init) {
+        const slot = self.slot(self.cursor++)
+        if (!('state' in slot)) slot.state = typeof init === 'function' ? init() : init
+        return [slot.state, (next) => {
+          const value = typeof next === 'function' ? next(slot.state) : next
+          if (Object.is(value, slot.state)) return
+          slot.state = value
+          self.dirty = true
+        }]
+      },
+      useRef(init) {
+        const slot = self.slot(self.cursor++)
+        if (!('ref' in slot)) slot.ref = { current: init }
+        return slot.ref
+      },
+      useMemo(factory, deps) {
+        const slot = self.slot(self.cursor++)
+        if (!('value' in slot) || !sameDeps(slot.deps, deps)) { slot.value = factory(); slot.deps = deps }
+        return slot.value
+      },
+      useCallback(fn, deps) {
+        const slot = self.slot(self.cursor++)
+        if (!('value' in slot) || !sameDeps(slot.deps, deps)) { slot.value = fn; slot.deps = deps }
+        return slot.value
+      },
+      useEffect(effect, deps) {
+        const slot = self.slot(self.cursor++)
+        if (!('deps' in slot)) slot.deps = NEVER
+        if (deps === undefined || !sameDeps(slot.deps, deps)) {
+          slot.deps = deps
+          slot.run = effect
+          pending.push(slot)
+        }
+      },
+      render(nextProps) {
+        if (nextProps !== undefined) self.props = nextProps
+        let passes = 0
+        do {
+          self.dirty = false
+          self.cursor = 0
+          current = self
+          try {
+            self.tree = self.Component(self.props)
+          } finally {
+            current = null
+          }
+          self.renders += 1
+          self.flushEffects()
+          passes += 1
+          if (passes > 50) throw new Error('React stub: the render did not settle after 50 passes')
+        } while (self.dirty)
+        return self.tree
+      },
+      flushEffects() {
+        const due = pending.splice(0)
+        for (const slot of due) {
+          if (typeof slot.cleanup === 'function') { slot.cleanup(); slot.cleanup = null }
+        }
+        for (const slot of due) {
+          const cleanup = slot.run()
+          slot.cleanup = typeof cleanup === 'function' ? cleanup : null
+        }
+      },
+      unmount() {
+        for (const slot of slots) {
+          if (typeof slot.cleanup === 'function') { slot.cleanup(); slot.cleanup = null }
+        }
+      },
+    }
+    return self
+  }
+
+  return { React, mount }
+}
+
+// ---------------------------------------------------------------------------
+// Element tree helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * Call every function component of the tree, attach refs to element stubs
+ * and flatten the children, so the result only holds host elements and text.
+ * A component that throws is recorded (and its subtree dropped), never
+ * swallowed silently.
+ */
+function expand(node, world, out = { errors: [] }) {
+  if (node === null || node === undefined || typeof node === 'boolean') return null
+  if (Array.isArray(node)) {
+    const list = []
+    for (const child of node) {
+      // `createElement(..., children)` nests a mapped list one level deep.
+      const expanded = expand(child, world, out)
+      if (expanded === null) continue
+      if (Array.isArray(expanded)) list.push(...expanded)
+      else list.push(expanded)
+    }
+    return list
+  }
+  if (typeof node !== 'object') return node
+  if (typeof node.type === 'function') {
+    let rendered
+    try {
+      rendered = node.type(node.props)
+    } catch (error) {
+      out.errors.push(`${node.type.name || 'anonymous'}: ${error?.stack ?? error}`)
+      return null
+    }
+    return expand(rendered, world, out)
+  }
+  const element = world.document.createElement(node.type)
+  try {
+    if (typeof node.ref === 'function') node.ref(element)
+    else if (node.ref !== null && node.ref !== undefined && typeof node.ref === 'object') node.ref.current = element
+  } catch (error) {
+    out.errors.push(`ref(${node.type}): ${error?.stack ?? error}`)
+  }
+  const children = expand(node.props.children, world, out)
+  return { ...node, element, children: children === null ? [] : (Array.isArray(children) ? children : [children]) }
+}
+
+function findAll(node, predicate, found = []) {
+  if (node === null || node === undefined) return found
+  if (Array.isArray(node)) {
+    for (const child of node) findAll(child, predicate, found)
+    return found
+  }
+  if (typeof node !== 'object') return found
+  if (predicate(node)) found.push(node)
+  findAll(node.children, predicate, found)
+  return found
+}
+
+const findOne = (node, predicate) => findAll(node, predicate)[0] ?? null
+const hasClass = (node, name) => typeof node.props?.className === 'string' && node.props.className.split(/\s+/).includes(name)
+const byId = (node, id) => findOne(node, item => item.props?.id === id)
+const byClass = (node, name) => findAll(node, item => hasClass(item, name))
+const byType = (node, type) => findAll(node, item => item.type === type)
+const byProp = (node, name, value) => findAll(node, item => item.props?.[name] === value)
+function texts(node, out = []) {
+  if (node === null || node === undefined || typeof node === 'boolean') return out
+  if (Array.isArray(node)) {
+    for (const child of node) texts(child, out)
+    return out
+  }
+  if (typeof node !== 'object') {
+    out.push(String(node))
+    return out
+  }
+  texts(node.children, out)
+  return out
+}
+/** Text content without separators (what a user reads on a button). */
+const text = node => texts(node).join('')
+/** Every text, separated (what `includes` checks look at). */
+const flatText = node => texts(node).join(' ')
+const button = (node, label) => findOne(node, item => item.type === 'button' && text(item) === label)
+const buttons = (node, label) => findAll(node, item => item.type === 'button' && text(item) === label)
+
+/** DOM-like events for the handlers of the tree. */
+const event = () => ({ preventDefault() {}, stopPropagation() {} })
+const click = (node) => { node?.props?.onClick?.(event()) }
+const change = (node, value) => { node?.props?.onChange?.({ target: { value, checked: value === true } }) }
+const key = (node, name, extra = {}) => { node?.props?.onKeyDown?.({ key: name, preventDefault() {}, stopPropagation() {}, ...extra }) }
+
+// ---------------------------------------------------------------------------
+// The host: fake `fetch` over the real router, fake plugin context
+// ---------------------------------------------------------------------------
+
+const NATIVE = { mode: 'native', reason: 'schema+config-editor', schemaAvailable: true }
+
+/** Every fetch of every world of this file, for the route audit at the end. */
+const ALL = { calls: [], consoleErrors: [], hostLog: [] }
+
+function createBackend() {
+  const state = {
+    config: defaultConfig(),
+    calls: [],
+    pending: 0,
+    offline: false,
+    empty: false,
+    saveMode: 'ok',
+    backfillMode: 'ok',
+    log: [],
+  }
+  /** index.js `stateView()`; `empty` is a host that has not seen anything yet. */
+  function stateView() {
+    const cfg = state.config
+    if (state.empty) {
+      return {
+        ok: true, version: VERSION, uptimeMs: HOUR, generatedAt: NOW, enabled: cfg.enabled, persistence: NATIVE, config: clone(cfg),
+        thresholds: { soft: cfg.softThresholdTokens, hard: cfg.thresholdTokens, emergency: cfg.emergencyThresholdTokens },
+        warnings: [], workspace: { rules: cfg.workspaces.length, seen: [] },
+        reviewers: { strategy: cfg.reviewers.strategy, effort: cfg.reviewers.effort, candidates: [] },
+        kpi: { monitoredSessions: 0, activeSessions: 0, relayDue: 0, handoffs: 0, failovers: 0, reviewerPicks: 0, avgActiveMs: 0, totalActiveMs: 0, peakPressure: 0 },
+        recentSessions: [], recentEvents: [],
+        backfill: { running: false, lastRunAt: null, lastDurationMs: null, lastSummary: null, auto: false, rescanMinutes: 0, nextAutoAt: null },
+        handoffs: { total: 0, truncated: false, scannedAt: 0 }, schema: { available: true },
+      }
+    }
+    return {
+      ok: true,
+      version: VERSION,
+      uptimeMs: HOUR,
+      generatedAt: NOW,
+      enabled: cfg.enabled,
+      persistence: NATIVE,
+      config: clone(cfg),
+      thresholds: { soft: cfg.softThresholdTokens, hard: cfg.thresholdTokens, emergency: cfg.emergencyThresholdTokens },
+      warnings: [],
+      workspace: {
+        rules: cfg.workspaces.length,
+        seen: [
+          { cwd: '/workspace/demo/packages/app', workspaceId: 'ws-demo-path', label: 'Demo path', matched: true, lastSeen: NOW - 5 * MINUTE, sessions: 1 },
+          { cwd: '/workspace/unmatched', workspaceId: null, label: null, matched: false, lastSeen: NOW - DAY, sessions: 1 },
+        ],
+      },
+      reviewers: { strategy: cfg.reviewers.strategy, effort: cfg.reviewers.effort, candidates: clone(reviewerCatalog) },
+      kpi: { monitoredSessions: 2, activeSessions: 1, relayDue: 2, handoffs: 1, failovers: 1, reviewerPicks: 1, avgActiveMs: 62.5 * MINUTE, totalActiveMs: 125 * MINUTE, peakPressure: 481_000 },
+      recentSessions: clone(sessionRows),
+      recentEvents: clone(events),
+      backfill: {
+        running: false, lastRunAt: NOW - HOUR, lastDurationMs: 1_200,
+        lastSummary: { filesSeen: 3, filesScanned: 3, eventsImported: 12 },
+        auto: cfg.stats.autoBackfill, rescanMinutes: cfg.stats.rescanMinutes, nextAutoAt: NOW + 4 * MINUTE,
+      },
+      handoffs: { total: handoffRows.length, truncated: false, scannedAt: NOW - MINUTE },
+      schema: { available: true },
+    }
+  }
+
+  const deps = {
+    getOrigin: () => ORIGIN,
+    sensitive: () => [],
+    onError: (error) => { state.log.push(error); ALL.hostLog.push(error) },
+    health: () => ({ ok: true, version: VERSION, active: state.config.enabled, uptimeMs: 1 }),
+    version: () => ({ name: PLUGIN_ID, version: VERSION, repositoryUrl: `https://example.invalid/${PLUGIN_ID}` }),
+    state: stateView,
+    stats: query => statsPayload(query.get('range') ?? '7d'),
+    ledger: async (query) => {
+      const kind = query.get('kind')
+      const kinds = typeof kind === 'string' && kind !== '' ? new Set(kind.split(',').map(item => item.trim())) : null
+      return events.filter(entry => kinds === null || kinds.has(entry.kind))
+    },
+    config: () => ({ ok: true, config: clone(state.config), warnings: [], persistence: NATIVE }),
+    saveConfig: (body) => {
+      if (state.saveMode === 'invalid') {
+        throw new HttpError(400, 'invalid_config', 'thresholdTokens must stay below emergencyThresholdTokens', { thresholdTokens: 'the hard line must stay below the emergency line' })
+      }
+      if (state.saveMode === 'refused') throw new HttpError(409, 'config_edit_failed', 'A higher-priority profile layer owns this field', {})
+      // The host merges the candidate onto the stored configuration.
+      state.config = {
+        ...state.config,
+        ...clone(body),
+        reviewers: { ...state.config.reviewers, ...(body.reviewers ?? {}) },
+        stats: { ...state.config.stats, ...(body.stats ?? {}) },
+        ui: { ...state.config.ui, ...(body.ui ?? {}) },
+      }
+      return { ok: true, config: clone(state.config), warnings: [], persistence: NATIVE }
+    },
+    resetConfig: () => {
+      state.config = defaultConfig()
+      return { ok: true, config: clone(state.config), warnings: [], persistence: NATIVE }
+    },
+    probe: async () => ({ ok: true, probed: false, probedAt: NOW, strategy: state.config.reviewers.strategy, effort: state.config.reviewers.effort, candidates: clone(reviewerCatalog) }),
+    backfill: async () => {
+      if (state.backfillMode === 'busy') return { ok: false, started: false, reason: 'already-running', summary: null, backfill: { running: true } }
+      return { ok: true, started: true, reason: null, summary: { filesSeen: 4, filesScanned: 4, eventsImported: 12 }, backfill: { running: false } }
+    },
+    resetStats: () => ({ ok: true }),
+    handoffs: () => ({
+      ok: true, generatedAt: NOW, scannedAt: NOW - MINUTE, truncated: false, warnings: 0,
+      scanned: { roots: 1, dirs: 2, entries: 3 }, rows: clone(handoffRows),
+    }),
+  }
+  const handle = createRouter(deps)
+
+  /** A browser `fetch`: resolves relative URLs, rejects when offline, JSON in and out. */
+  async function fetch(url, init = {}) {
+    const target = new URL(String(url), ORIGIN)
+    const body = typeof init.body === 'string' ? JSON.parse(init.body) : undefined
+    const call = { method: init.method ?? 'GET', path: target.pathname, search: target.search, body, headers: init.headers ?? {}, init, status: 0 }
+    state.calls.push(call)
+    ALL.calls.push(call)
+    if (state.offline) throw new TypeError('fetch failed')
+    state.pending += 1
+    try {
+      // A browser adds the Origin header to a same-origin write (and to no read).
+      const headers = { host: target.host, 'sec-fetch-site': 'same-origin', ...(init.headers ?? {}), ...(body === undefined ? {} : { origin: ORIGIN }) }
+      const chunks = body === undefined ? [] : [Buffer.from(init.body)]
+      const req = {
+        method: call.method,
+        url: `${target.pathname}${target.search}`,
+        headers,
+        socket: { encrypted: false },
+        readable: true,
+        destroyed: false,
+        resume() {},
+        async *[Symbol.asyncIterator]() { for (const chunk of chunks) yield chunk },
+      }
+      const res = {
+        headersSent: false,
+        status: 200,
+        headers: {},
+        body: '',
+        writeHead(status, list) { this.status = status; this.headers = list; this.headersSent = true },
+        end(text) { this.body = text ?? '' },
+      }
+      await handle(req, res)
+      call.status = res.status
+      return { ok: res.status < 400, status: res.status, headers: res.headers, async json() { return JSON.parse(res.body) } }
+    } finally {
+      state.pending -= 1
+    }
+  }
+
+  return { state, fetch, calls: () => state.calls }
+}
+
+function interpolate(template, params) {
+  if (params === null || params === undefined) return template
+  return template.replace(/\{(\w+)\}/g, (match, name) => (Object.hasOwn(params, name) ? String(params[name]) : match))
+}
+
+/**
+ * The plugin context as the client shell hands it over: `effect`, `slots`
+ * (`inject` + `register`), `locale` (`register` / `bind` / `getSnapshot` /
+ * `subscribe`) and `get`. The bound `t` reads the active language on every
+ * call and records every key it could not resolve.
+ */
+function createHost({ language = 'zh', locale = true } = {}) {
+  const host = {
+    effects: [],
+    registrations: [],
+    localeRegistrations: [],
+    subscribers: new Set(),
+    missingKeys: [],
+    requestedKeys: new Set(),
+    language,
+    revision: 0,
+    ctx: null,
+  }
+  const translate = (ns, key, params) => {
+    host.requestedKeys.add(key)
+    for (const entry of host.localeRegistrations) {
+      if (entry.ns !== ns) continue
+      const table = entry.dicts[host.language] ?? entry.dicts.zh ?? entry.dicts.en
+      if (table !== null && table !== undefined && Object.hasOwn(table, key)) return interpolate(table[key], params)
+    }
+    host.missingKeys.push(key)
+    return key
+  }
+  let owner = null
+  host.ctx = {
+    effect(setup, label) {
+      const entry = { label, dispose: null, calls: 0 }
+      const dispose = setup()
+      entry.dispose = typeof dispose === 'function' ? dispose : null
+      host.effects.push(entry)
+      return () => host.disposeEffect(entry)
+    },
+    get: () => undefined,
+    slots: {
+      inject(slot, callback) {
+        const previous = owner
+        owner = slot
+        let dispose
+        try {
+          dispose = callback()
+        } finally {
+          owner = previous
+        }
+        return typeof dispose === 'function' ? dispose : () => {}
+      },
+      register(options, component) {
+        const entry = { slot: owner, options, component, removed: false }
+        host.registrations.push(entry)
+        return () => { entry.removed = true }
+      },
+    },
+  }
+  if (locale) {
+    host.ctx.locale = {
+      register(ns, dicts) {
+        host.localeRegistrations.push({ ns, dicts })
+        host.revision += 1
+        return () => {}
+      },
+      bind: ns => (key, params) => translate(ns, key, params),
+      // The real snapshot's active language is `active` (not `locale` / `id`).
+      getSnapshot: () => ({ active: host.language, locales: [{ id: 'zh' }, { id: 'en' }], revision: host.revision }),
+      subscribe(listener) {
+        host.subscribers.add(listener)
+        return () => host.subscribers.delete(listener)
+      },
+    }
+  }
+  host.setLanguage = (id) => {
+    host.language = id
+    host.revision += 1
+    for (const listener of [...host.subscribers]) listener()
+  }
+  host.registration = slot => host.registrations.find(entry => entry.slot === slot)
+  host.disposeEffect = (entry) => {
+    entry.calls += 1
+    if (entry.calls === 1 && entry.dispose !== null) entry.dispose()
+  }
+  host.disposeAll = () => { for (const entry of [...host.effects]) host.disposeEffect(entry) }
+  return host
+}
+
+// ---------------------------------------------------------------------------
+// The world: client.js in a fresh context, applied to a host
+// ---------------------------------------------------------------------------
+
+function createWorld(hostOptions) {
+  const document = createDocument()
+  const timers = createTimers()
+  const backend = createBackend()
+  const { React, mount } = createReact()
+  const consoleErrors = []
+  const clipboard = []
+  const objectUrls = new Map()
+  const revoked = []
+  let urlSeq = 0
+  class FakeURL extends URL {
+    static createObjectURL(blob) {
+      const url = `blob:nodedata:${++urlSeq}`
+      objectUrls.set(url, blob)
+      return url
+    }
+    static revokeObjectURL(url) {
+      revoked.push(url)
+      objectUrls.delete(url)
+    }
+  }
+  const quietConsole = {
+    error: (...args) => {
+      const line = args.map(item => String(item?.stack ?? item)).join(' ')
+      consoleErrors.push(line)
+      ALL.consoleErrors.push(line)
+    },
+    warn: () => {},
+    info: () => {},
+    log: () => {},
+  }
+  let loaded
+  const window = {
+    navigator: { language: 'zh-CN', clipboard: { writeText: async (value) => { clipboard.push(value) } } },
+    __ModuleLoader__: { load(definition) { loaded = definition } },
+  }
+  vm.runInNewContext(CLIENT_SOURCE, {
+    window,
+    document,
+    navigator: window.navigator,
+    fetch: backend.fetch,
+    console: quietConsole,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    setInterval: timers.setInterval,
+    clearInterval: timers.clearInterval,
+    URL: FakeURL,
+    Blob,
+  }, { filename: 'client.js' })
+
+  const world = {
+    document,
+    timers,
+    backend,
+    React,
+    consoleErrors,
+    clipboard,
+    objectUrls,
+    revoked,
+    window,
+    loaded,
+    host: null,
+    renderer: null,
+    require(name) {
+      if (name === 'react') return React
+      throw new Error(`unexpected module: ${name}`)
+    },
+    /** Run `apply` on a fresh host (a second call is a hot reload). */
+    start(options) {
+      const host = createHost(options)
+      world.exports.apply(host.ctx)
+      world.host = host
+      return host
+    },
+    /** Mount the `main` panel with the props the slot injects. */
+    panel() {
+      const main = world.host.registration('main')
+      world.renderer = mount(main.component, main.options.inject())
+      return world.renderer
+    },
+    /** Render, let the pending requests and state updates land, render again. */
+    async settle(rounds = 8) {
+      for (let round = 0; round < rounds; round += 1) {
+        world.renderer.render()
+        await immediate()
+        if (backend.state.pending === 0 && !world.renderer.dirty) break
+      }
+      return world.view()
+    },
+    /** The expanded element tree of the current render; a throwing component fails loudly. */
+    view() {
+      const out = { errors: [] }
+      const tree = expand(world.renderer.render(), world, out)
+      assert.deepEqual(out.errors, [], 'no component threw while rendering')
+      return tree
+    },
+  }
+  world.exports = loaded.factory(world.require)
+  world.start(hostOptions)
+  world.panel()
+  return world
+}
+
+/** Open a tab and wait for the data it loads. */
+async function openTab(world, id) {
+  click(byId(world.view(), `sr-tab-${id}`))
+  return world.settle()
+}
+
+/** The host is reachable again and accepts writes (a previous test may have left it offline). */
+function resetBackend(world) {
+  world.backend.state.offline = false
+  world.backend.state.saveMode = 'ok'
+}
+
+/** Open the settings tab on a pristine form (a previous test may have left a dirty draft). */
+async function openSettings(world) {
+  resetBackend(world)
+  let tree = await openTab(world, 'settings')
+  if (button(tree, '放弃更改')?.props.disabled === false) {
+    click(button(tree, '放弃更改'))
+    tree = await world.settle()
+  }
+  return tree
+}
+
+const posts = (world, path) => world.backend.calls().filter(call => call.method === 'POST' && call.path === `${PREFIX}${path}`)
+const gets = (world, path) => world.backend.calls().filter(call => call.method === 'GET' && call.path === `${PREFIX}${path}`)
+const saveButton = tree => button(tree, '保存')
+const statusText = tree => flatText(byClass(tree, 'sr-savebar-status')[0])
+const checkboxStates = tree => byType(tree, 'input').filter(node => node.props.type === 'checkbox').map(node => node.props.checked)
+const rangeInput = (tree, name) => byType(tree, 'input').find(node => node.props.type === 'range' && node.props.name === name)
+const tabpanelId = tree => byType(tree, 'div').find(node => node.props.role === 'tabpanel').props.id
+
+// ---------------------------------------------------------------------------
+// Registration and module contract
+// ---------------------------------------------------------------------------
+
+describe('client.js: module and slot registration', () => {
+  const world = createWorld()
+
+  it('loads through window.__ModuleLoader__ and only needs react from the module table', () => {
+    assert.equal(world.loaded.id, PLUGIN_ID)
+    assert.equal(typeof world.exports.apply, 'function')
+    assert.equal(typeof world.exports.name, 'string')
+    assert.deepEqual([...world.exports.inject], ['slots', 'locale'])
+    assert.doesNotMatch(CLIENT_SOURCE, /@deepseek-ai\/dsh-client/)
+  })
+
+  it('registers main (key session-relay) and sidebar.panellist (id session-relay)', () => {
+    const main = world.host.registration('main')
+    const sidebar = world.host.registration('sidebar.panellist')
+    assert.ok(main, 'main slot registered')
+    assert.ok(sidebar, 'sidebar.panellist slot registered')
+    assert.equal(main.options.name, 'main')
+    assert.equal(main.options.key, PANEL_ID)
+    assert.equal(typeof main.component, 'function')
+    assert.equal(sidebar.options.name, 'sidebar.panellist')
+    assert.equal(sidebar.options.id, PANEL_ID)
+    assert.equal(sidebar.options.id, main.options.key, 'the sidebar id addresses the main panel key')
+    assert.equal(typeof sidebar.options.order, 'number')
+    assert.equal(typeof sidebar.component, 'function')
+    assert.equal(world.host.registrations.length, 2)
+  })
+
+  it('injects a bound t and the active language into the main panel', () => {
+    const injected = world.host.registration('main').options.inject()
+    assert.equal(typeof injected.t, 'function')
+    assert.equal(injected.locale, 'zh')
+    assert.equal(injected.t('panel.title'), '会话接力')
+    assert.equal(injected.t('sessions.count', { n: 3 }), '3 个')
+    assert.equal(injected.t('nope.nope'), 'nope.nope', 'an unknown key is shown as itself')
+    assert.deepEqual(world.host.missingKeys, ['nope.nope'])
+  })
+
+  it('the sidebar label follows the host language', () => {
+    const label = world.host.registration('sidebar.panellist').options.label
+    assert.equal(typeof label, 'function')
+    assert.equal(label(), '会话接力')
+    world.host.setLanguage('en')
+    assert.equal(label(), 'Session Relay')
+    world.host.setLanguage('zh')
+    assert.equal(label(), '会话接力')
+  })
+
+  it('the sidebar icon is an 18px svg drawn in currentColor', () => {
+    const icon = world.host.registration('sidebar.panellist').component({ size: 18, active: false })
+    assert.equal(icon.type, 'svg')
+    assert.equal(icon.props.width, 18)
+    assert.equal(icon.props.height, 18)
+    assert.equal(icon.props.stroke, 'currentColor')
+    assert.equal(icon.props['aria-hidden'], true)
+    const tree = expand(icon, world)
+    assert.ok(byType(tree, 'path').length > 0)
+    for (const node of findAll(tree, () => true)) {
+      for (const name of ['fill', 'stroke', 'color']) {
+        if (node.props?.[name] !== undefined) assert.doesNotMatch(String(node.props[name]), /#|rgb|hsl/)
+      }
+    }
+  })
+
+  it('reads the active language from the locale snapshot field `active`', () => {
+    for (const language of ['en', 'zh']) {
+      assert.equal(world.start({ language }).registration('main').options.inject().locale, language)
+    }
+    world.start()
+  })
+
+  it('applies without logging an error and inserts exactly one stylesheet', () => {
+    assert.deepEqual(world.consoleErrors, [])
+    assert.equal(world.document.head.children.length, 1)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Locale
+// ---------------------------------------------------------------------------
+
+describe('client.js: locale dictionaries', () => {
+  const world = createWorld()
+  const [entry] = world.host.localeRegistrations
+  const zh = entry?.dicts.zh
+  const en = entry?.dicts.en
+
+  it('registers plugin.sessionRelay with complete zh and en dictionaries', () => {
+    assert.equal(world.host.localeRegistrations.length, 1)
+    assert.equal(entry.ns, NS)
+    assert.ok(zh && en)
+    assert.deepEqual(Object.keys(zh).sort(), Object.keys(en).sort())
+    assert.ok(Object.keys(zh).length > 250)
+    for (const table of [zh, en]) {
+      for (const [key, value] of Object.entries(table)) {
+        assert.equal(typeof value, 'string', key)
+        assert.notEqual(value.trim(), '', key)
+        assert.doesNotMatch(value, /[\u200B\uFEFF]/, key)
+      }
+    }
+  })
+
+  it('zh and en name the same placeholders', () => {
+    const names = value => [...value.matchAll(/\{(\w+)\}/g)].map(match => match[1]).sort().join(',')
+    for (const key of Object.keys(zh)) assert.equal(names(zh[key]), names(en[key]), key)
+  })
+
+  it('every key the panel can ask for exists in both languages', () => {
+    const code = CLIENT_SOURCE.slice(0, CLIENT_SOURCE.indexOf('const zh = {')) + CLIENT_SOURCE.slice(CLIENT_SOURCE.indexOf('const STYLE_TEXT'))
+    const literal = [...code.matchAll(/\bt\('([^']+)'/g)].map(match => match[1])
+    const groups = {
+      'range.': ['24h', '7d', '30d', 'all'],
+      'kind.': ['relay_due', 'bootstrap_grant', 'bootstrap_seen', 'failover', 'reviewer_pick', 'handoff_seen'],
+      'v.': ['required', 'integer', 'range', 'step', 'softBelowHard', 'hardBelowEmergency', 'tooMany', 'absolutePath', 'duplicate', 'pattern', 'tooLong', 'enum', 'atLeastOne', 'noneEnabled'],
+      'threshold.preset.': ['default', 'early', 'late'],
+      'refresh.': ['off', '5000', '15000', '30000', '60000', 'custom'],
+      'effort.': ['off', 'low', 'medium', 'high', 'max'],
+      'tab.': ['overview', 'stats', 'settings', 'ledger'],
+      'threshold.': ['soft', 'hard', 'emergency'],
+      'settings.': ['matchPath', 'matchProjectId'],
+      'reviewers.': ['strategyFirstAvailable', 'strategyPriority'],
+    }
+    const dynamic = Object.entries(groups).flatMap(([prefix, names]) => names.map(name => prefix + name))
+    const keys = [...new Set([...literal, ...dynamic])]
+    for (const key of keys) {
+      assert.ok(Object.hasOwn(zh, key), `zh is missing ${key}`)
+      assert.ok(Object.hasOwn(en, key), `en is missing ${key}`)
+    }
+    assert.ok(keys.length > 250)
+  })
+
+  it('renders every tab in zh and en without asking for a missing key', async () => {
+    for (const language of ['zh', 'en']) {
+      world.host.setLanguage(language)
+      for (const id of ['overview', 'stats', 'settings', 'ledger']) await openTab(world, id)
+    }
+    assert.deepEqual([...new Set(world.host.missingKeys)], [])
+    assert.ok(world.host.requestedKeys.size > 150, `asked for ${world.host.requestedKeys.size} distinct keys`)
+  })
+
+  it('the panel follows a host language switch without remounting', async () => {
+    await openTab(world, 'settings')
+    world.host.setLanguage('en')
+    let tree = await world.settle()
+    assert.ok(button(tree, 'Save'), 'English save button')
+    assert.equal(button(tree, '保存'), null)
+    assert.match(flatText(tree), /Unsaved changes|Identical to the saved configuration|All changes saved/)
+    world.host.setLanguage('zh')
+    tree = await world.settle()
+    assert.ok(button(tree, '保存'))
+    assert.equal(button(tree, 'Save'), null)
+  })
+
+  it('locale/*.json meta is complete in both files', () => {
+    const zhMeta = readJson('zh.json').meta
+    const enMeta = readJson('en.json').meta
+    for (const [name, meta] of [['zh.json', zhMeta], ['en.json', enMeta]]) {
+      assert.equal(typeof meta.title, 'string')
+      assert.ok(meta.title.trim().length > 0, name)
+      assert.equal(typeof meta.description, 'string')
+      assert.ok(meta.description.length > 40, name)
+      assert.equal(meta.detail, 'docs/DETAIL.md', name)
+      assert.doesNotMatch(`${meta.title}${meta.description}`, /[\u200B\uFEFF]/, name)
+      assert.doesNotMatch(`${meta.title}${meta.description}`, /C:\\Users|\/Users\/|\/home\//, `${name} carries no host path`)
+    }
+    assert.notEqual(zhMeta.title, enMeta.title)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Styles
+// ---------------------------------------------------------------------------
+
+const COLOR_LITERAL = /#[0-9a-fA-F]{3,8}\b|\brgba?\(|\bhsla?\(/
+const NAMED_COLORS = /\b(aqua|black|blue|fuchsia|gray|green|grey|lime|maroon|navy|olive|orange|purple|red|silver|teal|white|yellow)\b/
+
+function styleAssertions(css) {
+  assert.ok(css.length > 5_000, 'the stylesheet is inserted')
+  assert.doesNotMatch(css, COLOR_LITERAL, 'no hex / rgb() / hsl() literal')
+  assert.doesNotMatch(css.replace(/white-space/g, ''), NAMED_COLORS, 'no named colour')
+  const used = [...css.matchAll(/var\((--[\w-]+)/g)].map(match => match[1])
+  assert.ok(used.length > 100)
+  const foreign = used.filter(name => !name.startsWith('--dsw-alias-') && name !== '--dsh-frame-top-clearance' && name !== '--dsh-frame-leading-clearance')
+  assert.deepEqual([...new Set(foreign)], [], 'only host theme tokens (plus the two documented frame insets)')
+  assert.doesNotMatch(css, /\[data-theme/, 'no theme override of its own')
+  assert.doesNotMatch(css, /!important/)
+  assert.match(css, /\.sr-root\b/)
+}
+
+/** Inline styles and SVG paint of a rendered tree carry no colour either. */
+function inlineColorAssertions(tree) {
+  const paint = /^(none|transparent|currentColor|var\(--dsw-alias-[\w-]+\))$/
+  for (const node of findAll(tree, () => true)) {
+    for (const name of ['fill', 'stroke', 'color', 'backgroundColor']) {
+      const value = node.props?.[name]
+      if (value !== undefined) assert.match(String(value), paint, `<${node.type} ${name}>`)
+    }
+    const style = node.props?.style
+    if (style !== null && style !== undefined) {
+      for (const [name, value] of Object.entries(style)) {
+        if (/color|background|border|fill|stroke|shadow/i.test(name)) assert.match(String(value), paint, `style.${name}`)
+      }
+    }
+    assert.doesNotMatch(flatText(node).slice(0, 2000), COLOR_LITERAL)
+  }
+}
+
+describe('client.js: styles', () => {
+  const world = createWorld()
+
+  it('inserts exactly one <style data-plugin> into document.head, token-only', () => {
+    const [tag] = world.document.head.children
+    assert.equal(world.document.head.children.length, 1)
+    assert.equal(tag.tagName, 'STYLE')
+    assert.equal(tag.attributes['data-plugin'], PLUGIN_ID)
+    styleAssertions(tag.textContent)
+  })
+
+  it('no rendered tab carries a hard-coded colour inline', async () => {
+    for (const id of ['overview', 'stats', 'settings', 'ledger']) inlineColorAssertions(await openTab(world, id))
+  })
+
+  it('a hot reload replaces the leftover stylesheet instead of stacking a second one', () => {
+    world.start()
+    assert.equal(world.document.head.children.length, 1)
+    assert.equal(world.document.removed.length, 1, 'the previous tag is removed')
+    styleAssertions(world.document.head.children[0].textContent)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Tabs
+// ---------------------------------------------------------------------------
+
+describe('client.js: tabs', () => {
+  const world = createWorld()
+
+  it('first frame is the loading state, then the overview arrives', async () => {
+    const first = world.view()
+    assert.equal(byClass(first, 'sr-loading').length, 1)
+    assert.equal(byClass(first, 'sr-tab').length, 4)
+    const tree = await world.settle()
+    assert.equal(byClass(tree, 'sr-loading').length, 0)
+    assert.equal(text(byClass(tree, 'sr-chip')[0]), `v${VERSION}`)
+    assert.equal(text(byClass(tree, 'sr-tag')[0]), '已启用')
+    assert.equal(text(byClass(tree, 'sr-tag')[1]), '配置：原生')
+  })
+
+  it('overview: 4 KPI cards, the sessions table, the event list and the backfill strip', async () => {
+    const tree = await openTab(world, 'overview')
+    const kpis = byClass(tree, 'sr-kpi').map(text)
+    assert.equal(kpis.length, 4)
+    assert.match(kpis[0], /^监控会话2近 24 小时活跃 1 个$/)
+    assert.match(kpis[1], /^接力触发（硬线）2历史峰值压力 481,000$/)
+    assert.match(kpis[2], /^累计交接1来自 HANDOFF 文件扫描$/)
+    assert.match(kpis[3], /^平均活跃时长1 小时 2 分合计 2 小时 5 分$/)
+    const table = byClass(tree, 'sr-table')[0]
+    assert.equal(byType(table, 'tbody')[0].children.length, 2, 'two recent sessions')
+    assert.match(flatText(table), /Demo path/)
+    assert.match(flatText(table), /已提权/)
+    assert.match(flatText(table), /仅日志/)
+    assert.equal(byClass(tree, 'sr-bar-fill')[0].props['data-tone'], 'warn', 'a peak above the hard line is amber')
+    assert.equal(byType(byClass(tree, 'sr-events')[0], 'li').length, 7)
+    const details = flatText(byClass(tree, 'sr-events')[0])
+    assert.match(details, /压力 455,000 ≥ 硬线 450,000/)
+    assert.match(details, /压力 481,000 ≥ 紧急线/)
+    assert.match(details, /回填/)
+    assert.match(flatText(byClass(tree, 'sr-strip')[0]), /上次 .*扫描 3\/3 个文件 · 导入 12 条事件 · 自动：每 5 分钟/)
+  })
+
+  it('stats: range chips, the SVG column chart and three tables', async () => {
+    let tree = await openTab(world, 'stats')
+    const chips = byType(tree, 'button').filter(node => node.props['aria-pressed'] !== undefined)
+    assert.equal(chips.length, 4)
+    assert.equal(button(tree, '7 天').props['aria-pressed'], 'true')
+    const svg = byClass(tree, 'sr-chart-svg')[0]
+    assert.equal(svg.props.role, 'img')
+    assert.equal(byType(svg, 'rect').filter(node => node.props['data-series'] === 'relayDue').length, 3)
+    assert.equal(byType(svg, 'rect').filter(node => node.props['data-series'] === 'handoffs').length, 3)
+    assert.equal(byType(svg, 'title').length, 3, 'one tooltip per day')
+    assert.equal(byClass(tree, 'sr-table').length, 3, 'workspace / reviewer / sessions')
+    assert.match(flatText(tree), /kimi-a\/k3\.1-pro/)
+    assert.ok(gets(world, '/stats').some(call => call.search === '?range=7d&limitSessions=200'))
+
+    click(button(tree, '24 小时'))
+    tree = await world.settle()
+    assert.ok(gets(world, '/stats').some(call => call.search === '?range=24h&limitSessions=200'))
+    assert.equal(button(tree, '24 小时').props['aria-pressed'], 'true')
+    assert.equal(text(byClass(tree, 'sr-section-sub')[0]).trim(), '24 小时')
+    inlineColorAssertions(tree)
+  })
+
+  it('ledger: handoff table with RELAY_STATUS, reviewer, verdict and sha; the event table with a kind filter', async () => {
+    let tree = await openTab(world, 'ledger')
+    const tables = byClass(tree, 'sr-table')
+    assert.equal(tables.length, 2)
+    const handoffTable = tables[0]
+    assert.deepEqual(byType(handoffTable, 'th').map(text), ['交接文件', '工作区', 'RELAY_STATUS', '审批人', '结论', 'sha256', '审批时间', '旧会话'])
+    assert.equal(byType(handoffTable, 'tbody')[0].children.length, 3)
+    const flat = flatText(handoffTable)
+    assert.match(flat, /CONTINUE/)
+    assert.match(flat, /BLOCKED/)
+    assert.match(flat, /READY/)
+    assert.match(flat, /NEEDS_WORK/)
+    assert.match(flat, /无审批记录/)
+    assert.match(flat, /部分哈希/)
+    assert.match(flat, /sha 与审批记录不一致/)
+    assert.match(flat, /docs\/evidence\/round-2/)
+    assert.match(flatText(tree), /扫描 1 个根目录 · 2 个目录 · 3 个条目/)
+    assert.equal(byType(tables[1], 'tbody')[0].children.length, 7, 'all kinds are listed by default')
+
+    change(byProp(tree, 'name', 'ledger.kind')[0], 'failover')
+    tree = await world.settle()
+    assert.ok(gets(world, '/ledger').some(call => call.search === '?limit=100&kind=failover'))
+    const rows = byType(byClass(tree, 'sr-table')[1], 'tbody')[0].children
+    assert.equal(rows.length, 1)
+    assert.match(text(rows[0]), /故障转移/)
+
+    const copy = byType(tree, 'button').find(node => text(node) === '复制' && node.props.title === '复制 sha256')
+    click(copy)
+    tree = await world.settle()
+    assert.deepEqual(world.clipboard, [SHA_A])
+    assert.equal(buttons(tree, '已复制').length, 1, 'the button that copied flashes')
+  })
+
+  it('settings: every card, the pristine marker and the host catalog facts', async () => {
+    const tree = await openTab(world, 'settings')
+    for (const id of ['sr-softThresholdTokens', 'sr-thresholdTokens', 'sr-emergencyThresholdTokens']) {
+      assert.equal(byId(tree, id)?.props.type, 'number', id)
+    }
+    assert.equal(byId(tree, 'sr-thresholdTokens').props.value, '450000')
+    assert.equal(byType(tree, 'input').filter(node => node.props.type === 'range').length, 3)
+    assert.equal(rangeInput(tree, 'thresholdTokens.range').props.value, 450_000)
+    assert.equal(buttons(tree, '默认 430k / 450k / 480k').length + buttons(tree, '提前 380k / 400k / 430k').length + buttons(tree, '延后 560k / 600k / 640k').length, 3)
+    assert.equal(byType(tree, 'progressbar').length, 0, 'the settings tab shows ratios, not session bars')
+    assert.ok(byProp(tree, 'role', 'img').length >= 1, 'the ratio track')
+    assert.equal(byClass(tree, 'sr-check-wrap').length, 3, 'three reviewer candidates')
+    assert.deepEqual(checkboxStates(tree), [true, true, false])
+    assert.equal(byType(tree, 'input').filter(node => node.props.type === 'radio').length, 2)
+    assert.match(flatText(tree), /目录已登记/)
+    assert.match(flatText(tree), /目录未见/)
+    assert.match(flatText(tree), /未探测/)
+    assert.match(flatText(tree), /「探测」只查询模型目录/)
+    assert.equal(byProp(tree, 'name', 'workspaces.0.projectId')[0].props.value, 'demo-project')
+    assert.equal(byProp(tree, 'name', 'workspaces.1.path')[0].props.value, '/workspace/demo')
+    assert.match(statusText(tree), /与已保存的配置一致/)
+    assert.equal(saveButton(tree).props.disabled, false)
+    assert.equal(button(tree, '放弃更改').props.disabled, true)
+  })
+
+  it('an unreachable host shows the error bar with the localized reason and a working retry', async () => {
+    const offline = createWorld()
+    offline.backend.state.offline = true
+    let tree = await offline.settle()
+    const banner = byClass(tree, 'sr-errorbar')[0]
+    assert.ok(banner, 'error banner instead of the loading state')
+    assert.equal(banner.props.role, 'alert')
+    assert.equal(text(byClass(banner, 'sr-errorbar-title')[0]), '读取状态失败')
+    assert.equal(text(byClass(banner, 'sr-errorbar-code')[0]), 'network_error')
+    assert.match(text(byClass(banner, 'sr-errorbar-detail')[0]), /无法连接到会话接力插件服务/)
+    offline.backend.state.offline = false
+    click(button(tree, '重试'))
+    tree = await offline.settle()
+    assert.equal(byClass(tree, 'sr-errorbar').length, 0)
+    assert.equal(byClass(tree, 'sr-kpi').length, 4)
+    offline.renderer.unmount()
+  })
+
+  it('a host without data shows the empty state instead of empty tables', async () => {
+    const empty = createWorld()
+    empty.backend.state.empty = true
+    const tree = await empty.settle()
+    assert.equal(byClass(tree, 'sr-table').length, 0)
+    assert.match(flatText(byClass(tree, 'sr-empty')[0]), /还没有任何接力数据/)
+    assert.equal(byClass(tree, 'sr-kpi').length, 4)
+    assert.match(flatText(byClass(tree, 'sr-strip')[0]), /尚未回填 · 自动回填已关闭/)
+    empty.renderer.unmount()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Settings interactions and writes
+// ---------------------------------------------------------------------------
+
+describe('client.js: settings form and writes', () => {
+  const world = createWorld()
+
+  it('edits mark the form dirty; a preset fills all three lines; a slider pushes its neighbours', async () => {
+    let tree = await openSettings(world)
+    assert.match(statusText(tree), /与已保存的配置一致/)
+    change(byId(tree, 'sr-softThresholdTokens'), '380000')
+    change(byId(tree, 'sr-thresholdTokens'), '400000')
+    tree = await world.settle()
+    assert.match(statusText(tree), /有未保存的更改/)
+    assert.equal(byId(tree, 'sr-softThresholdTokens').props.value, '380000')
+    assert.equal(byId(tree, 'sr-thresholdTokens').props.value, '400000')
+    assert.equal(posts(world, '/config').length, 0, 'typing writes nothing')
+
+    click(button(tree, '延后 560k / 600k / 640k'))
+    tree = await world.settle()
+    assert.equal(byId(tree, 'sr-softThresholdTokens').props.value, '560000')
+    assert.equal(byId(tree, 'sr-thresholdTokens').props.value, '600000')
+    assert.equal(byId(tree, 'sr-emergencyThresholdTokens').props.value, '640000')
+
+    // Drag the soft line up to 605k: the hard line moves to 606k, the emergency line stays.
+    change(rangeInput(tree, 'softThresholdTokens.range'), '605000')
+    tree = await world.settle()
+    assert.equal(byId(tree, 'sr-softThresholdTokens').props.value, '605000')
+    assert.equal(byId(tree, 'sr-thresholdTokens').props.value, '606000')
+    assert.equal(byId(tree, 'sr-emergencyThresholdTokens').props.value, '640000')
+    assert.equal(byType(tree, 'input').filter(node => node.props['aria-invalid'] === 'true').length, 0)
+    click(button(tree, '放弃更改'))
+    tree = await world.settle()
+    assert.equal(byId(tree, 'sr-thresholdTokens').props.value, '450000')
+    assert.match(statusText(tree), /与已保存的配置一致/)
+  })
+
+  it('an invalid draft is refused on the client: no request, an inline error on the field', async () => {
+    let tree = await openSettings(world)
+    change(byId(tree, 'sr-softThresholdTokens'), '460000')
+    tree = await world.settle()
+    assert.equal(posts(world, '/config').length, 0)
+    click(saveButton(tree))
+    tree = await world.settle()
+    assert.equal(posts(world, '/config').length, 0, 'nothing is sent')
+    assert.equal(text(byId(tree, 'sr-softThresholdTokens-hint')), '软线必须低于硬线')
+    assert.equal(byId(tree, 'sr-softThresholdTokens').props['aria-invalid'], 'true')
+    assert.match(flatText(byClass(tree, 'sr-toast')[0]), /有 1 处需要修正，尚未保存/)
+    click(button(tree, '放弃更改'))
+    await world.settle()
+  })
+
+  it('a refused save (400) keeps the draft and shows the host reason inline', async () => {
+    let tree = await openSettings(world)
+    change(byId(tree, 'sr-softThresholdTokens'), '380000')
+    change(byId(tree, 'sr-thresholdTokens'), '400000')
+    tree = await world.settle()
+    world.backend.state.saveMode = 'invalid'
+    click(saveButton(tree))
+    tree = await world.settle()
+
+    assert.equal(posts(world, '/config').length, 1)
+    assert.equal(world.backend.state.config.thresholdTokens, 450_000, 'the host kept its config')
+    // The draft is exactly as typed.
+    assert.equal(byId(tree, 'sr-softThresholdTokens').props.value, '380000')
+    assert.equal(byId(tree, 'sr-thresholdTokens').props.value, '400000')
+    assert.match(statusText(tree), /有未保存的更改/)
+    assert.equal(saveButton(tree).props.disabled, false, 'the save button is usable again')
+    assert.equal(byId(tree, 'sr-thresholdTokens').props['aria-invalid'], 'true')
+    assert.equal(text(byId(tree, 'sr-thresholdTokens-hint')), 'the hard line must stay below the emergency line')
+    const toast = byClass(tree, 'sr-toast')[0]
+    assert.equal(toast.props['data-level'], 'error')
+    assert.equal(text(byClass(toast, 'sr-toast-title')[0]), '保存失败：草稿已保留')
+    assert.match(flatText(toast), /\(invalid_config\)/)
+
+    // The next save sends the kept draft and clears the inline issue.
+    world.backend.state.saveMode = 'ok'
+    click(saveButton(tree))
+    tree = await world.settle()
+    const sent = posts(world, '/config')[1].body
+    assert.equal(sent.softThresholdTokens, 380_000)
+    assert.equal(sent.thresholdTokens, 400_000)
+    assert.equal(sent.emergencyThresholdTokens, 480_000)
+    assert.equal(sent.policy, undefined, 'a field the panel does not edit is never overwritten')
+    assert.equal(sent.workspaces.length, 2)
+    assert.equal(sent.reviewers.candidates.length, 3)
+    assert.equal(sent.reviewers.strategy, 'first-available')
+    assert.equal(sent.ui.refreshMs, 15_000)
+    assert.equal(sent.stats.retentionDays, 180)
+    assert.equal(world.backend.state.config.thresholdTokens, 400_000)
+    assert.match(statusText(tree), /所有更改均已保存/)
+    assert.equal(byId(tree, 'sr-thresholdTokens').props['aria-invalid'], 'false')
+    assert.match(flatText(byClass(tree, 'sr-toast')[0]), /已保存并生效/)
+    assert.match(flatText(byClass(tree, 'sr-toast')[0]), /已写入 profile 配置/)
+  })
+
+  it('a save that cannot reach the host keeps the draft and names the network error', async () => {
+    let tree = await openSettings(world)
+    change(byId(tree, 'sr-maxFailovers'), '3')
+    tree = await world.settle()
+    world.backend.state.offline = true
+    click(saveButton(tree))
+    tree = await world.settle()
+    assert.equal(byId(tree, 'sr-maxFailovers').props.value, '3')
+    assert.match(statusText(tree), /有未保存的更改/)
+    assert.match(flatText(byClass(tree, 'sr-toast')[0]), /保存失败：草稿已保留.*无法连接到会话接力插件服务.*\(network_error\)/)
+    assert.equal(byType(tree, 'input').filter(node => node.props['aria-invalid'] === 'true').length, 0, 'a network failure is not a field error')
+    world.backend.state.offline = false
+    click(saveButton(tree))
+    tree = await world.settle()
+    assert.match(statusText(tree), /所有更改均已保存/)
+    assert.equal(world.backend.state.config.maxFailovers, 3)
+  })
+
+  it('workspace rules can be added, edited, reordered and removed', async () => {
+    let tree = await openSettings(world)
+    const writes = posts(world, '/config').length
+    assert.equal(byClass(tree, 'sr-row').length, 5, '2 workspace rows + 3 reviewer rows')
+    click(button(tree, '添加路径规则'))
+    tree = await world.settle()
+    assert.equal(byClass(tree, 'sr-row').length, 6)
+    assert.equal(byId(tree, 'sr-ws-2-value').props.value, '')
+    click(saveButton(tree))
+    tree = await world.settle()
+    assert.equal(posts(world, '/config').length, writes, 'an empty path is refused before any request')
+    assert.equal(text(byId(tree, 'sr-ws-2-value-hint')), '必填')
+    change(byId(tree, 'sr-ws-2-value'), '/workspace/added')
+    change(byId(tree, 'sr-ws-2-label'), 'Added, "quoted"')
+    tree = await world.settle()
+    assert.equal(byId(tree, 'sr-ws-2-value').props['aria-invalid'], 'false', 'the inline error is gone')
+    assert.equal(byId(tree, 'sr-ws-2-value').props.title, '目录及其子目录下的会话都会命中')
+    assert.equal(byId(tree, 'sr-ws-2-value').props['aria-describedby'], undefined, 'no dangling reference once the error is gone')
+    // Move the new rule up, save, then remove it again.
+    click(byType(byClass(tree, 'sr-row')[2], 'button').find(node => node.props['aria-label'] === '上移'))
+    tree = await world.settle()
+    assert.equal(byId(tree, 'sr-ws-1-value').props.value, '/workspace/added')
+    click(saveButton(tree))
+    tree = await world.settle()
+    const saved = posts(world, '/config').at(-1).body
+    assert.equal(saved.workspaces[1].path, '/workspace/added')
+    assert.equal(saved.workspaces[1].label, 'Added, "quoted"')
+    assert.ok(saved.workspaces[1].id, 'the new rule carries the generated id')
+    click(byType(byClass(tree, 'sr-row')[1], 'button').find(node => node.props['aria-label'] === '删除'))
+    tree = await world.settle()
+    assert.equal(byClass(tree, 'sr-row').length, 5)
+    click(saveButton(tree))
+    tree = await world.settle()
+    assert.equal(posts(world, '/config').at(-1).body.workspaces.length, 2)
+    assert.match(statusText(tree), /所有更改均已保存/)
+  })
+
+  it('reviewer candidates: toggle, a custom provider via Enter, and a probe that only reports the catalog', async () => {
+    let tree = await openSettings(world)
+    assert.match(flatText(tree), /第 1 顺位/)
+    change(byType(tree, 'input').filter(node => node.props.type === 'checkbox')[1], false)
+    tree = await world.settle()
+    change(byType(tree, 'input').filter(node => node.props.type === 'checkbox')[2], true)
+    tree = await world.settle()
+    assert.deepEqual(checkboxStates(tree), [true, false, true])
+    assert.match(flatText(tree), /请先保存再探测/)
+
+    change(byId(tree, 'sr-reviewer-provider'), 'bad provider!')
+    change(byId(tree, 'sr-reviewer-model'), 'demo-model')
+    tree = await world.settle()
+    key(byId(tree, 'sr-reviewer-provider'), 'Enter')
+    tree = await world.settle()
+    assert.match(flatText(byProp(tree, 'role', 'alert')[0]), /格式不正确/)
+    change(byId(tree, 'sr-reviewer-provider'), 'demo-provider')
+    tree = await world.settle()
+    key(byId(tree, 'sr-reviewer-provider'), 'Enter')
+    tree = await world.settle()
+    assert.equal(checkboxStates(tree).length, 4)
+    assert.equal(byId(tree, 'sr-reviewer-provider').props.value, '', 'the form resets after adding')
+    click(button(tree, '添加候选'))
+    tree = await world.settle()
+    assert.match(flatText(byProp(tree, 'role', 'alert')[0]), /必填/, 'an empty form is refused inline')
+
+    click(saveButton(tree))
+    tree = await world.settle()
+    const candidates = posts(world, '/config').at(-1).body.reviewers.candidates
+    assert.deepEqual(candidates.map(item => [item.provider, item.enabled]), [['kimi-a', true], ['kimi-b', false], ['kimi-c', true], ['demo-provider', true]])
+
+    click(button(tree, '探测'))
+    tree = await world.settle()
+    assert.equal(posts(world, '/probe').at(-1).body.force, true)
+    assert.match(flatText(tree), /探测于 /)
+    assert.equal(button(tree, '探测').props.disabled, false)
+    const tags = byClass(tree, 'sr-tag').map(text)
+    assert.ok(tags.includes('目录已登记'))
+    assert.ok(tags.includes('目录未见'))
+    assert.ok(tags.includes('未探测'))
+    for (const tag of tags) assert.doesNotMatch(tag, /可用|已验证/, 'the catalog answer never claims a candidate works')
+  })
+
+  it('the top-bar switch and the refresh select write at once', async () => {
+    resetBackend(world)
+    let tree = await openTab(world, 'overview')
+    const switchOf = () => byProp(tree, 'role', 'switch')[0]
+    assert.equal(switchOf().props['aria-checked'], 'true')
+    const configWrites = posts(world, '/config').length
+    world.backend.state.saveMode = 'refused'
+    click(switchOf())
+    tree = await world.settle()
+    assert.equal(text(byClass(tree, 'sr-tag')[0]), '已启用', 'the status did not change')
+    assert.match(flatText(byClass(tree, 'sr-errorbar')[0]), /写入启用开关失败.*config_edit_failed/)
+    assert.equal(text(byClass(byClass(tree, 'sr-errorbar')[0], 'sr-errorbar-code')[0]), 'config_edit_failed')
+    world.backend.state.saveMode = 'ok'
+    click(switchOf())
+    tree = await world.settle()
+    assert.deepEqual(posts(world, '/config').at(-1).body, { enabled: false })
+    assert.equal(text(byClass(tree, 'sr-tag')[0]), '已停用')
+    assert.equal(switchOf().props['aria-checked'], 'false')
+
+    const select = byProp(tree, 'name', 'refreshMs')[0]
+    assert.equal(select.props.value, '15000')
+    assert.deepEqual(select.children.map(text), ['关闭', '5 秒', '15 秒', '30 秒', '60 秒'])
+    assert.deepEqual(world.timers.intervals().map(entry => entry.ms), [15_000])
+    change(select, '30000')
+    tree = await world.settle()
+    assert.deepEqual(posts(world, '/config').at(-1).body, { ui: { refreshMs: 30_000 } })
+    // The refused switch, the accepted switch and the interval.
+    assert.equal(posts(world, '/config').length, configWrites + 3)
+    assert.deepEqual(world.timers.intervals().map(entry => entry.ms), [30_000])
+    assert.equal(world.backend.state.config.ui.refreshMs, 30_000)
+    change(byProp(tree, 'name', 'refreshMs')[0], '0')
+    tree = await world.settle()
+    assert.equal(posts(world, '/config').length, configWrites + 3, '"off" is not written')
+    assert.equal(world.timers.intervals().length, 0)
+  })
+
+  it('the backfill button posts once and reports the summary', async () => {
+    resetBackend(world)
+    let tree = await openTab(world, 'overview')
+    const before = gets(world, '/state').length
+    click(button(tree, '回填历史'))
+    tree = await world.settle()
+    assert.deepEqual(posts(world, '/backfill').map(call => call.body), [{ force: false }])
+    assert.match(flatText(byClass(tree, 'sr-toast')[0]), /回填完成：扫描 4 个文件，导入 12 条事件/)
+    assert.ok(gets(world, '/state').length > before, 'the page refreshes after the run')
+  })
+
+  it('reset asks for confirmation, Escape cancels, confirm posts {confirm:true}', async () => {
+    let tree = await openSettings(world)
+    change(byId(tree, 'sr-maxFailovers'), '4')
+    tree = await world.settle()
+    const dialogOf = () => byProp(tree, 'role', 'dialog')[0] ?? null
+    click(button(tree, '恢复默认'))
+    tree = await world.settle()
+    assert.ok(dialogOf(), 'the dialog opens')
+    assert.equal(dialogOf().props['aria-modal'], 'true')
+    assert.equal(dialogOf().props['aria-labelledby'], 'sr-reset-title')
+    assert.equal(posts(world, '/config/reset').length, 0)
+    key(byClass(tree, 'sr-dialog-backdrop')[0], 'Escape')
+    tree = await world.settle()
+    assert.equal(dialogOf(), null)
+    assert.equal(byId(tree, 'sr-maxFailovers').props.value, '4', 'the draft survives a cancelled reset')
+    click(button(tree, '恢复默认'))
+    tree = await world.settle()
+    click(buttons(dialogOf(), '恢复默认')[0])
+    tree = await world.settle()
+    assert.deepEqual(posts(world, '/config/reset').map(call => call.body), [{ confirm: true }])
+    assert.equal(byId(tree, 'sr-maxFailovers').props.value, '2')
+    assert.match(statusText(tree), /所有更改均已保存/)
+    assert.match(flatText(tree), /已恢复默认配置/)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Export (implemented in the client; PLAN §16 "导出转义")
+// ---------------------------------------------------------------------------
+
+describe('client.js: CSV / JSON export', () => {
+  const world = createWorld()
+
+  it('CSV: BOM, localized header, quoted cells and the formula guard', async () => {
+    let tree = await openTab(world, 'stats')
+    const panelRoot = byClass(tree, 'sr-root')[0].element
+    click(button(tree, '导出 CSV'))
+    tree = await world.settle()
+    assert.match(flatText(byClass(tree, 'sr-toast')[0]), /已导出 dsh-session-relay-stats-\d{4}-\d{2}-\d{2}\.csv/)
+    const [anchor] = world.document.clicks
+    assert.equal(anchor.tagName, 'A')
+    assert.match(anchor.download, /^dsh-session-relay-stats-\d{4}-\d{2}-\d{2}\.csv$/)
+    assert.equal(anchor.rel, 'noopener')
+    assert.equal(anchor.parent, panelRoot, 'the anchor is attached inside the panel root, never document.body')
+    const bytes = new Uint8Array(await world.objectUrls.get(anchor.href).arrayBuffer())
+    assert.deepEqual([...bytes.subarray(0, 3)], [0xEF, 0xBB, 0xBF], 'byte-order mark for desktop spreadsheets')
+    const csv = Buffer.from(bytes.subarray(3)).toString('utf8')
+    const [header, ...rows] = csv.split('\r\n')
+    assert.equal(header, '会话,工作区,工作目录,首见,最近活跃,活跃时长 (ms),墙钟时长 (ms),峰值压力 (token),触发次数,故障转移,Bootstrap')
+    assert.equal(rows.length, 3)
+    // The formula guard keeps the text and prefixes an apostrophe.
+    assert.ok(rows.some(row => row.startsWith(`${SESSION_GAMMA},'=1+1,"/workspace/demo, ""v2"""`)), rows.join('\n'))
+    assert.ok(rows.some(row => row.startsWith(`${SESSION_ALPHA},Demo path,/workspace/demo/packages/app,`) && /,true$/.test(row)), rows.join('\n'))
+    world.timers.fireTimeouts()
+    assert.equal(world.document.clicks[0].parent, null, 'the anchor is removed after the click')
+    assert.deepEqual(world.revoked, [anchor.href], 'the object URL is released')
+  })
+
+  it('JSON: the stats payload as prettified JSON', async () => {
+    const tree = await openTab(world, 'stats')
+    click(button(tree, '导出 JSON'))
+    await world.settle()
+    const anchor = world.document.clicks.at(-1)
+    assert.match(anchor.download, /^dsh-session-relay-stats-\d{4}-\d{2}-\d{2}\.json$/)
+    const payload = JSON.parse(await world.objectUrls.get(anchor.href).text())
+    assert.equal(payload.range, '7d')
+    assert.equal(payload.sessions.length, 3)
+    assert.equal(payload.totals.relayDue, 2)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Keyboard and accessibility
+// ---------------------------------------------------------------------------
+
+describe('client.js: tab, switch and dialog semantics', () => {
+  const world = createWorld()
+
+  it('tabs: roving focus, arrow keys move the selection and the focus', async () => {
+    let tree = await world.settle()
+    const tabs = byProp(tree, 'role', 'tab')
+    assert.deepEqual(tabs.map(text), ['概览', '统计', '设置', '台账'])
+    assert.deepEqual(tabs.map(node => node.props.tabIndex), [0, -1, -1, -1])
+    for (const tab of tabs) assert.equal(tab.props['aria-controls'], `sr-panel-${tab.props.id.slice('sr-tab-'.length)}`)
+    assert.equal(tabpanelId(tree), 'sr-panel-overview')
+    assert.equal(byProp(tree, 'role', 'tablist')[0].props['aria-label'], '页面')
+    key(byProp(tree, 'role', 'tablist')[0], 'ArrowRight')
+    tree = await world.settle()
+    assert.deepEqual(byProp(tree, 'role', 'tab').map(node => node.props.tabIndex), [-1, 0, -1, -1])
+    assert.equal(tabpanelId(tree), 'sr-panel-stats')
+    assert.equal(world.document.focused.at(-1).tagName, 'BUTTON', 'the focus follows the selection')
+    key(byProp(tree, 'role', 'tablist')[0], 'End')
+    tree = await world.settle()
+    assert.equal(tabpanelId(tree), 'sr-panel-ledger')
+  })
+
+  it('every aria-describedby / aria-labelledby names an element of the page', async () => {
+    for (const id of ['overview', 'stats', 'settings', 'ledger']) {
+      const tree = await openTab(world, id)
+      const ids = new Set(findAll(tree, node => typeof node.props?.id === 'string').map(node => node.props.id))
+      const missing = findAll(tree, node => typeof node.props?.['aria-describedby'] === 'string' || typeof node.props?.['aria-labelledby'] === 'string')
+        .flatMap(node => [node.props['aria-describedby'], node.props['aria-labelledby']])
+        .filter(value => typeof value === 'string')
+        .flatMap(value => value.split(/\s+/))
+        .filter(value => !ids.has(value))
+      assert.deepEqual([...new Set(missing)], [], `${id} tab`)
+    }
+  })
+
+  it('the switch is a button with role=switch and aria-checked', async () => {
+    const tree = await world.settle()
+    const control = byProp(tree, 'role', 'switch')[0]
+    assert.equal(control.type, 'button')
+    assert.equal(control.props['aria-checked'], 'true')
+    assert.equal(control.props['aria-labelledby'], 'sr-enable-label')
+    assert.equal(text(byId(tree, 'sr-enable-label')), '启用')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Cleanup
+// ---------------------------------------------------------------------------
+
+describe('client.js: resources are owned by ctx.effect and released', () => {
+  const world = createWorld()
+
+  it('registers four labelled effects', () => {
+    assert.deepEqual(world.host.effects.map(entry => entry.label), [
+      'dsh-session-relay: 样式', 'dsh-session-relay: 自动刷新', 'dsh-session-relay: 文案', 'dsh-session-relay: 语言订阅',
+    ])
+  })
+
+  it('the panel owns one interval, one locale subscription and one visibility listener', async () => {
+    await world.settle()
+    assert.deepEqual(world.timers.intervals().map(entry => entry.ms), [15_000])
+    assert.equal(world.host.subscribers.size, 1)
+    assert.equal(world.document.listenerCount('visibilitychange'), 1)
+    // An interval tick refreshes quietly (a new /state read).
+    const before = gets(world, '/state').length
+    world.timers.tick()
+    await world.settle()
+    assert.equal(gets(world, '/state').length, before + 1)
+    // A hidden page skips the tick.
+    world.document.hidden = true
+    world.timers.tick()
+    await world.settle()
+    assert.equal(gets(world, '/state').length, before + 1)
+    world.document.hidden = false
+  })
+
+  it('unmounting the panel releases its subscription, listener and timeouts', async () => {
+    let tree = await openTab(world, 'ledger')
+    click(byType(tree, 'button').find(node => text(node) === '复制' && node.props.title === '复制相对路径'))
+    await world.settle()
+    assert.equal(world.timers.timeouts().length, 1, 'the "copied" flash is a timer')
+    world.renderer.unmount()
+    assert.equal(world.document.listenerCount('visibilitychange'), 0)
+    assert.equal(world.host.subscribers.size, 0)
+    assert.equal(world.timers.timeouts().length, 0)
+    assert.equal(world.timers.counts.liveClearTimeout, 1)
+    // The plugin-level interval is still there, but nobody listens to it.
+    const before = world.backend.calls().length
+    world.timers.tick()
+    await immediate()
+    assert.equal(world.backend.calls().length, before)
+  })
+
+  it('disposing the plugin removes the stylesheet, the interval and every subscription', async () => {
+    const mounted = createWorld()
+    await mounted.settle()
+    assert.equal(mounted.host.subscribers.size, 1)
+    assert.equal(mounted.document.head.children.length, 1)
+    mounted.host.disposeAll()
+    assert.equal(mounted.document.head.children.length, 0)
+    assert.equal(mounted.document.removed.length, 1)
+    assert.equal(mounted.timers.intervals().length, 0)
+    assert.equal(mounted.timers.counts.liveClearInterval, 1)
+    assert.equal(mounted.host.subscribers.size, 0, 'subscriptions of a mounted panel are released too')
+    assert.ok(mounted.host.effects.every(entry => entry.calls === 1), 'every disposer ran once')
+    const before = mounted.backend.calls().length
+    mounted.timers.tick()
+    await immediate()
+    assert.equal(mounted.backend.calls().length, before)
+    assert.deepEqual(mounted.consoleErrors, [])
+  })
+
+  it('the plugin also starts without a locale service (built-in copy)', () => {
+    const bare = createWorld({ locale: false })
+    assert.equal(bare.host.effects.length, 3)
+    assert.equal(bare.host.localeRegistrations.length, 0)
+    assert.equal(typeof bare.host.registration('main').options.inject().t, 'function')
+    assert.equal(bare.host.registration('main').options.inject().t('panel.title'), '会话接力')
+    assert.equal(bare.host.registration('sidebar.panellist').options.label(), '会话接力')
+    bare.renderer.unmount()
+    bare.host.disposeAll()
+    assert.deepEqual(bare.consoleErrors, [])
+  })
+
+  it('every call of the whole suite went to a route of src/http.js with JSON headers, never 404/405', () => {
+    const allowed = new Set([
+      'GET /state', 'GET /stats', 'GET /ledger', 'GET /config', 'GET /handoffs',
+      'POST /config', 'POST /config/reset', 'POST /probe', 'POST /backfill',
+    ])
+    const seen = new Set()
+    assert.ok(ALL.calls.length > 20, `${ALL.calls.length} calls were made`)
+    for (const call of ALL.calls) {
+      assert.equal(call.headers.accept, 'application/json')
+      if (call.method === 'POST') assert.equal(call.headers['content-type'], 'application/json')
+      assert.equal(call.init.credentials, 'same-origin')
+      assert.equal(call.init.cache, 'no-store')
+      // Status 0 is the simulated network failure; everything else went through the real router.
+      assert.notEqual(call.status, 404, `${call.method} ${call.path}`)
+      assert.notEqual(call.status, 405, `${call.method} ${call.path}`)
+      assert.ok(call.status < 500, `${call.method} ${call.path} → ${call.status}`)
+      const route = `${call.method} ${call.path.slice(PREFIX.length)}`
+      assert.ok(allowed.has(route), `${route} is a route of src/http.js`)
+      seen.add(route)
+    }
+    assert.deepEqual([...seen].sort(), [...allowed].sort())
+    assert.deepEqual(ALL.hostLog, [], 'no request reached the host error log')
+    assert.deepEqual(ALL.consoleErrors, [], 'the client never logged an error')
+  })
+})
