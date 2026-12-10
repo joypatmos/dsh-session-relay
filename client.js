@@ -14,7 +14,9 @@
  *
  * Rules this file follows:
  * - Every colour is a theme token (`--dsw-alias-*`), so light/dark follows
- *   the host without any `[data-theme]` rule of its own.
+ *   the host without any `[data-theme]` rule of its own. The monospace font
+ *   and the two shadows are the host's own variables for them, each with a
+ *   plain fallback (see `STYLE_TEXT`).
  * - Visible text goes through the Client locale service (`t()`); zh and en
  *   dictionaries below always carry the same keys.
  * - Controls are written here (button / input / switch / select / tab /
@@ -1307,10 +1309,26 @@ window.__ModuleLoader__.load({
      * theme, so light/dark and font preferences follow the shell and this
      * file carries no theme override of its own.
      *
-     * The only non-alias variables are the two documented frame insets:
-     * `--dsh-frame-top-clearance` (the strip below the window controls) and
-     * `--dsh-frame-leading-clearance` (the macOS traffic-light band, published
-     * only while it is occupied). Both fall back to 0 on a plain web page.
+     * The variables that are not colour aliases are the host's own, and every
+     * one of them has a plain fallback:
+     *
+     * - `--ds-font-family-code` — the code font of the shell: the list the
+     *   user picked in the appearance settings, then the built-in stack. It
+     *   is the variable the host's own components set for monospace text, and
+     *   the `--ds-` spelling is the host's. `--dsh-font-family-code-default`
+     *   is that built-in stack on its own; past both, `ui-monospace, …`.
+     * - `--dsw-shadow-lv2` (the sticky save bar) and `--dsw-shadow-lv3` (the
+     *   dialog) — the shell's shadow levels. Without them there is no shadow
+     *   and the border of the element does the separation.
+     * - the two documented frame insets: `--dsh-frame-top-clearance` (the
+     *   strip below the window controls) and `--dsh-frame-leading-clearance`
+     *   (the macOS traffic-light band, published only while it is occupied).
+     *   Both fall back to 0 on a plain web page.
+     *
+     * The host has no `--dsw-alias-font-mono` and no `--dsw-alias-shadow-*`:
+     * an `--dsw-alias-*` name is a colour (or a border, a fill, a state) of
+     * the theme sheets, nothing else. test/client.test.mjs checks every
+     * variable of this stylesheet against the names the host really defines.
      */
     const STYLE_TEXT = `
 .sr-root {
@@ -1594,7 +1612,7 @@ window.__ModuleLoader__.load({
   word-break: break-word;
 }
 .sr-errorbar-code {
-  font-family: var(--dsw-alias-font-mono, monospace);
+  font-family: var(--ds-font-family-code, var(--dsh-font-family-code-default, ui-monospace, SFMono-Regular, Menlo, monospace));
   font-size: 11.5px;
   color: var(--dsw-alias-state-error-primary);
 }
@@ -1749,7 +1767,7 @@ window.__ModuleLoader__.load({
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
-.sr-mono { font-family: var(--dsw-alias-font-mono, monospace); font-size: 12px; }
+.sr-mono { font-family: var(--ds-font-family-code, var(--dsh-font-family-code-default, ui-monospace, SFMono-Regular, Menlo, monospace)); font-size: 12px; }
 .sr-muted { color: var(--dsw-alias-label-secondary); }
 .sr-cell-sub {
   display: block;
@@ -2151,7 +2169,7 @@ window.__ModuleLoader__.load({
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-family: var(--dsw-alias-font-mono, monospace);
+  font-family: var(--ds-font-family-code, var(--dsh-font-family-code-default, ui-monospace, SFMono-Regular, Menlo, monospace));
   font-size: 11.5px;
 }
 
@@ -2186,7 +2204,7 @@ window.__ModuleLoader__.load({
   padding: 10px 32px 14px;
   border-top: 1px solid var(--dsw-alias-border-l1);
   background: var(--dsw-alias-bg-base);
-  box-shadow: var(--dsw-alias-shadow-l2);
+  box-shadow: var(--dsw-shadow-lv2, none);
 }
 .sr-savebar-inner {
   display: flex;
@@ -2244,7 +2262,7 @@ window.__ModuleLoader__.load({
   border: 1px solid var(--dsw-alias-border-l2);
   border-radius: 14px;
   background: var(--dsw-alias-bg-layer-1);
-  box-shadow: var(--dsw-alias-shadow-l2);
+  box-shadow: var(--dsw-shadow-lv3, none);
   color: var(--dsw-alias-label-primary);
 }
 .sr-dialog-title {

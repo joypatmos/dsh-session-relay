@@ -1,7 +1,8 @@
 /**
  * The statistics ledger: append / dedupe / rotate / prune, the session index
- * and active time, the aggregates of every range, and the single identity
- * that keeps a live injection and its backfilled copy from counting twice.
+ * and active time (the ordered segments a late backfill merges into), the
+ * aggregates of every range, and the single identity that keeps a live
+ * injection and its backfilled copy from counting twice.
  */
 
 import assert from 'node:assert/strict'
@@ -11,8 +12,8 @@ import { test } from 'node:test'
 
 import { PREFIX } from '../src/http.js'
 import {
-  ACTIVITY_GAP_MS, BY_DAY_LIMIT, KEY_LIMIT, PERSIST_KEY_LIMIT, ROTATE_BYTES, ROTATE_KEEP, SESSIONS_LIMIT, StatsStore,
-  activeMsOf, dayKey, rangeStart, sanitizeMeta,
+  ACTIVITY_GAP_MS, BY_DAY_LIMIT, INTERVAL_LIMIT, KEY_LIMIT, PERSIST_KEY_LIMIT, ROTATE_BYTES, ROTATE_KEEP, SESSIONS_LIMIT, StatsStore,
+  activeMsInWindow, activeMsOf, dayKey, intervalsOf, rangeStart, sanitizeMeta, sumIntervals,
 } from '../src/stats.js'
 import {
   clock, demoConfig, logEventOf, makeAgent, makeCtx, mountPlugin, otherEvent, pathRule, preStep, rawRequest,
@@ -116,7 +117,8 @@ test('a new store instance reloads the ledger, the keys and the session index', 
   const persisted = JSON.parse(readFileSync(first.sessionsPath, 'utf8'))
   assert.equal(persisted.v, 1)
   assert.deepEqual(persisted.sessions.map(session => [session.id, session.matched]), [['session-fixture-1', true], ['session-fixture-other', false]])
-  assert.equal(persisted.sessions[0].lastAt, NOW, 'lastAt is what makes a replayed observation free')
+  assert.equal(persisted.sessions[0].lastAt, NOW, 'lastAt is still written: the newest observation time, and the anchor of a row that has no segments')
+  assert.deepEqual(persisted.sessions[0].intervals, [[NOW, NOW]], 'the segments are written with it')
 
   const second = new StatsStore({ dataDir: first.dir, now: () => NOW + MINUTE })
   assert.equal(second.loaded, false)
@@ -187,26 +189,32 @@ test('events past the retention are pruned at load and the file is compacted onc
   assert.equal(new StatsStore({ dataDir: first.dir, retentionDays: 365, now: () => NOW }).load().events, 2, 'a longer retention cannot bring a pruned event back')
 })
 
-test('active time sums the gaps of at most five minutes; late or repeated observations add nothing', () => {
+test('active time is the total length of the segments: gaps of at most five minutes, whatever order the observations arrive in', () => {
   assert.equal(activeMsOf([]), 0)
   assert.equal(activeMsOf(undefined), 0)
   assert.equal(activeMsOf([0, 60_000, 120_000]), 120_000)
   assert.equal(activeMsOf([0, ACTIVITY_GAP_MS]), ACTIVITY_GAP_MS, 'the gap limit itself counts')
   assert.equal(activeMsOf([0, ACTIVITY_GAP_MS + 1]), 0)
   assert.equal(activeMsOf([0, 3 * HOUR, 3 * HOUR + 60_000]), 60_000, 'a long pause is not active time')
-  assert.equal(activeMsOf([0, 60_000, 60_000, 30_000, 90_000]), 90_000, 'repeats and late observations are free')
+  assert.equal(activeMsOf([0, 60_000, 60_000, 30_000, 90_000]), 90_000, 'a repeated time is free, a late one counts')
   assert.equal(activeMsOf([Number.NaN, '1000', 2_000]), 1_000, 'non-numbers are skipped')
+  // The segments of a list, and their total.
+  assert.deepEqual(intervalsOf([600_000, 1_200_000, 0, 240_000, 240_000]), [[0, 240_000], [600_000, 600_000], [1_200_000, 1_200_000]])
+  assert.deepEqual(intervalsOf('not a list'), [])
+  assert.equal(sumIntervals([[0, 60_000], [120_000, 125_000]]), 65_000)
+  assert.equal(sumIntervals(undefined), 0)
 
   const stats = store()
   const at = offset => NOW - 10 * HOUR + offset
-  stats.noteActivity({ sessionId: 'session-fixture-1', at: at(0), workspaceId: 'alpha' })
+  for (const offset of [0, MINUTE, 2 * MINUTE, 8 * MINUTE, 9 * MINUTE]) stats.noteActivity({ sessionId: 'session-fixture-1', at: at(offset), workspaceId: 'alpha' })
+  // The same minute a second time: nothing changes.
   stats.noteActivity({ sessionId: 'session-fixture-1', at: at(MINUTE) })
-  stats.noteActivity({ sessionId: 'session-fixture-1', at: at(2 * MINUTE) })
-  stats.noteActivity({ sessionId: 'session-fixture-1', at: at(8 * MINUTE) })
-  stats.noteActivity({ sessionId: 'session-fixture-1', at: at(9 * MINUTE) })
-  stats.noteActivity({ sessionId: 'session-fixture-1', at: at(MINUTE) })
+  assert.equal(stats.session('session-fixture-1').activeMs, 3 * MINUTE)
+  // A minute and a half, observed late (a backfill of the log): it joins the first segment.
+  stats.noteActivity({ sessionId: 'session-fixture-1', at: at(150_000) })
   const session = stats.session('session-fixture-1')
-  assert.equal(session.activeMs, 3 * MINUTE)
+  assert.deepEqual(session.intervals, [[at(0), at(150_000)], [at(8 * MINUTE), at(9 * MINUTE)]])
+  assert.equal(session.activeMs, 210_000)
   assert.equal(session.firstSeen, at(0))
   assert.equal(session.lastSeen, at(9 * MINUTE))
   assert.deepEqual(stats.aggregate({ range: 'all' }).sessions[0], {
@@ -215,7 +223,8 @@ test('active time sums the gaps of at most five minutes; late or repeated observ
     workspaceId: 'alpha',
     firstSeen: at(0),
     lastSeen: at(9 * MINUTE),
-    activeMs: 3 * MINUTE,
+    activeMs: 210_000,
+    activeMsInRange: 210_000,
     wallMs: 9 * MINUTE,
     pressurePeak: 0,
     relayDue: 0,
@@ -223,6 +232,13 @@ test('active time sums the gaps of at most five minutes; late or repeated observ
     bootstrap: false,
     bootstrapKind: null,
   })
+  // A copy of a session does not share its segments with the store.
+  session.intervals[0][1] = 0
+  assert.deepEqual(stats.session('session-fixture-1').intervals, [[at(0), at(150_000)], [at(8 * MINUTE), at(9 * MINUTE)]])
+  // The third minute seen late is five minutes away from the eighth: it fuses the two segments.
+  stats.noteActivity({ sessionId: 'session-fixture-1', at: at(3 * MINUTE) })
+  assert.deepEqual(stats.session('session-fixture-1').intervals, [[at(0), at(9 * MINUTE)]])
+  assert.equal(stats.session('session-fixture-1').activeMs, 9 * MINUTE)
   // A header creation date older than the first observation becomes firstSeen.
   stats.noteActivity({ sessionId: 'session-fixture-2', at: NOW, firstSeen: NOW - 5 * DAY, workspaceId: 'alpha' })
   assert.equal(stats.session('session-fixture-2').firstSeen, NOW - 5 * DAY)
@@ -231,6 +247,278 @@ test('active time sums the gaps of at most five minutes; late or repeated observ
   assert.equal(rows[0].id, 'session-fixture-2', 'newest first')
   assert.equal(rows[0].wallMs, 5 * DAY, 'wall time is lastSeen - firstSeen')
   assert.equal(rows[1].wallMs, 9 * MINUTE)
+})
+
+test('K3 P0-1: the newest observation arrives first, older history is backfilled twice, then a restart — nothing is lost and nothing counts twice', () => {
+  const home = tempHome('stats-late')
+  const dir = join(home, 'session-relay')
+  const alpha = { workspaceId: 'alpha', label: 'Alpha', cwd: '/ws/alpha' }
+  const id = 'session-fixture-late'
+  const s = seconds => NOW - seconds * 1_000
+  const observe = (store, times) => {
+    for (const at of times) store.noteActivity({ sessionId: id, at, ...alpha })
+  }
+
+  // 1. The live guard sees the newest point of the session.
+  const live = new StatsStore({ dataDir: dir, now: () => NOW })
+  observe(live, [s(60)])
+  assert.deepEqual(live.session(id).intervals, [[s(60), s(60)]])
+  assert.equal(live.session(id).activeMs, 0)
+
+  // 2. The first backfill pass reads a chunk of the earlier history.
+  observe(live, [s(1_800), s(1_740), s(1_710)])
+  assert.deepEqual(live.session(id).intervals, [[s(1_800), s(1_710)], [s(60), s(60)]])
+  assert.equal(live.session(id).activeMs, 90_000)
+
+  // 3. The second pass reaches further back, starts a segment of its own, and bridges up to the live point.
+  observe(live, [s(1_860), s(700), s(400)])
+  assert.deepEqual(live.session(id).intervals, [[s(1_860), s(1_710)], [s(700), s(400)], [s(60), s(60)]], 'one point extends backwards, the other two start a segment away from both neighbours')
+  assert.equal(live.session(id).activeMs, 150_000 + 300_000)
+  observe(live, [s(300)])
+  const expected = [[s(1_860), s(1_710)], [s(700), s(60)]]
+  assert.deepEqual(live.session(id).intervals, expected, 'a point within five minutes of two segments fuses them')
+  assert.equal(live.session(id).activeMs, 150_000 + 640_000, 'the pre-fix store held 0 here: every late observation was dropped')
+  assert.equal(live.aggregate({ range: '24h' }).totals.totalActiveMs, 790_000)
+
+  // 4. The segments are what the index persists…
+  assert.equal(live.flush(), 1)
+  const persisted = JSON.parse(readFileSync(live.sessionsPath, 'utf8'))
+  assert.deepEqual(persisted.sessions[0].intervals, expected)
+  assert.equal(persisted.sessions[0].activeMs, 790_000)
+  assert.equal(persisted.sessions[0].lastAt, s(60))
+
+  // 5. …and what a restart loads: the history is still there.
+  const restarted = new StatsStore({ dataDir: dir, now: () => NOW + MINUTE })
+  assert.deepEqual(restarted.load(), { events: 0, pruned: 0, sessions: 1 })
+  assert.deepEqual(restarted.session(id).intervals, expected)
+  assert.equal(restarted.session(id).activeMs, 790_000)
+
+  // 6. A forced backfill replays every point, in another order: still 790 seconds.
+  observe(restarted, [s(400), s(1_740), s(700), s(60), s(1_800), s(1_710), s(300), s(1_860)])
+  assert.equal(restarted.session(id).activeMs, 790_000, 'a repeated observation is free')
+  assert.deepEqual(restarted.session(id).intervals, expected)
+  assert.deepEqual(restarted.session(id).days, { [dayKey(NOW)]: 8 }, 'one mark per distinct observation time, none for a repeat')
+  // 7. And the session goes on: the next live point joins the last segment.
+  restarted.noteActivity({ sessionId: id, at: NOW + MINUTE, ...alpha })
+  assert.deepEqual(restarted.session(id).intervals, [[s(1_860), s(1_710)], [s(700), NOW + MINUTE]])
+  assert.equal(restarted.session(id).activeMs, 150_000 + 760_000)
+})
+
+test('segment boundaries: a repeated time, exactly five minutes, one millisecond more, a bridge, and a burst across midnight', () => {
+  const alpha = { workspaceId: 'alpha' }
+  const t0 = NOW - 10 * HOUR
+  const stats = store()
+  const segments = id => stats.session(id).intervals
+
+  // A repeated time is one point, and marks its day once.
+  stats.noteActivity({ sessionId: 'repeat', at: t0, ...alpha })
+  stats.noteActivity({ sessionId: 'repeat', at: t0 })
+  stats.noteActivity({ sessionId: 'repeat', at: t0, ...alpha })
+  assert.deepEqual(segments('repeat'), [[t0, t0]])
+  assert.equal(stats.session('repeat').activeMs, 0)
+  assert.deepEqual(stats.session('repeat').days, { [dayKey(t0)]: 1 })
+
+  // Exactly five minutes is one segment; one millisecond more is two.
+  stats.noteActivity({ sessionId: 'exact', at: t0, ...alpha })
+  stats.noteActivity({ sessionId: 'exact', at: t0 + ACTIVITY_GAP_MS })
+  assert.deepEqual(segments('exact'), [[t0, t0 + ACTIVITY_GAP_MS]])
+  assert.equal(stats.session('exact').activeMs, ACTIVITY_GAP_MS)
+  stats.noteActivity({ sessionId: 'over', at: t0, ...alpha })
+  stats.noteActivity({ sessionId: 'over', at: t0 + ACTIVITY_GAP_MS + 1 })
+  assert.deepEqual(segments('over'), [[t0, t0], [t0 + ACTIVITY_GAP_MS + 1, t0 + ACTIVITY_GAP_MS + 1]])
+  assert.equal(stats.session('over').activeMs, 0)
+  // A time between the two reaches both: the segments fuse.
+  stats.noteActivity({ sessionId: 'over', at: t0 + ACTIVITY_GAP_MS })
+  assert.deepEqual(segments('over'), [[t0, t0 + ACTIVITY_GAP_MS + 1]])
+  assert.equal(stats.session('over').activeMs, ACTIVITY_GAP_MS + 1)
+
+  // A late time joins only the segment it is close to: before, or after.
+  stats.noteActivity({ sessionId: 'after', at: t0, ...alpha })
+  stats.noteActivity({ sessionId: 'after', at: t0 + 10 * MINUTE })
+  stats.noteActivity({ sessionId: 'after', at: t0 + 8 * MINUTE })
+  assert.deepEqual(segments('after'), [[t0, t0], [t0 + 8 * MINUTE, t0 + 10 * MINUTE]])
+  assert.equal(stats.session('after').activeMs, 2 * MINUTE)
+  stats.noteActivity({ sessionId: 'before', at: t0, ...alpha })
+  stats.noteActivity({ sessionId: 'before', at: t0 + 10 * MINUTE })
+  stats.noteActivity({ sessionId: 'before', at: t0 + 2 * MINUTE })
+  assert.deepEqual(segments('before'), [[t0, t0 + 2 * MINUTE], [t0 + 10 * MINUTE, t0 + 10 * MINUTE]])
+  assert.equal(stats.session('before').activeMs, 2 * MINUTE)
+
+  // A time a segment already covers changes nothing at all.
+  stats.noteActivity({ sessionId: 'inside', at: t0, ...alpha })
+  stats.noteActivity({ sessionId: 'inside', at: t0 + 4 * MINUTE })
+  stats.noteActivity({ sessionId: 'inside', at: t0 + 2 * MINUTE })
+  assert.deepEqual(segments('inside'), [[t0, t0 + 4 * MINUTE]])
+  assert.equal(stats.session('inside').activeMs, 4 * MINUTE)
+  assert.deepEqual(stats.session('inside').days, { [dayKey(t0)]: 2})
+
+  // A burst across midnight is one segment and marks both of its days.
+  const night = new Date(2026, 11, 8, 23, 58).getTime()
+  const midnight = store()
+  midnight.noteActivity({ sessionId: 'night', at: night, ...alpha })
+  midnight.noteActivity({ sessionId: 'night', at: night + 4 * MINUTE })
+  assert.notEqual(dayKey(night), dayKey(night + 4 * MINUTE))
+  assert.deepEqual(midnight.session('night').intervals, [[night, night + 4 * MINUTE]])
+  assert.equal(midnight.session('night').activeMs, 4 * MINUTE)
+  const byDay = midnight.aggregate({ range: 'all' }).byDay
+  assert.deepEqual(byDay.map(row => [row.date, row.activeSessions]), [[dayKey(night), 1], [dayKey(night + 4 * MINUTE), 1], [dayKey(NOW), 0]])
+  assert.deepEqual(
+    ['24h', '7d', 'all'].map(range => midnight.aggregate({ range }).sessions.map(row => row.activeMsInRange)),
+    [[], [4 * MINUTE], [4 * MINUTE]],
+    'two nights ago: the last 24 hours do not list the session at all; the week holds the whole burst',
+  )
+})
+
+test('a session keeps at most INTERVAL_LIMIT segments; beyond it the two oldest adjacent ones fuse into their span', () => {
+  assert.equal(INTERVAL_LIMIT, 256)
+  const burst = MINUTE
+  const step = 10 * MINUTE
+  const start = NOW - 40 * HOUR
+  // Bursts ten minutes apart: more than the gap, so every burst is a segment of its own.
+  assert.equal(intervalsOf(Array.from({ length: INTERVAL_LIMIT + 1 }, (_unused, index) => index * step)).length, INTERVAL_LIMIT + 1, 'the pure function has no cap; the store has')
+
+  const first = store()
+  for (let index = 0; index < INTERVAL_LIMIT; index += 1) {
+    first.noteActivity({ sessionId: 'session-fixture-cap', at: start + index * step, workspaceId: 'alpha' })
+    first.noteActivity({ sessionId: 'session-fixture-cap', at: start + index * step + burst })
+  }
+  assert.equal(first.session('session-fixture-cap').intervals.length, INTERVAL_LIMIT, 'exactly at the limit nothing is fused')
+  assert.equal(first.session('session-fixture-cap').activeMs, INTERVAL_LIMIT * burst)
+
+  // One more burst: the two oldest fuse into the span of both (11 minutes instead of 2); the newest 255 stay exact.
+  const last = start + INTERVAL_LIMIT * step
+  first.noteActivity({ sessionId: 'session-fixture-cap', at: last, workspaceId: 'alpha' })
+  first.noteActivity({ sessionId: 'session-fixture-cap', at: last + burst })
+  const session = first.session('session-fixture-cap')
+  assert.equal(session.intervals.length, INTERVAL_LIMIT)
+  assert.deepEqual(session.intervals[0], [start, start + step + burst])
+  assert.deepEqual(session.intervals[1], [start + 2 * step, start + 2 * step + burst])
+  assert.deepEqual(session.intervals.at(-1), [last, last + burst])
+  assert.equal(session.activeMs, 11 * MINUTE + (INTERVAL_LIMIT - 1) * MINUTE, 'an upper approximation: no observed time is lost')
+  assert.equal(first.aggregate({ range: 'all' }).totals.totalActiveMs, session.activeMs)
+
+  // The limit holds across a reload, and for whatever is observed afterwards.
+  first.flush()
+  const again = new StatsStore({ dataDir: first.dir, now: () => NOW })
+  again.load()
+  assert.deepEqual(again.session('session-fixture-cap').intervals, session.intervals)
+  assert.equal(again.session('session-fixture-cap').activeMs, session.activeMs)
+  again.noteActivity({ sessionId: 'session-fixture-cap', at: last + 2 * step, workspaceId: 'alpha' })
+  assert.equal(again.session('session-fixture-cap').intervals.length, INTERVAL_LIMIT)
+  assert.deepEqual(again.session('session-fixture-cap').intervals[0], [start, start + 2 * step + burst], 'the oldest pair fused again')
+  // The fused-in pause (nine minutes) is the only thing the total gained.
+  assert.equal(again.session('session-fixture-cap').activeMs, session.activeMs + step - burst)
+  // A late point inside what was fused is already covered: nothing changes.
+  again.noteActivity({ sessionId: 'session-fixture-cap', at: start + 2 * step + 30_000 })
+  assert.equal(again.session('session-fixture-cap').activeMs, session.activeMs + step - burst)
+  assert.equal(again.session('session-fixture-cap').intervals.length, INTERVAL_LIMIT)
+})
+
+test('sessions.json of an earlier version (no segments) loads as one approximate segment, and never throws', () => {
+  const dir = join(tempHome('stats-legacy'), 'session-relay')
+  mkdirSync(dir, { recursive: true })
+  const recent = NOW - 3 * DAY
+  const write = sessions => writeFileSync(join(dir, 'sessions.json'), `${JSON.stringify({ v: 1, updatedAt: new Date(NOW).toISOString(), sessions }, null, 1)}\n`)
+  write([
+    // What 0.2.0 wrote: a total, and the times to place it by.
+    { id: 'session-fixture-legacy', cwd: '/ws/alpha', workspaceId: 'alpha', label: 'Alpha', root: null, matched: true, firstSeen: NOW - 10 * DAY, lastSeen: recent, lastAt: recent, activeMs: 2 * MINUTE, pressurePeak: 100, relayDue: 1, failovers: 0, days: { [dayKey(recent)]: 1 } },
+    // A session that was only seen has no total at all.
+    { id: 'session-fixture-legacy-seen', cwd: '/ws/other', matched: false, firstSeen: NOW - HOUR, lastSeen: NOW - HOUR },
+    // A total without a time to place it by: kept out of the timeline.
+    { id: 'session-fixture-legacy-bare', matched: true, activeMs: 5 * MINUTE },
+    // Unreadable segments fall back to the single-segment form…
+    { id: 'session-fixture-garbage', matched: true, firstSeen: NOW - HOUR, lastSeen: NOW, activeMs: MINUTE, intervals: 'garbage' },
+    // …and a readable list loses only its unreadable pairs (a reversed pair is its span).
+    { id: 'session-fixture-reversed', matched: true, firstSeen: NOW - HOUR, lastSeen: NOW, activeMs: 0, intervals: [[NOW - 600_000, 'x'], [NOW - 60_000, NOW - 120_000], null, [NOW - 30_000, NOW]] },
+    { id: 'session-fixture-empty-list', matched: true, firstSeen: NOW - HOUR, lastSeen: NOW, activeMs: 3 * MINUTE, intervals: [] },
+  ])
+  const stats = new StatsStore({ dataDir: dir, now: () => NOW })
+  assert.deepEqual(stats.load(), { events: 0, pruned: 0, sessions: 6 })
+  const segment = (id, intervals, activeMs) => {
+    const session = stats.session(id)
+    assert.deepEqual(session.intervals, intervals, id)
+    assert.equal(session.activeMs, activeMs, id)
+  }
+  segment('session-fixture-legacy', [[recent - 2 * MINUTE, recent]], 2 * MINUTE)
+  segment('session-fixture-legacy-seen', [], 0)
+  segment('session-fixture-legacy-bare', [], 0)
+  segment('session-fixture-garbage', [[NOW - MINUTE, NOW]], MINUTE)
+  segment('session-fixture-reversed', [[NOW - 120_000, NOW]], 120_000)
+  segment('session-fixture-empty-list', [[NOW - 3 * MINUTE, NOW]], 3 * MINUTE)
+  assert.equal(stats.session('session-fixture-legacy').relayDue, 1, 'the other fields are untouched')
+
+  // The session goes on from the approximation, and the index comes back in the new form.
+  stats.noteActivity({ sessionId: 'session-fixture-legacy', at: recent + MINUTE, workspaceId: 'alpha', label: 'Alpha', cwd: '/ws/alpha' })
+  assert.deepEqual(stats.session('session-fixture-legacy').intervals, [[recent - 2 * MINUTE, recent + MINUTE]])
+  stats.flush()
+  const persisted = JSON.parse(readFileSync(stats.sessionsPath, 'utf8'))
+  assert.deepEqual(persisted.sessions.find(row => row.id === 'session-fixture-legacy').intervals, [[recent - 2 * MINUTE, recent + MINUTE]])
+  assert.deepEqual(persisted.sessions.find(row => row.id === 'session-fixture-legacy-seen').intervals, [])
+  const week = stats.aggregate({ range: '7d' })
+  assert.deepEqual(
+    Object.fromEntries(week.sessions.map(row => [row.id, [row.activeMs, row.activeMsInRange]])),
+    {
+      'session-fixture-legacy': [3 * MINUTE, 3 * MINUTE],
+      'session-fixture-garbage': [MINUTE, MINUTE],
+      'session-fixture-reversed': [120_000, 120_000],
+      'session-fixture-empty-list': [3 * MINUTE, 3 * MINUTE],
+    },
+    'listed: the monitored sessions seen inside the week; the approximation lies where the row placed it',
+  )
+})
+
+test('K3 P0-2: a range counts the active time inside its window, not the lifetime of the sessions it lists', () => {
+  assert.equal(activeMsInWindow([[0, 10]], 5, 20), 5, 'cut at the start of the window')
+  assert.equal(activeMsInWindow([[0, 10]], 10, 20), 0, 'a segment that ends where the window starts is outside')
+  assert.equal(activeMsInWindow([[-5, 15]], 0, 10), 10, 'cut at both edges')
+  assert.equal(activeMsInWindow([[0, 10], [30, 35]], 5, 32), 5 + 2, 'segment by segment')
+  assert.equal(activeMsInWindow([], 0, 10), 0)
+  assert.equal(activeMsInWindow(undefined, 0, 10), 0)
+
+  const stats = store()
+  const alpha = { workspaceId: 'alpha', label: 'Alpha', cwd: '/ws/alpha' }
+  const observe = (id, times) => {
+    for (const at of times) stats.noteActivity({ sessionId: id, at, ...alpha })
+  }
+  // Active for two minutes eight days ago, and seen again now: the last 24 hours and the last 7 days hold none of it.
+  observe('s-old', [NOW - 8 * DAY, NOW - 8 * DAY + 2 * MINUTE, NOW])
+  for (const range of ['24h', '7d']) {
+    const view = stats.aggregate({ range })
+    assert.equal(view.sessions.length, 1, `${range}: the session is listed, it was seen inside the range`)
+    assert.deepEqual(view.sessions.map(row => [row.activeMs, row.activeMsInRange]), [[2 * MINUTE, 0]], range)
+    assert.deepEqual([view.totals.totalActiveMs, view.totals.avgActiveMs], [0, 0], `${range}: the pre-fix store answered 120000 / 120000`)
+  }
+  assert.deepEqual(
+    ['30d', 'all'].map(range => stats.aggregate({ range }).totals.totalActiveMs),
+    [2 * MINUTE, 2 * MINUTE],
+  )
+
+  // A single observation inside the range is no active time.
+  observe('s-once', [NOW - HOUR])
+  // A burst that straddles the start of the range: the part inside counts, the rest does not.
+  const since = rangeStart('24h', NOW)
+  observe('s-edge', [since - 2 * MINUTE, since + 3 * MINUTE])
+  const day = stats.aggregate({ range: '24h' })
+  assert.deepEqual(day.sessions.map(row => [row.id, row.activeMs, row.activeMsInRange]), [
+    ['s-old', 2 * MINUTE, 0],
+    ['s-once', 0, 0],
+    ['s-edge', 5 * MINUTE, 3 * MINUTE],
+  ])
+  assert.deepEqual([day.totals.monitoredSessions, day.totals.totalActiveMs, day.totals.avgActiveMs], [3, 3 * MINUTE, MINUTE], 'the average is per listed session')
+
+  // The same at the start of the week, from each range.
+  const weekStart = rangeStart('7d', NOW)
+  observe('s-week', [weekStart - MINUTE, weekStart + 4 * MINUTE])
+  const inRange = id => stats.aggregate({ range: '7d' }).sessions.find(row => row.id === id).activeMsInRange
+  assert.deepEqual(['s-week', 's-edge', 's-old'].map(inRange), [4 * MINUTE, 5 * MINUTE, 0])
+  assert.deepEqual(
+    ['24h', '7d', '30d', 'all'].map(range => stats.aggregate({ range }).sessions.filter(row => row.id === 's-week').map(row => row.activeMsInRange)),
+    [[], [4 * MINUTE], [5 * MINUTE], [5 * MINUTE]],
+    'outside the 24 hours the session is not even listed',
+  )
+  // A segment never reaches past "now": a clock that ran ahead is cut at the window's end.
+  observe('s-ahead', [NOW - MINUTE, NOW + 2 * MINUTE])
+  assert.deepEqual(stats.aggregate({ range: '24h' }).sessions.filter(row => row.id === 's-ahead').map(row => [row.activeMs, row.activeMsInRange]), [[3 * MINUTE, MINUTE]])
 })
 
 test('sessions beyond maxSessions are evicted by lastSeen when the index is flushed', () => {
@@ -326,6 +614,7 @@ test('range filters events, sessions and handoffs: 24h, 7d, 30d, all', () => {
   const day = stats.aggregate({ range: '24h', ...options })
   assert.deepEqual(day.totals, { monitoredSessions: 1, activeSessions: 1, relayDue: 1, handoffs: 0, failovers: 0, reviewerPicks: 2, avgActiveMs: 8 * MINUTE, totalActiveMs: 8 * MINUTE, peakPressure: 460_000 })
   assert.deepEqual(day.sessions.map(session => session.id), ['s1'])
+  assert.deepEqual(day.sessions.map(session => [session.activeMs, session.activeMsInRange]), [[8 * MINUTE, 8 * MINUTE]], 'a row keeps the lifetime total next to the part inside the range')
   assert.deepEqual(day.byDay.map(row => row.date), [dayKey(NOW - DAY), dayKey(NOW)], 'continuous local days through today')
   assert.deepEqual(day.byDay.map(row => row.relayDue), [0, 1])
   assert.deepEqual(day.byDay.map(row => row.activeSessions), [0, 1])
@@ -346,6 +635,7 @@ test('range filters events, sessions and handoffs: 24h, 7d, 30d, all', () => {
   assert.deepEqual(month.totals, { monitoredSessions: 2, activeSessions: 1, relayDue: 3, handoffs: 2, failovers: 1, reviewerPicks: 2, avgActiveMs: 5 * MINUTE, totalActiveMs: 10 * MINUTE, peakPressure: 470_000 })
   assert.equal(month.byDay.length, 31)
   assert.equal(month.byDay[0].date, dayKey(NOW - 30 * DAY))
+  assert.deepEqual(month.sessions.map(session => [session.id, session.activeMs, session.activeMsInRange]), [['s1', 8 * MINUTE, 8 * MINUTE], ['s2', 2 * MINUTE, 2 * MINUTE]], 'the whole month holds every segment of both sessions')
   assert.equal(month.byDay.reduce((sum, row) => sum + row.relayDue, 0), 3)
   assert.equal(month.byDay.reduce((sum, row) => sum + row.handoffs, 0), 2)
   assert.equal(month.byDay.reduce((sum, row) => sum + row.activeSessions, 0), 2, 'one day with activity per monitored session')
@@ -381,6 +671,7 @@ test('byWorkspace, byReviewer and the session rows', () => {
     all.sessions.map(session => [session.id, session.workspaceId, session.activeMs, session.wallMs, session.pressurePeak, session.relayDue, session.failovers, session.bootstrap, session.bootstrapKind]),
     [['s1', 'alpha', 8 * MINUTE, 2 * DAY - 4 * MINUTE, 460_000, 2, 1, true, 'granted'], ['s2', 'beta', 2 * MINUTE, 2 * MINUTE, 470_000, 1, 0, false, null]],
   )
+  assert.deepEqual(all.sessions.map(session => session.activeMsInRange), [8 * MINUTE, 2 * MINUTE], 'the all-range rows: in range is the lifetime')
   // Without configured rules the rows fall back to the label the sessions carry.
   const extra = stats.aggregate({ range: 'all', ...options, rules: [] })
   assert.deepEqual(extra.byWorkspace.map(row => row.label), ['Alpha', 'Beta'])
@@ -491,7 +782,8 @@ test('live injection → forced backfill: the relay_due is counted once, across 
   assert.equal(plugin.stats.aggregate({ range: 'all' }).totals.relayDue, 1)
   assert.equal(plugin.stats.session(id).relayDue, 1)
   assert.deepEqual(plugin.stats.recent({ kind: 'relay_due' }).map(event => [event.key, event.origin]), [[`relay_due#${notice.id}`, 'live']], 'the live record is the one that stays')
-  assert.equal(plugin.stats.session(id).activeMs, MINUTE, 'the log still contributes the activity after the live observation')
+  // The log holds the minute before the live observation as well as the one after it.
+  assert.equal(plugin.stats.session(id).activeMs, 2 * MINUTE, 'the earlier event of the log is activity too: it is not dropped for arriving after the live observation')
   plugin.dispose()
 
   // A restart loses nothing: the ledger keys keep the identity.

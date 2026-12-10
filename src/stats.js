@@ -6,8 +6,9 @@
  *
  * - `events.jsonl` — append-only ledger; rotated at 8 MB (`events.1.jsonl`,
  *   `events.2.jsonl`) and pruned by `stats.retentionDays` at load.
- * - `sessions.json` — the session index (first/last seen, active time, peak
- *   pressure, per-day activity), written atomically after a 5 s debounce.
+ * - `sessions.json` — the session index (first/last seen, the active-time
+ *   segments and their total, peak pressure, per-day activity), written
+ *   atomically after a 5 s debounce.
  *
  * Identity across live and backfill: `relay_due` and `failover` events carry
  * the plugin-generated id of the injected message (`relay_due#<message.id>`,
@@ -17,6 +18,12 @@
  *
  * Only session metadata is stored (cwd, timestamps, token counts, model
  * names) — never conversation text, and never secret-shaped fields.
+ *
+ * Active time: a session keeps its observation times as ordered segments
+ * (`intervalsOf`) and `activeMs` is their total length, so a backfill that
+ * arrives after newer observations merges into the history instead of being
+ * dropped. A range reports the part of the segments inside its window
+ * (`activeMsInRange`), never the lifetime of the sessions it lists.
  */
 
 import { randomUUID } from 'node:crypto'
@@ -32,6 +39,12 @@ export const ROTATE_KEEP = 2
 export const KEY_LIMIT = 200_000
 export const PERSIST_KEY_LIMIT = 20_000
 export const ACTIVITY_GAP_MS = 5 * 60_000
+/**
+ * The most active-time segments one session keeps. It is a bound on the size
+ * of the index and of the aggregate, not a realistic count: a session needs
+ * this many separate bursts (more than five minutes apart) to reach it.
+ */
+export const INTERVAL_LIMIT = 256
 export const DAY_MS = 86_400_000
 export const CACHE_MS = 5_000
 export const FLUSH_DELAY_MS = 5_000
@@ -64,19 +77,156 @@ export function rangeStart(range, now) {
 }
 
 /**
- * Active time of a sorted list of observation times: the sum of the gaps of
- * at most five minutes between consecutive observations.
+ * The active-time segments of a list of observation times, whatever their
+ * order: the times are sorted and de-duplicated, and every run of consecutive
+ * times at most five minutes apart becomes one segment `[start, end]` — the
+ * span from the first to the last observation of one burst of activity.
+ *
+ * The active time of a session is the total length of its segments. As the
+ * segments are built from the set of times, the result does not depend on
+ * the order the observations arrive in: a backfill of older history merges
+ * into them as if it had been seen first.
+ *
+ * @param {number[]} times observation times (ms); what is not a finite number is skipped
+ * @returns {number[][]} `[start, end]` pairs, ordered, disjoint, and more than
+ *   `ACTIVITY_GAP_MS` apart
  */
-export function activeMsOf(times) {
-  let total = 0
-  let previous
+export function intervalsOf(times) {
+  const points = []
   for (const value of Array.isArray(times) ? times : []) {
     const time = Number(value)
-    if (!Number.isFinite(time)) continue
-    if (previous !== undefined && time > previous && time - previous <= ACTIVITY_GAP_MS) total += time - previous
-    if (previous === undefined || time > previous) previous = time
+    if (Number.isFinite(time)) points.push(time)
+  }
+  points.sort((a, b) => a - b)
+  const intervals = []
+  let previous
+  for (const time of points) {
+    if (previous === undefined) intervals.push([time, time])
+    else if (time > previous) {
+      if (time - previous <= ACTIVITY_GAP_MS) intervals[intervals.length - 1][1] = time
+      else intervals.push([time, time])
+    }
+    previous = time
+  }
+  return intervals
+}
+
+/** The total length of segments: `[start, end]` pairs as `intervalsOf` returns them. */
+export function sumIntervals(intervals) {
+  let total = 0
+  for (const pair of Array.isArray(intervals) ? intervals : []) {
+    if (Array.isArray(pair)) total += pair[1] - pair[0]
   }
   return total
+}
+
+/**
+ * Active time of a list of observation times: the total length of their
+ * segments (`intervalsOf`), independent of the order they are listed in.
+ */
+export function activeMsOf(times) {
+  return sumIntervals(intervalsOf(times))
+}
+
+/**
+ * The part of the segments that lies inside `[since, until]` — the active
+ * time of a range. A segment that crosses either edge counts for its overlap
+ * only; an observation is a point in time, so a session seen once inside the
+ * range has no active time there.
+ */
+export function activeMsInWindow(intervals, since, until) {
+  let total = 0
+  for (const pair of Array.isArray(intervals) ? intervals : []) {
+    if (Array.isArray(pair)) total += Math.max(0, Math.min(pair[1], until) - Math.max(pair[0], since))
+  }
+  return total
+}
+
+/**
+ * Add one observation time to the segments of a session, in place. The time
+ * joins the segment before it, the segment after it, both at once (which
+ * fuses the two), or starts a new segment; a time a segment already covers
+ * changes nothing.
+ *
+ * Beyond `INTERVAL_LIMIT` segments the two oldest adjacent ones are fused
+ * into the span of both. That is a bound, not a normal case: the segments
+ * above it stay exact and the session keeps every millisecond it observed,
+ * but the total of that oldest part becomes an approximation — it grows by
+ * the pause that was fused in, and never beyond the wall time of the span.
+ *
+ * @returns {boolean} whether the segments changed (a repeated time is not new activity)
+ */
+function insertPoint(intervals, time) {
+  // The first segment that ends at or after `time`: everything before it ends earlier.
+  let low = 0
+  let high = intervals.length
+  while (low < high) {
+    const middle = (low + high) >>> 1
+    if (intervals[middle][1] < time) low = middle + 1
+    else high = middle
+  }
+  const next = intervals[low]
+  const previous = intervals[low - 1]
+  if (next !== undefined && time >= next[0]) return false
+  const joinsPrevious = previous !== undefined && time - previous[1] <= ACTIVITY_GAP_MS
+  const joinsNext = next !== undefined && next[0] - time <= ACTIVITY_GAP_MS
+  if (joinsPrevious && joinsNext) {
+    previous[1] = next[1]
+    intervals.splice(low, 1)
+  } else if (joinsPrevious) previous[1] = time
+  else if (joinsNext) next[0] = time
+  else intervals.splice(low, 0, [time, time])
+  while (intervals.length > INTERVAL_LIMIT) {
+    intervals[0][1] = intervals[1][1]
+    intervals.splice(1, 1)
+  }
+  return true
+}
+
+/**
+ * Segments as they are read back from the index, in the canonical form
+ * `insertPoint` maintains: ordered, fused where they overlap or lie within
+ * the gap of each other, and at most `INTERVAL_LIMIT` of them.
+ */
+function normalizeIntervals(pairs) {
+  pairs.sort((a, b) => a[0] - b[0])
+  const intervals = []
+  for (const [start, end] of pairs) {
+    const last = intervals[intervals.length - 1]
+    if (last !== undefined && start - last[1] <= ACTIVITY_GAP_MS) last[1] = Math.max(last[1], end)
+    else intervals.push([start, end])
+  }
+  while (intervals.length > INTERVAL_LIMIT) {
+    intervals[0][1] = intervals[1][1]
+    intervals.splice(1, 1)
+  }
+  return intervals
+}
+
+/**
+ * The segments of a stored session row. Rows written since the segments
+ * exist carry them (`intervals`). A row of an earlier version has only
+ * `firstSeen` / `lastSeen` / `lastAt` / `activeMs`: its recorded time becomes
+ * one segment of that length ending at the last observation — an
+ * approximation (the bursts it was made of are lost) that keeps the total
+ * and where the session was last active. Unreadable segments never throw:
+ * what is not a pair of finite numbers is dropped (a reversed pair is kept
+ * as its span), and a row left without any falls back to the single-segment
+ * form.
+ */
+function rowIntervals(row) {
+  const pairs = []
+  for (const pair of Array.isArray(row.intervals) ? row.intervals : []) {
+    if (!Array.isArray(pair)) continue
+    // Numbers only: anything else (null, "", a nested list) is damage, not a time.
+    const [start, end] = pair
+    if (typeof start !== 'number' || typeof end !== 'number' || !Number.isFinite(start) || !Number.isFinite(end)) continue
+    pairs.push(start <= end ? [start, end] : [end, start])
+  }
+  if (pairs.length > 0) return normalizeIntervals(pairs)
+  const anchor = [row.lastAt, row.lastSeen, row.firstSeen].find(value => typeof value === 'number' && Number.isFinite(value))
+  const ms = typeof row.activeMs === 'number' && Number.isFinite(row.activeMs) ? row.activeMs : 0
+  return ms > 0 && anchor !== undefined ? [[anchor - ms, anchor]] : []
 }
 
 export function isKnownKind(kind) {
@@ -142,6 +292,8 @@ function newSession(id) {
     firstSeen: undefined,
     lastSeen: undefined,
     lastAt: undefined,
+    /** Active-time segments `[start, end]` (see `intervalsOf`); `activeMs` is their total length. */
+    intervals: [],
     activeMs: 0,
     pressurePeak: 0,
     relayDue: 0,
@@ -168,6 +320,7 @@ function serializeSession(session) {
   }
   out.matched = session.matched === true
   out.activeMs = session.activeMs
+  out.intervals = (session.intervals ?? []).map(([start, end]) => [start, end])
   out.pressurePeak = session.pressurePeak
   out.relayDue = session.relayDue
   out.failovers = session.failovers
@@ -264,7 +417,14 @@ export class StatsStore {
       const list = Array.isArray(parsed?.sessions) ? parsed.sessions : []
       for (const row of list) {
         if (typeof row?.id !== 'string') continue
-        const session = { ...newSession(row.id), ...row, days: row.days && typeof row.days === 'object' ? { ...row.days } : {} }
+        const session = {
+          ...newSession(row.id),
+          ...row,
+          days: row.days && typeof row.days === 'object' ? { ...row.days } : {},
+          intervals: rowIntervals(row),
+        }
+        // The segments are the record; the stored total follows from them.
+        session.activeMs = sumIntervals(session.intervals)
         this.sessions.set(session.id, session)
       }
     } catch (error) {
@@ -395,10 +555,14 @@ export class StatsStore {
   }
 
   /**
-   * Record one activity observation of a session. `activeMs` accumulates the
-   * gaps of at most five minutes between consecutive observations; an
-   * observation older than the newest one seen (a late backfill) never adds
-   * time, so live and backfilled observations cannot double count.
+   * Record one activity observation of a session — from the live guard or
+   * from a backfill, in whatever order they arrive. The session keeps its
+   * de-duplicated observation times as ordered segments (`intervalsOf`) and
+   * `activeMs` is their total length: a new time extends the segment before
+   * it, the one after it, both, or starts a new one. So a late backfill of
+   * older history adds exactly what it saw (never less for arriving late),
+   * and a repeated observation — the re-scan of the same log — changes
+   * nothing: live and backfilled observations cannot double count.
    */
   noteActivity({ sessionId, at, cwd, workspaceId, label, root, pressure, firstSeen } = {}) {
     this.ensureLoaded()
@@ -420,11 +584,12 @@ export class StatsStore {
     const born = Number.isFinite(firstSeen) ? firstSeen : undefined
     if (born !== undefined && (session.firstSeen === undefined || born < session.firstSeen)) session.firstSeen = born
     if (session.firstSeen === undefined) session.firstSeen = time
-    if (session.lastAt === undefined || time > session.lastAt) {
-      // Only a forward observation adds time and marks its day: a late or
-      // repeated observation (re-scan of the same log) changes nothing.
-      if (session.lastAt !== undefined && time - session.lastAt <= ACTIVITY_GAP_MS) session.activeMs += time - session.lastAt
-      session.lastAt = time
+    if (session.lastAt === undefined || time > session.lastAt) session.lastAt = time
+    const intervals = session.intervals ?? (session.intervals = [])
+    if (insertPoint(intervals, time)) {
+      // A time the segments did not cover yet is new activity: it adds its
+      // length and marks its day. A repeated time adds neither.
+      session.activeMs = sumIntervals(intervals)
       bumpDay(session, time)
     }
     if (session.lastSeen === undefined || time > session.lastSeen) session.lastSeen = time
@@ -514,12 +679,12 @@ export class StatsStore {
   session(id) {
     this.ensureLoaded()
     const session = this.sessions.get(id)
-    return session === undefined ? undefined : { ...session, days: { ...session.days } }
+    return session === undefined ? undefined : copySession(session)
   }
 
   allSessions() {
     this.ensureLoaded()
-    return [...this.sessions.values()].map(session => ({ ...session, days: { ...session.days } }))
+    return [...this.sessions.values()].map(copySession)
   }
 
   /** Newest first, optional kind (comma-separated) and session filters, ≤ `limit`. */
@@ -648,7 +813,12 @@ export class StatsStore {
     }
 
     const monitored = sessions.length
-    const totalActiveMs = sessions.reduce((sum, session) => sum + (session.activeMs ?? 0), 0)
+    // The active time of a range is the part of the segments inside its
+    // window `[since, now]`; the "all" range has no window and shows the
+    // lifetime total. A session row carries both: `activeMs` is its lifetime
+    // total, `activeMsInRange` what the current range holds of it.
+    const activeInRange = session => (range === 'all' ? session.activeMs ?? 0 : activeMsInWindow(session.intervals, since, now))
+    const totalActiveMs = sessions.reduce((sum, session) => sum + activeInRange(session), 0)
     const totals = {
       monitoredSessions: monitored,
       activeSessions: [...this.sessions.values()].filter(session => session.matched && Number(session.lastSeen ?? 0) >= now - DAY_MS).length,
@@ -671,6 +841,7 @@ export class StatsStore {
         firstSeen: session.firstSeen ?? null,
         lastSeen: session.lastSeen ?? null,
         activeMs: session.activeMs,
+        activeMsInRange: activeInRange(session),
         wallMs: Math.max(0, (session.lastSeen ?? 0) - (session.firstSeen ?? 0)),
         pressurePeak: session.pressurePeak,
         relayDue: session.relayDue,
@@ -708,6 +879,11 @@ function dayKeysFrom(firstKey, today, limit) {
     out.push(key)
   }
   return out
+}
+
+/** A session as callers get it: a copy, the segments and the day counts included. */
+function copySession(session) {
+  return { ...session, days: { ...session.days }, intervals: (session.intervals ?? []).map(([start, end]) => [start, end]) }
 }
 
 function minFirstSeen(sessions, fallback) {

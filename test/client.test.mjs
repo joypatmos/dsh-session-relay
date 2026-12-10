@@ -1075,14 +1075,78 @@ describe('client.js: locale dictionaries', () => {
 const COLOR_LITERAL = /#[0-9a-fA-F]{3,8}\b|\brgba?\(|\bhsla?\(/
 const NAMED_COLORS = /\b(aqua|black|blue|fuchsia|gray|green|grey|lime|maroon|navy|olive|orange|purple|red|silver|teal|white|yellow)\b/
 
+/**
+ * Every variable the stylesheet may use, by name and not by prefix: the names
+ * DSH 0.2.2-rc.5 really defines, read off the theme package of the installed
+ * shell (`@deepseek-ai/dsh-client-ui-theme`: `src/styles/design-platform.css`
+ * for the aliases, `gradient-shadow-text.css` for the shadows, `base.css`
+ * for the fonts).
+ *
+ * A prefix check is not enough, and that is not a theory: `--dsw-alias-font-mono`
+ * and `--dsw-alias-shadow-l2` carry the right prefix and never existed, so
+ * the browser dropped both declarations and the panel quietly rendered
+ * without its monospace font and its shadows. An alias that is not in this
+ * list does not exist.
+ *
+ * This is exactly the set the stylesheet uses, no more: a variable that is
+ * added needs its name here, and one that is removed leaves the list.
+ */
+const HOST_TOKENS = Object.freeze([
+  '--dsw-alias-bg-base',
+  '--dsw-alias-bg-layer-1',
+  '--dsw-alias-bg-layer-2',
+  '--dsw-alias-bg-overlay',
+  '--dsw-alias-border-l1',
+  '--dsw-alias-border-l2',
+  '--dsw-alias-brand-primary',
+  '--dsw-alias-interactive-bg-hover',
+  '--dsw-alias-label-primary',
+  '--dsw-alias-label-primary-foreground',
+  '--dsw-alias-label-secondary',
+  '--dsw-alias-label-tertiary',
+  '--dsw-alias-state-error-primary',
+  '--dsw-alias-state-success-primary',
+  '--dsw-alias-state-warn-primary',
+  // `--dsw-*`, but not aliases of the colour theme: two of the shell's shadow levels.
+  '--dsw-shadow-lv2',
+  '--dsw-shadow-lv3',
+])
+
+/**
+ * The variables that are not `--dsw-*`. The first two are the code font of
+ * the shell: the list the user chose and then the built-in stack
+ * (`--ds-font-family-code`; the `--ds-` spelling is the host's own, and the
+ * host's components use it for monospace text), and that built-in stack on
+ * its own (`--dsh-font-family-code-default`). Both are defined in base.css.
+ * The other two are the documented frame insets of the window chrome, which
+ * the shell publishes at run time.
+ */
+const HOST_VARIABLES = Object.freeze(['--ds-font-family-code', '--dsh-font-family-code-default', '--dsh-frame-top-clearance', '--dsh-frame-leading-clearance'])
+const ALLOWED_VARIABLES = new Set([...HOST_TOKENS, ...HOST_VARIABLES])
+/** Every `--name` a text mentions, comments excluded. */
+const variablesOf = text => [...new Set(withoutComments(text).match(/--(?:dsw|ds|dsh)-[a-zA-Z0-9-]+/g) ?? [])].sort()
+/** The variables of a stylesheet the host does not define — empty when the stylesheet is sound. */
+const unknownVariables = css => variablesOf(css).filter(name => !ALLOWED_VARIABLES.has(name))
+/** The variables a stylesheet uses through `var()` without a fallback. */
+const variablesWithoutFallback = css => [...new Set([...withoutComments(css).matchAll(/var\((--[\w-]+)\s*\)/g)].map(match => match[1]))]
+function withoutComments(text) {
+  return text.replace(/\/\*[\s\S]*?\*\//g, '')
+}
+/** The font stack of every monospace rule: the shell's code font, then its built-in stack, then a plain one. */
+const MONO_STACK = 'var(--ds-font-family-code, var(--dsh-font-family-code-default, ui-monospace, SFMono-Regular, Menlo, monospace))'
+
 function styleAssertions(css) {
   assert.ok(css.length > 5_000, 'the stylesheet is inserted')
   assert.doesNotMatch(css, COLOR_LITERAL, 'no hex / rgb() / hsl() literal')
   assert.doesNotMatch(css.replace(/white-space/g, ''), NAMED_COLORS, 'no named colour')
   const used = [...css.matchAll(/var\((--[\w-]+)/g)].map(match => match[1])
   assert.ok(used.length > 100)
-  const foreign = used.filter(name => !name.startsWith('--dsw-alias-') && name !== '--dsh-frame-top-clearance' && name !== '--dsh-frame-leading-clearance')
-  assert.deepEqual([...new Set(foreign)], [], 'only host theme tokens (plus the two documented frame insets)')
+  assert.deepEqual(unknownVariables(css), [], 'only variables the host defines, by name (not by prefix)')
+  const whitelisted = new Set(variablesOf(css).filter(name => HOST_TOKENS.includes(name)))
+  assert.deepEqual(whitelisted, new Set(HOST_TOKENS), 'the whitelist is exactly the set of --dsw-* variables the stylesheet uses')
+  // A variable that is not a colour alias is never used bare: where the host
+  // lacks it, the declaration keeps a value of its own.
+  assert.deepEqual(variablesWithoutFallback(css).filter(name => !name.startsWith('--dsw-alias-')), [], 'every non-alias variable has a fallback')
   assert.doesNotMatch(css, /\[data-theme/, 'no theme override of its own')
   assert.doesNotMatch(css, /!important/)
   assert.match(css, /\.sr-root\b/)
@@ -1126,6 +1190,46 @@ describe('client.js: styles', () => {
     assert.equal(world.document.head.children.length, 1)
     assert.equal(world.document.removed.length, 1, 'the previous tag is removed')
     styleAssertions(world.document.head.children[0].textContent)
+  })
+
+  it('every variable of the stylesheet is one the host defines: the right prefix vouches for nothing', () => {
+    const css = world.document.head.children[0].textContent
+    assert.deepEqual(unknownVariables(css), [])
+    // The names of the K3 review carry the prefix of the colour theme and were
+    // never defined by the shell: the declarations fell back silently.
+    for (const name of ['--dsw-alias-font-mono', '--dsw-alias-shadow-l2', '--dsw-alias-shadow-lv2', '--dsw-alias-made-up-now', '--dsw-font-family-code-default', '--dsw-font-mono']) {
+      assert.equal(ALLOWED_VARIABLES.has(name), false, `${name} is not a variable of the host`)
+      assert.deepEqual(unknownVariables(`.x { font-family: var(${name}, monospace); box-shadow: var(${name}); }`), [name], `${name}: refused although it starts like a theme token`)
+    }
+    // A name may be spelled any way inside a comment, and a listed name is accepted.
+    assert.deepEqual(unknownVariables(`/* was var(--dsw-alias-shadow-l2) */ .x { color: var(--dsw-alias-bg-base); }`), [])
+    assert.deepEqual(unknownVariables('.x { font-family: var(--ds-font-family-code, var(--dsh-font-family-code-default, monospace)); }'), [])
+    // The prefixes of the host are three, and each name here sits under the right one:
+    // --dsw- design tokens, --dsh- shell variables, --ds- the composite code font.
+    assert.deepEqual(
+      {
+        dsw: variablesOf(css).filter(name => name.startsWith('--dsw-')).every(name => HOST_TOKENS.includes(name)),
+        dsh: variablesOf(css).filter(name => name.startsWith('--dsh-')).every(name => HOST_VARIABLES.includes(name)),
+        ds: variablesOf(css).filter(name => name.startsWith('--ds-')).every(name => HOST_VARIABLES.includes(name)),
+      },
+      { dsw: true, dsh: true, ds: true },
+    )
+    // Nothing in the whitelist is unused, so the list cannot outlive the stylesheet.
+    assert.deepEqual(
+      [...new Set([...css.matchAll(/var\((--[\w-]+)/g)].map(match => match[1]))].filter(name => !ALLOWED_VARIABLES.has(name)),
+      [],
+    )
+  })
+
+  it('monospace text uses the code font of the shell, and the two shadows are levels of the shell', () => {
+    const css = withoutComments(world.document.head.children[0].textContent)
+    const fontStacks = [...css.matchAll(/font-family:\s*([^;]+);/g)].map(match => match[1].trim())
+    assert.ok(fontStacks.length >= 3, 'the code line, the mono cell and the truncated path')
+    assert.deepEqual([...new Set(fontStacks)], [MONO_STACK], 'the list the user chose, then the built-in stack, then a plain monospace stack')
+    assert.doesNotMatch(css, /--dsw-alias-font/, 'the host defines no font alias')
+    assert.match(css, /\.sr-savebar\s*\{[^}]*box-shadow:\s*var\(--dsw-shadow-lv2, none\);/, 'the sticky save bar: the level the host gives its own bars')
+    assert.match(css, /\.sr-dialog\s*\{[^}]*box-shadow:\s*var\(--dsw-shadow-lv3, none\);/, 'the dialog: the level the host gives its floating surfaces')
+    assert.doesNotMatch(css, /--dsw-alias-shadow/, 'the host defines no shadow alias')
   })
 })
 

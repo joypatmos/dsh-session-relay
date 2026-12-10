@@ -35,9 +35,37 @@ jobs:
       - name: Show tool versions
         run: node --version && npm --version
 
-      # 零运行时依赖：没有 package-lock.json 时 `npm ci` 会报错，属预期，跳过即可。
-      - name: Install dependencies (none expected)
-        run: npm ci || true
-
-      - name: Syntax check, tests and packaging checks
+      # 本包零运行时依赖，仓库也没有 package-lock.json：这里不安装任何东西。
+      # `npm ci` 无锁文件必然报错，原先的 `|| true` 会把它和真正的安装错误
+      # 一起吞掉，所以这一步整个去掉。`npm run check` 只用 Node 内置模块；
+      # 唯一的依赖是可选 peer @deepseek-ai/schemastery，由下面的
+      # native-schema job 真实安装并验证，本 job 里找不到它时按设计 skip。
+      - name: Syntax check, tests and packaging checks (nothing to install)
         run: npm run check
+
+  # 可选 peer 的真实验证：装上真正的 @deepseek-ai/schemastery，再跑
+  # test/native-schema.test.mjs。`--no-save`：package.json 与锁文件都不动，
+  # 本包仍然零依赖。RELAY_REQUIRE_NATIVE_SCHEMA=1 让 peer 解析失败时
+  # fail 而不是 skip —— 装错了、包挪走了，都不能伪装成“不适用”。
+  native-schema:
+    name: Native schema (real @deepseek-ai/schemastery)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      RELAY_REQUIRE_NATIVE_SCHEMA: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Show tool versions
+        run: node --version && npm --version
+
+      - name: Install the optional peer (pinned, not saved)
+        run: npm install --no-save --no-audit --no-fund @deepseek-ai/schemastery@3.19.0
+
+      - name: Prove the declared schema on the genuine implementation
+        run: node --test test/native-schema.test.mjs

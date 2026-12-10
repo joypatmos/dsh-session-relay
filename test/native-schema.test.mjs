@@ -11,6 +11,13 @@
  * When it cannot be loaded the file skips and prints why: the schema is then
  * covered by config.test.mjs alone, and nothing here fails.
  *
+ * `RELAY_REQUIRE_NATIVE_SCHEMA=1` reverses that for a run that installs the
+ * peer on purpose — the `native-schema` job of `.github/workflows/ci.yml`
+ * (`npm install --no-save @deepseek-ai/schemastery@3.19.0`): there a peer
+ * that cannot be loaded is a failure, never a skip, so a broken install or a
+ * moved package cannot pass as "not applicable". The main CI job keeps the
+ * skip: it installs nothing.
+ *
  * Three layers are pinned here, in the order a native save meets them:
  *
  * 1. `Config` — the plugin's own export when it has one (the schema the
@@ -46,6 +53,12 @@ const DEMO = Object.freeze({ ...defaultConfig(), workspaces: [{ id: 'demo', matc
 
 /** schemastery's own error type, the same across ESM/CJS copies: the brand is a registered symbol. */
 const isValidationError = error => error?.[Symbol.for('ValidationError')] === true
+
+/** The only value of `RELAY_REQUIRE_NATIVE_SCHEMA` that makes the genuine implementation a requirement of this run. */
+const requiredByEnv = value => value === '1'
+const REQUIRED = requiredByEnv(process.env.RELAY_REQUIRE_NATIVE_SCHEMA)
+/** How the `native-schema` job of the workflow installs the peer. */
+const INSTALL = `npm install --no-save ${SCHEMA}@3.19.0`
 
 /** The config as the plugin reads it: every field unwrapped from its reference. */
 function plain(config) {
@@ -96,14 +109,29 @@ function loadRealSchema() {
   return { attempts }
 }
 
+/**
+ * What a run does when the real peer cannot be loaded: skip, with the reason
+ * — or, when the run requires the genuine implementation, fail with it.
+ * @param {string[]} attempts what was tried, as `loadRealSchema` reports it
+ * @param {{ required?: boolean }} [options] defaults to the switch of this run
+ * @returns {string} the reason to skip with
+ */
+function refuseUnavailable(attempts, { required = REQUIRED } = {}) {
+  const count = attempts.length
+  const reason = `real ${SCHEMA} is not loadable here (tried ${count} start location${count === 1 ? '' : 's'}: ${attempts.join('; ')})`
+  if (required) {
+    assert.fail(`${reason}. RELAY_REQUIRE_NATIVE_SCHEMA=1 makes the genuine implementation a requirement of this run, so this is a failure and not a skip: install it (${INSTALL})`)
+  }
+  return `${reason}. Without it the schema is covered by config.test.mjs alone, and nothing here fails`
+}
+
 test('the native schema on the real @deepseek-ai/schemastery', async (t) => {
   const real = loadRealSchema()
   if (real.Schema === undefined) {
     const archived = (process.env.DSH_INSTALL_DIR ?? '').includes('.asar')
     for (const attempt of real.attempts) t.diagnostic(`@deepseek-ai/schemastery not loadable from ${attempt}`)
     if (archived) t.diagnostic('$DSH_INSTALL_DIR is inside an Electron asar archive: the DSH runtime reads it, plain node cannot')
-    const count = real.attempts.length
-    return t.skip(`real ${SCHEMA} is not loadable here (tried ${count} start location${count === 1 ? '' : 's'}; the reasons are in the diagnostics above)`)
+    return t.skip(refuseUnavailable(real.attempts))
   }
 
   const { Schema, file } = real
@@ -111,6 +139,7 @@ test('the native schema on the real @deepseek-ai/schemastery', async (t) => {
   try {
     version = `${JSON.parse(readFileSync(join(dirname(file), '..', 'package.json'), 'utf8')).version} at ${file}`
   } catch { /* the version is a courtesy, not an assertion */ }
+  if (REQUIRED) t.diagnostic('RELAY_REQUIRE_NATIVE_SCHEMA=1: the genuine implementation is a requirement of this run, and it loaded')
   if (entry.Config !== undefined) t.diagnostic(`real ${SCHEMA} ${version}; Config is the plugin's own export`)
   else t.diagnostic(`real ${SCHEMA} ${version}; index.js exports no Config here (${entry.schemaStatus().reason}): the schema is built by buildConfigSchema()`)
   /** The schema under test: what cordis validates the row config with. */
@@ -284,4 +313,23 @@ test('the native schema on the real @deepseek-ai/schemastery', async (t) => {
     assert.equal(repaired.ok, true)
     assert.deepEqual(repaired.config.reviewers.candidates, JSON.parse(JSON.stringify(defaultConfig().reviewers.candidates)), 'the default candidates are back at startup')
   })
+})
+
+test('RELAY_REQUIRE_NATIVE_SCHEMA=1: a peer that cannot be loaded fails the run instead of skipping it', () => {
+  const attempts = ['this package: MODULE_NOT_FOUND', '$DSH_INSTALL_DIR: ENOTDIR']
+  // The default of every run: a skip that says what was tried.
+  assert.match(refuseUnavailable(attempts, { required: false }), /^real @deepseek-ai\/schemastery is not loadable here \(tried 2 start locations: this package: MODULE_NOT_FOUND; \$DSH_INSTALL_DIR: ENOTDIR\)\. Without it the schema is covered by config\.test\.mjs alone, and nothing here fails$/)
+  // The CI job that installs the peer: the same findings, as a failure.
+  assert.throws(() => refuseUnavailable(attempts, { required: true }), (error) => {
+    assert.equal(error?.name, 'AssertionError')
+    for (const needle of ['is not loadable here', 'MODULE_NOT_FOUND', 'ENOTDIR', 'RELAY_REQUIRE_NATIVE_SCHEMA=1', 'npm install --no-save @deepseek-ai/schemastery@3.19.0', 'a failure and not a skip']) {
+      assert.equal(error.message.includes(needle), true, `the failure names: ${needle}`)
+    }
+    return true
+  })
+  // A single start location reads as one.
+  assert.match(refuseUnavailable(['this package: MODULE_NOT_FOUND'], { required: false }), /tried 1 start location: this package: MODULE_NOT_FOUND\)/)
+  // The switch is exactly "1": nothing else turns the requirement on.
+  assert.deepEqual(['1', '0', 'true', 'yes', '', undefined].map(requiredByEnv), [true, false, false, false, false, false])
+  assert.equal(REQUIRED, requiredByEnv(process.env.RELAY_REQUIRE_NATIVE_SCHEMA), 'read once, from the environment of this run')
 })
