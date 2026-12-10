@@ -1,0 +1,972 @@
+/**
+ * dsh-session-relay — host entry.
+ *
+ * What runs here (everything else lives in ./src):
+ *
+ * 1. Configuration. The schemastery schema is loaded through an optional peer
+ *    (`@deepseek-ai/schemastery`) with `createRequire`; when it is available
+ *    the module exports it as `Config` with every GUI-editable field
+ *    `.volatile()`, and `configEditor.edit()` saves GUI writes into the active
+ *    profile patch without remounting the plugin. When any part of that path
+ *    is unavailable the plugin falls back to `$DSH_HOME/session-relay/
+ *    config.json`; `/state.persistence` reports which mode is active and why.
+ * 2. Guard. `agent/pre-step` records session activity, grants full access to
+ *    a bootstrap session whose handoff + approval verify by sha256, and folds
+ *    one relay notice into the step when the context pressure reaches the
+ *    hard line. `agent/request-error` performs the bounded A → B → C failover.
+ * 3. Tools: `relay_status`, `relay_route`, `relay_stats`, `relay_reviewers`.
+ * 4. HTTP API under `/api/dsh-session-relay` (same-origin guarded) for the
+ *    web client, plus the backfill and handoff scans behind the statistics.
+ *
+ * Every observer path is defensive: a failure logs and returns the untouched
+ * decision, so the plugin can never break a model step.
+ *
+ * Only Node built-ins and ./src/*.js are imported.
+ */
+
+import { createHash, randomUUID } from 'node:crypto'
+import { existsSync, readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { homedir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { Backfill } from './src/backfill.js'
+import {
+  CONFIG_VERSION, ConfigError, FileConfigStore, buildConfigSchema, dataDirOf, defaultConfig, isVolatileRef,
+  sanitizeConfig, unwrapVolatile, validateAndMerge,
+} from './src/config.js'
+import { SCAN_CACHE_MS, handoffRoots, scanHandoffs } from './src/handoffs.js'
+import { HttpError, PREFIX, createRouter } from './src/http.js'
+import {
+  ROUTES, alreadyInjected, bootstrapInfo, bootstrapMessageOf, buildFailoverMessage, buildRelayDueMessage,
+  isRouteFailure, surfaceMessages, scheduledPrompt, textOf,
+} from './src/protocol.js'
+import { ReviewerDirectory } from './src/reviewers.js'
+import { SESSIONS_LIMIT, StatsStore, rangeStart } from './src/stats.js'
+import { WorkspaceMatcher, createdAtOf, isSubagentHeader, pathWithin } from './src/workspaces.js'
+
+export const name = 'session-relay'
+export const inject = ['tools', 'tokenMeter', 'llm']
+/** Keep in sync with package.json (the packaging test asserts it). */
+export const version = '0.2.0'
+export const REPOSITORY_URL = 'https://github.com/joypatmos/dsh-session-relay'
+export const START_DELAY_MS = 30_000
+/** A handoff larger than this is not hashed for bootstrap verification. */
+const VERIFY_MAX_BYTES = 5 * 1024 * 1024
+
+// ---------------------------------------------------------------------------
+// Native schema (optional peer)
+// ---------------------------------------------------------------------------
+
+function loadSchema() {
+  try {
+    const require = createRequire(import.meta.url)
+    const loaded = require('@deepseek-ai/schemastery')
+    const Schema = typeof loaded === 'function' ? loaded : loaded?.default
+    if (typeof Schema !== 'function' || typeof Schema.object !== 'function') {
+      return { Schema: null, reason: 'schema-shape-unexpected' }
+    }
+    return { Schema, reason: null }
+  } catch (error) {
+    const notFound = error?.code === 'MODULE_NOT_FOUND' || error?.code === 'ERR_MODULE_NOT_FOUND'
+    return { Schema: null, reason: notFound ? 'schemastery-not-resolvable' : 'schemastery-load-failed' }
+  }
+}
+
+function buildNativeConfig() {
+  const loaded = loadSchema()
+  if (loaded.Schema === null) return { Config: undefined, reason: loaded.reason }
+  try {
+    return { Config: buildConfigSchema(loaded.Schema), reason: null }
+  } catch {
+    // A schema bug must not keep the plugin from starting: fall back to file mode.
+    return { Config: undefined, reason: 'schema-build-failed' }
+  }
+}
+
+const native = buildNativeConfig()
+
+/** schemastery `Config`, or `undefined` when the optional peer is unavailable. */
+const Config = native.Config
+export { Config }
+
+export function schemaStatus() {
+  return { available: Config !== undefined, reason: native.reason }
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+function safeWarn(ctx, message, error) {
+  try {
+    if (error === undefined) ctx?.logger?.warn?.(message)
+    else ctx?.logger?.warn?.(message, error)
+  } catch { /* logging must never break the step */ }
+}
+
+function toJson(value) {
+  return JSON.parse(JSON.stringify(value))
+}
+
+function pressureOf(ctx, agent) {
+  try {
+    const pressure = ctx.tokenMeter.contextPressure(agent.session)
+    const tokens = pressure && pressure.pressureTokens
+    return typeof tokens === 'number' && Number.isFinite(tokens) ? tokens : null
+  } catch {
+    return null
+  }
+}
+
+function contextWindowOf(ctx, agent) {
+  try {
+    const pressure = ctx.tokenMeter.contextPressure(agent.session)
+    const window = pressure && pressure.contextWindow
+    return typeof window === 'number' && Number.isFinite(window) ? window : null
+  } catch {
+    return null
+  }
+}
+
+async function routeAvailable(ctx, route) {
+  try {
+    await ctx.llm.listModels(route.provider)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function currentRouteOf(agent) {
+  try {
+    return agent.model.current() ?? null
+  } catch {
+    return null
+  }
+}
+
+function modelOf(agent) {
+  const route = currentRouteOf(agent)
+  return { model: typeof route?.model === 'string' ? route.model : undefined, provider: typeof route?.provider === 'string' ? route.provider : undefined }
+}
+
+function okRender(_args, value) {
+  return [{ type: 'text', text: JSON.stringify(value, null, 2) }]
+}
+
+const EMPTY_PARAMETERS = { type: 'object', additionalProperties: false, properties: {} }
+const OPEN_OUTPUT = { type: 'object', additionalProperties: true }
+
+/**
+ * Verify a bootstrap prompt against the handoff file and its approval record.
+ * The handoff path must stay inside the workspace (or the cwd), the approval
+ * must name the prompt's sha256, and the file must hash to it.
+ *
+ * @returns {{ handoff: string, sha: string, reviewer: string|null, verdict: string|null, relayId: string|null }|null}
+ */
+export function verifyBootstrap({ root, cwd, prompt, approvalSuffix = '.approval.json' }) {
+  const info = bootstrapInfo(prompt)
+  if (info === null) return null
+  const bases = []
+  for (const base of [root, cwd]) {
+    if (typeof base === 'string' && base !== '' && !bases.includes(base)) bases.push(base)
+  }
+  for (const base of bases) {
+    try {
+      const handoff = resolve(base, info.handoff)
+      if (!pathWithin(base, handoff) || !existsSync(handoff)) continue
+      const approvalPath = `${handoff}${approvalSuffix}`
+      if (!existsSync(approvalPath)) continue
+      const approval = JSON.parse(readFileSync(approvalPath, 'utf8'))
+      if (approval?.handoff_sha256 !== info.sha) continue
+      const bytes = readFileSync(handoff)
+      if (bytes.length > VERIFY_MAX_BYTES) continue
+      const actual = createHash('sha256').update(bytes).digest('hex')
+      if (actual !== info.sha) continue
+      return {
+        handoff: info.handoff,
+        sha: actual,
+        reviewer: typeof approval.reviewer === 'string' ? approval.reviewer : null,
+        verdict: typeof approval.verdict === 'string' ? approval.verdict : null,
+        relayId: typeof approval.relay_id === 'string' ? approval.relay_id : null,
+      }
+    } catch {
+      /* try the next base */
+    }
+  }
+  return null
+}
+
+// ---------------------------------------------------------------------------
+// Plugin
+// ---------------------------------------------------------------------------
+
+/**
+ * Mount the plugin. `apply(ctx, config)` is the cordis entry; the extra
+ * `options` are for tests (data directory, clock, schema availability).
+ */
+export function mount(ctx, config, options = {}) {
+  const now = options.now ?? Date.now
+  const startedAt = now()
+  const schemaAvailable = options.schemaAvailable ?? (Config !== undefined)
+  const home = options.home ?? process.env.DSH_HOME?.trim() ?? join(homedir(), '.dsh')
+  const dataDir = options.dataDir ?? dataDirOf(home)
+  const sessionsDir = options.sessionsDir ?? join(home, 'sessions')
+  const fileStore = options.fileStore ?? new FileConfigStore(dataDir)
+  const startupWarnings = []
+  const warn = (field, code, message) => startupWarnings.push({ field, code, message })
+
+  const matcher = new WorkspaceMatcher({ now })
+  const stats = new StatsStore({ dataDir, now })
+  const reviewerDirectory = new ReviewerDirectory({
+    now,
+    listModels: provider => ctx.llm.listModels(provider),
+    listProviders: () => ctx.llm.listProviders?.(),
+  })
+  const backfill = new Backfill({ sessionsDir, stats, matcher, config: () => current, dataDir, logger: ctx?.logger, now })
+  const verifiedBootstrapSessions = new Set()
+  const failoverCounts = new Map()
+  let current = defaultConfig()
+  let webServer = null
+  let disposed = false
+
+  const hasVolatileRefs = () => schemaAvailable && isVolatileRef(config?.enabled)
+  const cordisConfig = () => {
+    if (!config || typeof config !== 'object') return {}
+    const out = {}
+    for (const key of Object.keys(defaultConfig())) out[key] = unwrapVolatile(config[key])
+    return out
+  }
+
+  /** `native` when the schema, volatile refs, the editor and the entry line up. */
+  function persistence() {
+    if (!schemaAvailable) return { mode: 'file', reason: native.reason ?? 'schema-unavailable', schemaAvailable: false }
+    if (!hasVolatileRefs()) return { mode: 'file', reason: 'no-volatile-refs', schemaAvailable: true }
+    let editor = null
+    try {
+      editor = typeof ctx.get === 'function' ? ctx.get('configEditor') : null
+    } catch {
+      editor = null
+    }
+    if (!editor || typeof editor.edit !== 'function') return { mode: 'file', reason: 'config-editor-unavailable', schemaAvailable: true }
+    if (!ctx.fiber?.entry) return { mode: 'file', reason: 'no-loader-entry', schemaAvailable: true }
+    return { mode: 'native', reason: 'schema+config-editor', schemaAvailable: true }
+  }
+
+  /** Apply the sanitized configuration to every derived piece of state. */
+  function applyConfig() {
+    startupWarnings.length = 0
+    current = sanitizeConfig(rawConfig(), { warn }).config
+    matcher.configure(current.workspaces)
+    stats.configure({ retentionDays: current.stats.retentionDays, maxSessions: current.stats.maxSessions })
+  }
+
+  /** Re-read the configuration from its live source and re-derive cached state. */
+  function resync(reason = 'startup', { quiet = false } = {}) {
+    applyConfig()
+    scheduleBackfillTimer()
+    if (!quiet) safeWarn(ctx, `session-relay: configuration reloaded (${reason})`)
+  }
+
+  function rawConfig() {
+    if (hasVolatileRefs() && persistence().mode === 'native') return cordisConfig()
+    const stored = fileStore.exists() ? fileStore.load() : null
+    if (stored?.config) return stored.config
+    return cordisConfig()
+  }
+
+  const get = () => current
+  let fileModeWarned = false
+
+  /** Announce the fallback once per reason instead of on every save. */
+  function warnFileModeOnce(reason) {
+    if (fileModeWarned) return
+    fileModeWarned = true
+    safeWarn(ctx, `session-relay: native config unavailable (${reason}); using the file fallback`)
+  }
+
+  async function saveConfig(candidate) {
+    if (candidate === null || typeof candidate !== 'object' || Array.isArray(candidate)) {
+      throw new ConfigError('invalid_config', 'config must be an object', { config: 'config must be an object' })
+    }
+    const mode = persistence()
+    if (mode.mode === 'native') {
+      const editor = ctx.get('configEditor')
+      const entry = ctx.fiber.entry
+      // Validate first so a bad candidate is a 400 before anything is touched;
+      // the callback validates again against the entry's current raw config.
+      validateAndMerge(entry.options?.config ?? {}, candidate)
+      await editor.edit(entry, (active) => toJson(validateAndMerge(active, candidate).config))
+      if (!disposed) resync('config-editor', { quiet: true })
+    } else {
+      const result = validateAndMerge(rawConfig(), candidate)
+      fileStore.save(toJson(result.config), CONFIG_VERSION)
+      resync('file-config', { quiet: true })
+      warnFileModeOnce(mode.reason)
+    }
+    return { ok: true, config: toJson(current), warnings: startupWarnings.map(issue => ({ ...issue })), persistence: persistence() }
+  }
+
+  async function resetConfig() {
+    const mode = persistence()
+    if (mode.mode === 'native') {
+      await ctx.get('configEditor').edit(ctx.fiber.entry, () => toJson(defaultConfig()))
+      if (!disposed) resync('config-reset', { quiet: true })
+    } else {
+      fileStore.reset(toJson(defaultConfig()))
+      resync('config-reset', { quiet: true })
+    }
+    return { ok: true, config: toJson(current), warnings: [], persistence: persistence() }
+  }
+
+  // --- backfill schedule ---------------------------------------------------
+
+  const timers = { startup: null, interval: null, startupArmed: true, nextAt: null }
+
+  function clearTimers() {
+    if (timers.startup !== null) clearTimeout(timers.startup)
+    if (timers.interval !== null) clearInterval(timers.interval)
+    timers.startup = null
+    timers.interval = null
+    timers.nextAt = null
+  }
+
+  function scheduleBackfillTimer() {
+    const settings = current.stats
+    if (!settings.autoBackfill) {
+      clearTimers()
+      return
+    }
+    if (timers.interval === null || timers.intervalMinutes !== settings.rescanMinutes) {
+      if (timers.interval !== null) clearInterval(timers.interval)
+      timers.intervalMinutes = settings.rescanMinutes
+      timers.interval = settings.rescanMinutes > 0
+        ? setInterval(() => {
+          timers.nextAt = now() + settings.rescanMinutes * 60_000
+          void runBackfill()
+        }, settings.rescanMinutes * 60_000)
+        : null
+      timers.interval?.unref?.()
+    }
+    if (timers.startup === null && timers.startupArmed) {
+      // First automatic backfill shortly after start, then on the rescan interval.
+      timers.startupArmed = false
+      timers.startup = setTimeout(() => {
+        timers.startup = null
+        timers.nextAt = timers.interval === null ? null : now() + current.stats.rescanMinutes * 60_000
+        void runBackfill()
+      }, START_DELAY_MS)
+      timers.startup.unref?.()
+    }
+    timers.nextAt = timers.startup !== null
+      ? now() + START_DELAY_MS
+      : (timers.interval === null ? null : now() + Math.max(1, (timers.nextAt ?? now()) - now()))
+  }
+
+  async function runBackfill({ force = false } = {}) {
+    try {
+      const result = await backfill.run({ force })
+      // New sessions may add project roots to the handoff scan.
+      handoffs.at = 0
+      return result
+    } catch (error) {
+      safeWarn(ctx, 'session-relay: backfill failed', error)
+      return { started: false, reason: 'backfill-failed', summary: backfill.status()?.lastSummary ?? null }
+    }
+  }
+
+  // --- handoff ledger ------------------------------------------------------
+
+  const handoffs = { at: 0, rows: [], meta: { dirs: 0, entries: 0, truncated: false, warnings: [] } }
+
+  function scanHandoffsNow() {
+    const cfg = get()
+    const roots = handoffRoots(cfg.workspaces, stats.allSessions())
+    const result = scanHandoffs({ roots, now, approvalSuffix: cfg.policy.approvalSuffix })
+    handoffs.at = now()
+    handoffs.rows = result.rows
+    handoffs.meta = { roots: roots.length, dirs: result.dirs, entries: result.entries, truncated: result.truncated, warnings: result.warnings }
+    return handoffs
+  }
+
+  function handoffRows() {
+    if (now() - handoffs.at > SCAN_CACHE_MS) return scanHandoffsNow().rows
+    return handoffs.rows
+  }
+
+  // --- views ---------------------------------------------------------------
+
+  const reviewerCandidates = () => get().reviewers.candidates
+
+  function aggregate(range, limitSessions) {
+    const cfg = get()
+    return stats.aggregate({ range, limitSessions, handoffs: handoffRows(), rules: cfg.workspaces, reviewerCandidates: reviewerCandidates() })
+  }
+
+  function sessionRow(session) {
+    return {
+      id: session.id,
+      cwd: session.cwd ?? null,
+      workspaceId: session.workspaceId ?? null,
+      firstSeen: session.firstSeen ?? null,
+      lastSeen: session.lastSeen ?? null,
+      activeMs: session.activeMs,
+      wallMs: Math.max(0, (session.lastSeen ?? 0) - (session.firstSeen ?? 0)),
+      pressurePeak: session.pressurePeak,
+      relayDue: session.relayDue,
+      failovers: session.failovers,
+      bootstrap: session.bootstrap !== null,
+      bootstrapKind: session.bootstrap,
+    }
+  }
+
+  function workspaceSeen() {
+    return stats.seenCwds(30).map(row => {
+      const match = matcher.match(row.cwd)
+      return { ...row, matched: match.matched === true, workspaceId: match.matched ? match.workspaceId : null, label: match.matched ? match.label : null }
+    })
+  }
+
+  function stateView() {
+    const cfg = get()
+    const sessions = stats.allSessions().filter(session => session.matched).sort((a, b) => (b.lastSeen ?? 0) - (a.lastSeen ?? 0))
+    return {
+      ok: true,
+      version,
+      uptimeMs: Math.max(0, now() - startedAt),
+      generatedAt: now(),
+      enabled: cfg.enabled,
+      persistence: persistence(),
+      config: toJson(cfg),
+      thresholds: { soft: cfg.softThresholdTokens, hard: cfg.thresholdTokens, emergency: cfg.emergencyThresholdTokens },
+      warnings: startupWarnings.map(issue => ({ ...issue })),
+      workspace: {
+        rules: cfg.workspaces.length,
+        seen: workspaceSeen(),
+      },
+      reviewers: {
+        strategy: cfg.reviewers.strategy,
+        effort: cfg.reviewers.effort,
+        candidates: reviewerDirectory.describe(cfg.reviewers, reviewerDirectory.peek(cfg.reviewers)),
+      },
+      kpi: aggregate('all').totals,
+      recentSessions: sessions.slice(0, 20).map(sessionRow),
+      recentEvents: stats.recent({ limit: 30 }),
+      backfill: { ...backfill.status(), auto: cfg.stats.autoBackfill, rescanMinutes: cfg.stats.rescanMinutes, nextAutoAt: nextAutoAt() },
+      handoffs: { total: handoffs.rows.length, truncated: handoffs.meta.truncated, scannedAt: handoffs.at },
+      schema: { available: schemaAvailable },
+    }
+  }
+
+  /** When the next automatic backfill starts; null when none is scheduled. */
+  function nextAutoAt() {
+    return timers.nextAt === null ? null : Math.max(now(), timers.nextAt)
+  }
+
+  function statsView(query) {
+    const range = String(query?.get?.('range') ?? '7d')
+    if (rangeStart(range, now()) === null) throw new HttpError(400, 'invalid_range', 'range must be one of 24h, 7d, 30d, all')
+    const limit = Math.max(1, Math.min(Math.floor(Number(query?.number?.('limitSessions', SESSIONS_LIMIT)) || SESSIONS_LIMIT), SESSIONS_LIMIT))
+    return { ok: true, ...aggregate(range, limit) }
+  }
+
+  function handoffView() {
+    const rows = handoffRows()
+    const cfg = get()
+    return {
+      ok: true,
+      generatedAt: now(),
+      scannedAt: handoffs.at,
+      truncated: handoffs.meta.truncated,
+      scanned: { roots: handoffs.meta.roots ?? 0, dirs: handoffs.meta.dirs, entries: handoffs.meta.entries },
+      warnings: handoffs.meta.warnings.length,
+      rows: rows.map(row => ({
+        id: row.id,
+        workspaceId: row.workspaceId,
+        file: row.file,
+        name: row.name,
+        relayStatus: row.relayStatus,
+        oldSession: row.oldSession,
+        sha256: row.sha256,
+        shaPartial: row.shaPartial,
+        size: row.size,
+        mtimeMs: row.mtimeMs,
+        at: row.at,
+        approvedAt: row.approvedAt ?? null,
+        approval: row.approval,
+      })),
+    }
+  }
+
+  /** Refresh the provider catalogs (cached 60 s; `force` bypasses the cache). */
+  async function probeView({ force = false } = {}) {
+    const cfg = get()
+    if (force) reviewerDirectory.invalidate()
+    const list = await reviewerDirectory.list(cfg.reviewers)
+    return { ok: true, ...list, note: 'catalogAvailable only means the provider catalog lists the model; quota and credentials are not probed (probed=false)' }
+  }
+
+  // --- HTTP ---------------------------------------------------------------
+
+  const router = createRouter({
+    getOrigin: () => (webServer ? webServer.getOrigin?.() : undefined),
+    sensitive: () => {
+      const literals = [
+        { value: dataDir, label: '<data-dir>' },
+        { value: sessionsDir, label: '<sessions-dir>' },
+        { value: home, label: '<dsh-home>' },
+        { value: homedir(), label: '<home>' },
+        { value: process.cwd(), label: '<cwd>' },
+      ]
+      for (const rule of get().workspaces) {
+        if (rule.path) literals.push({ value: rule.path, label: '<workspace>' })
+      }
+      return literals
+    },
+    onError: error => safeWarn(ctx, 'session-relay: request failed', error),
+    health: () => ({ ok: true, version, active: get().enabled, uptimeMs: Math.max(0, now() - startedAt) }),
+    version: () => ({ name: 'dsh-session-relay', version, repositoryUrl: REPOSITORY_URL }),
+    state: () => stateView(),
+    stats: query => statsView(query),
+    ledger: query => stats.recent({ limit: Math.max(0, Math.min(Math.floor(Number(query.number('limit', 100)) || 0), 500)), kind: query.get('kind'), sessionId: query.get('sessionId') }),
+    config: () => ({ ok: true, config: toJson(get()), warnings: startupWarnings.map(issue => ({ ...issue })), persistence: persistence() }),
+    saveConfig: body => saveConfig(body),
+    resetConfig: () => resetConfig(),
+    probe: body => probeView({ force: body?.force === true }),
+    backfill: async body => {
+      const result = await runBackfill({ force: body?.force === true })
+      handoffs.at = 0
+      return { ok: result.started === true, started: result.started === true, reason: result.reason ?? null, summary: result.summary ?? null, backfill: backfill.status() }
+    },
+    resetStats: () => {
+      stats.reset()
+      backfill.state.files = {}
+      backfill.state.keys = []
+      handoffs.at = 0
+      return { ok: true }
+    },
+    handoffs: () => handoffView(),
+  })
+
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['webServer'], (webCtx) => {
+      webServer = webCtx.webServer
+      webCtx.effect(() => webCtx.webServer.register({ kind: 'prefix', path: PREFIX, handler: router }))
+    })
+  }
+
+  // --- agent hooks ---------------------------------------------------------
+
+  ctx.on('agent/pre-step', async (payload, next) => {
+    const decision = await next()
+    try {
+      const cfg = get()
+      if (!cfg.enabled || decision?.kind !== 'enter') return decision
+      const agent = payload?.agent
+      const header = agent?.session?.header
+      const cwd = header?.cwd
+      if (cfg.excludeSubagents && isSubagentHeader(header)) return decision
+      const workspace = matcher.match(cwd)
+      if (!workspace.matched) return decision
+      const sessionId = agent.session.id
+      const pressure = pressureOf(ctx, agent)
+      stats.noteActivity({
+        sessionId,
+        at: now(),
+        cwd,
+        workspaceId: workspace.workspaceId,
+        label: workspace.label,
+        root: workspace.root,
+        pressure: pressure ?? undefined,
+        firstSeen: createdAtOf(header),
+      })
+
+      if (cfg.autoFullAccess && payload.turn === 1 && payload.step === 1) {
+        const bootstrap = bootstrapMessageOf(decision.messages, cfg.policy.bootstrapMarker)
+        const proof = bootstrap === undefined ? null : verifyBootstrap({ root: workspace.root, cwd, prompt: bootstrap.prompt, approvalSuffix: cfg.policy.approvalSuffix })
+        // Only a verified scheduled bootstrap escalates; a pasted marker does not.
+        if (proof !== null && grantFullAccess(ctx, agent)) {
+          verifiedBootstrapSessions.add(sessionId)
+          stats.append({
+            kind: 'bootstrap_grant',
+            key: `bootstrap_grant#${sessionId}`,
+            origin: 'live',
+            sessionId,
+            cwd,
+            workspaceId: workspace.workspaceId,
+            handoff: proof.handoff,
+            sha256: proof.sha,
+            reviewer: proof.reviewer ?? undefined,
+            verdict: proof.verdict ?? undefined,
+            relayId: proof.relayId ?? undefined,
+          })
+        }
+      }
+
+      if (!cfg.injectOnThreshold || alreadyInjected(agent)) return decision
+      if (pressure === null || pressure < cfg.thresholdTokens) return decision
+
+      let chain = []
+      try {
+        const pick = await reviewerDirectory.pick(cfg.reviewers)
+        chain = reviewerDirectory.chainLines(cfg.reviewers, pick.candidates ?? reviewerDirectory.describe(cfg.reviewers, null))
+      } catch (error) {
+        safeWarn(ctx, 'session-relay: reviewer lookup failed', error)
+        chain = reviewerDirectory.chainLines(cfg.reviewers, reviewerDirectory.describe(cfg.reviewers, null))
+      }
+      const message = buildRelayDueMessage({
+        pressure,
+        thresholds: { soft: cfg.softThresholdTokens, hard: cfg.thresholdTokens, emergency: cfg.emergencyThresholdTokens },
+        policyPath: cfg.policy.policyPath,
+        reviewerLines: chain,
+        emergency: pressure >= cfg.emergencyThresholdTokens,
+        relayTool: existsSync(join(workspace.root, 'tools', 'session_relay.py')),
+      })
+      stats.append({
+        kind: 'relay_due',
+        key: `relay_due#${message.id}`,
+        origin: 'live',
+        sessionId,
+        cwd,
+        workspaceId: workspace.workspaceId,
+        pressureTokens: pressure,
+        thresholdTokens: cfg.thresholdTokens,
+        soft: cfg.softThresholdTokens,
+        emergency: cfg.emergencyThresholdTokens,
+        ...modelOf(agent),
+      })
+      return { ...decision, messages: [...decision.messages, message] }
+    } catch (error) {
+      safeWarn(ctx, 'session-relay: pre-step guard failed', error)
+      return decision
+    }
+  })
+
+  ctx.on('agent/request-error', async (payload, next) => {
+    try {
+      const cfg = get()
+      if (!cfg.enabled || !cfg.autoFailover) return next()
+      const { agent, provider, failure } = payload
+      const header = agent?.session?.header
+      if (cfg.excludeSubagents && isSubagentHeader(header)) return next()
+      const workspace = matcher.match(header?.cwd)
+      if (!workspace.matched) return next()
+      const sessionId = agent.session.id
+      if (!isBootstrapSession({ ctx, agent, workspace, cfg }) || !isRouteFailure(failure)) return next()
+      const fromIndex = ROUTES.findIndex(route => route.provider === provider)
+      const attempts = failoverCounts.get(sessionId) ?? 0
+      if (fromIndex < 0 || attempts >= cfg.maxFailovers) return next()
+      let target = null
+      for (const route of ROUTES.slice(fromIndex + 1)) {
+        if (await routeAvailable(ctx, route)) {
+          target = route
+          break
+        }
+      }
+      if (target === null) return next()
+      const message = buildFailoverMessage({ from: provider, to: target, code: failure?.code })
+      agent.model.select({ provider: target.provider, model: target.model, reasoningEffort: target.effort })
+      agent.followup(message)
+      failoverCounts.set(sessionId, attempts + 1)
+      stats.append({
+        kind: 'failover',
+        key: `failover#${message.id}`,
+        origin: 'live',
+        sessionId,
+        cwd: header?.cwd,
+        workspaceId: workspace.workspaceId,
+        from: provider,
+        to: target,
+        code: failure?.code,
+      })
+      return undefined
+    } catch (error) {
+      safeWarn(ctx, 'session-relay: failover failed', error)
+      return next()
+    }
+  })
+
+  ctx.on('loader/volatile-update', () => {
+    try {
+      resync('volatile-update')
+    } catch (error) {
+      safeWarn(ctx, 'session-relay: config resync failed', error)
+    }
+  })
+
+  function isBootstrapSession({ agent, workspace, cfg }) {
+    if (verifiedBootstrapSessions.has(agent?.session?.id)) return true
+    const cwd = agent?.session?.header?.cwd
+    return surfaceMessages(agent).some(message => {
+      if (message?.source?.kind !== 'schedule') return false
+      const prompt = scheduledPrompt(textOf(message))
+      if (!prompt.trimStart().startsWith(cfg.policy.bootstrapMarker)) return false
+      // A surface marker alone is not proof: re-check the handoff/approval sha.
+      return verifyBootstrap({ root: workspace.root, cwd, prompt, approvalSuffix: cfg.policy.approvalSuffix }) !== null
+    })
+  }
+
+  // --- tools ---------------------------------------------------------------
+
+  if (ctx.tools && typeof ctx.tools.register === 'function') {
+    ctx.tools.register({
+      name: 'relay_status',
+      description:
+        'Read this session\'s relay state: context pressure against the live soft/hard/emergency thresholds, the workspace rule that matched, '
+        + 'whether the relay notice was already injected, the effective permission preset, the lead route chain, the reviewer catalog '
+        + '(catalog registration only — quota and credentials are NOT verified), and a statistics summary. Use it at turn start and after large steps; '
+        + 'exit-state mapping is in the policy document named by `policy`.',
+      parameters: EMPTY_PARAMETERS,
+      output: { schema: OPEN_OUTPUT, render: okRender },
+      execute: async (_args, exec) => {
+        const agent = exec.agent
+        if (!agent) return { ok: false, reason: 'relay_status requires an owning agent session' }
+        const cfg = get()
+        const session = agent.session
+        const cwd = session?.header?.cwd
+        const pressure = pressureOf(ctx, agent)
+        const window = contextWindowOf(ctx, agent)
+        let preset = 'unknown'
+        try {
+          const presets = typeof ctx.get === 'function' ? ctx.get('permissionPresets') : null
+          if (presets && typeof presets.current === 'function') preset = presets.current(session)
+        } catch { /* keep unknown */ }
+        const state = pressure === null
+          ? 'UNKNOWN'
+          : pressure >= cfg.thresholdTokens
+            ? 'RELAY_DUE'
+            : pressure >= cfg.softThresholdTokens
+              ? 'SOFT'
+              : 'NORMAL'
+        const currentRoute = currentRouteOf(agent)
+        const matchedRoute = currentRoute === null ? undefined : ROUTES.find(route => route.provider === currentRoute.provider && route.model === currentRoute.model)
+        const workspace = matcher.match(cwd)
+        let reviewers
+        try {
+          reviewers = await reviewerDirectory.list(cfg.reviewers)
+        } catch {
+          reviewers = { ok: false, candidates: reviewerDirectory.describe(cfg.reviewers, null) }
+        }
+        return {
+          ok: true,
+          policy: cfg.policy.policyPath,
+          sessionId: session?.id ?? null,
+          cwd: cwd ?? null,
+          inProject: workspace.matched === true,
+          pressureTokens: pressure,
+          contextWindow: window,
+          thresholdTokens: cfg.thresholdTokens,
+          softThresholdTokens: cfg.softThresholdTokens,
+          emergencyThresholdTokens: cfg.emergencyThresholdTokens,
+          ratio: pressure !== null && window ? Number((pressure / window).toFixed(3)) : null,
+          state,
+          relayInjected: alreadyInjected(agent),
+          bootstrapSession: verifiedBootstrapSessions.has(session?.id) || (workspace.matched && isBootstrapSession({ agent, workspace, cfg })),
+          permissionPreset: preset,
+          currentRoute,
+          currentRouteAllowed: matchedRoute !== undefined && currentRoute.reasoningEffort === matchedRoute.effort,
+          injectOnThreshold: cfg.injectOnThreshold,
+          autoFullAccess: cfg.autoFullAccess,
+          autoFailover: cfg.autoFailover,
+          maxFailovers: cfg.maxFailovers,
+          routes: ROUTES.map(route => ({ ...route })),
+          persistence: persistence().mode,
+          configSource: persistence().mode === 'native' ? 'profile patch (config editor)' : 'file fallback',
+          workspace: { ...workspace },
+          thresholds: { soft: cfg.softThresholdTokens, hard: cfg.thresholdTokens, emergency: cfg.emergencyThresholdTokens, emergencyActive: pressure !== null && pressure >= cfg.emergencyThresholdTokens },
+          reviewers,
+          statsSummary: aggregate('all').totals,
+          backfill: backfill.status(),
+        }
+      },
+    })
+
+    ctx.tools.register({
+      name: 'relay_route',
+      description:
+        'Select the lead model route for the next model step in this session. Only the relay route chain is accepted: A ollama/deepseek-v4.1-flash:1017 '
+        + 'high, B ollama-b/deepseek-v4.1-flash:1017 high (pending), C deepseek-account/deepseek-flash max. '
+        + 'Record the actual route and reason in the handoff/ledger; never downgrade to an unlisted model.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['provider', 'model'],
+        properties: {
+          provider: { type: 'string', description: 'Registered provider route: ollama | ollama-b | deepseek-account.' },
+          model: { type: 'string', description: 'Provider-owned model id from the relay chain.' },
+          reasoningEffort: { type: 'string', description: 'high for A/B, max for C. Omitted uses the route default.' },
+        },
+      },
+      output: { schema: OPEN_OUTPUT, render: okRender },
+      execute: async (args, exec) => {
+        const agent = exec.agent
+        if (!agent) return { ok: false, reason: 'relay_route requires an owning agent session' }
+        const input = args ?? {}
+        const route = ROUTES.find(candidate => candidate.provider === input.provider && candidate.model === input.model)
+        if (!route) {
+          return {
+            ok: false,
+            reason: 'route not in the relay chain (A/B/C only)',
+            allowed: ROUTES.map(candidate => ({ provider: candidate.provider, model: candidate.model, effort: candidate.effort })),
+          }
+        }
+        const effort = input.reasoningEffort ?? route.effort
+        if (effort !== route.effort) {
+          return { ok: false, reason: `effort ${effort} is not the highest allowed for ${route.priority}`, allowedEffort: route.effort }
+        }
+        if (!(await routeAvailable(ctx, route))) {
+          return { ok: false, reason: `provider ${route.provider} is not registered` }
+        }
+        const selection = { provider: route.provider, model: route.model, reasoningEffort: route.effort }
+        agent.model.select(selection)
+        return { ok: true, selection, appliedTo: 'next model step' }
+      },
+    })
+
+    ctx.tools.register({
+      name: 'relay_stats',
+      description:
+        'Read the relay statistics ledger. action=summary returns the totals and the by-day / by-workspace / by-reviewer breakdown of a range '
+        + '(24h | 7d | 30d | all); action=sessions lists monitored sessions; action=ledger returns the newest events (relay_due, bootstrap_grant, '
+        + 'bootstrap_seen, failover, reviewer_pick). Handoffs come from the on-disk handoff scan, never from bootstrap events.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          action: { type: 'string', description: 'summary | sessions | ledger (default summary).' },
+          range: { type: 'string', description: 'summary only: 24h | 7d | 30d | all (default all).' },
+          limit: { type: 'number', description: 'Max sessions or events to return (1–500).' },
+        },
+      },
+      output: { schema: OPEN_OUTPUT, render: okRender },
+      execute: async (args) => {
+        const input = args ?? {}
+        const action = input.action === undefined || input.action === 'summary' ? 'summary' : String(input.action)
+        const limit = Math.max(1, Math.min(Math.floor(Number(input.limit) || 50), 500))
+        if (action === 'summary') {
+          const range = input.range === undefined ? 'all' : String(input.range)
+          if (rangeStart(range, now()) === null) return { ok: false, reason: 'range must be one of 24h, 7d, 30d, all' }
+          return { ok: true, ...aggregate(range, Math.min(limit, SESSIONS_LIMIT)) }
+        }
+        if (action === 'sessions') {
+          const sessions = stats.allSessions().filter(session => session.matched).sort((a, b) => (b.lastSeen ?? 0) - (a.lastSeen ?? 0))
+          return { ok: true, sessions: sessions.slice(0, limit).map(sessionRow) }
+        }
+        if (action === 'ledger') {
+          return { ok: true, events: stats.recent({ limit }) }
+        }
+        return { ok: false, reason: 'action must be summary, sessions or ledger' }
+      },
+    })
+
+    ctx.tools.register({
+      name: 'relay_reviewers',
+      description:
+        'List or pick the reviewer for the next handoff review. action=list returns every configured candidate with `catalogAvailable`; action=pick selects one. '
+        + '`catalogAvailable: true` only means the provider catalog registers the model. Nothing here proves quota, credentials or the reasoning tier: '
+        + '`probed` is always false. On a successful pick, create the review subagent with that provider/model and the configured effort.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          action: { type: 'string', description: 'list | pick (default list).' },
+        },
+      },
+      output: { schema: OPEN_OUTPUT, render: okRender },
+      execute: async (args, exec) => {
+        const input = args ?? {}
+        const cfg = get()
+        if (input.action === undefined || input.action === 'list') return reviewerDirectory.list(cfg.reviewers)
+        if (input.action !== 'pick') return { ok: false, reason: 'action must be list or pick' }
+        const result = await reviewerDirectory.pick(cfg.reviewers)
+        const sessionId = exec?.agent?.session?.id ?? null
+        if (result.ok) {
+          stats.append({
+            kind: 'reviewer_pick',
+            sessionId,
+            cwd: exec?.agent?.session?.header?.cwd,
+            workspaceId: matcher.match(exec?.agent?.session?.header?.cwd).workspaceId,
+            provider: result.candidate.provider,
+            model: result.candidate.model,
+            strategy: cfg.reviewers.strategy,
+            meta: { reason: result.reason, catalogAvailable: String(result.catalogAvailable) },
+          })
+        }
+        return {
+          ...result,
+          next: result.ok
+            ? `Create the review subagent with provider "${result.candidate.provider}", model "${result.candidate.model}", reasoningEffort "${cfg.reviewers.effort}", read-only.`
+            : 'Fix the reviewer configuration (enable a candidate whose model the provider catalog lists) before starting the review.',
+        }
+      },
+    })
+  }
+
+  // --- lifecycle ----------------------------------------------------------
+
+  // Configuration first, then the ledger: pruning uses the configured retention.
+  try {
+    applyConfig()
+  } catch (error) {
+    safeWarn(ctx, 'session-relay: configuration could not be read; defaults are in effect', error)
+  }
+  try {
+    stats.load()
+  } catch (error) {
+    safeWarn(ctx, 'session-relay: statistics could not be loaded', error)
+  }
+  scheduleBackfillTimer()
+  if (persistence().mode === 'file') warnFileModeOnce(persistence().reason)
+
+  function dispose() {
+    disposed = true
+    clearTimers()
+    try {
+      stats.flush()
+    } catch { /* best effort */ }
+  }
+  if (typeof ctx.effect === 'function') {
+    try {
+      ctx.effect(() => dispose, 'session-relay: timers and statistics')
+    } catch {
+      /* an inactive context owns no timers: nothing to register */
+    }
+  }
+
+  return {
+    get,
+    persistence,
+    saveConfig,
+    resetConfig,
+    resync,
+    runBackfill,
+    scanHandoffsNow,
+    matcher,
+    stats,
+    backfill,
+    router,
+    dispose,
+    dataDir,
+    sessionsDir,
+  }
+}
+
+function grantFullAccess(ctx, agent) {
+  try {
+    const presets = typeof ctx.get === 'function' ? ctx.get('permissionPresets') : null
+    if (!presets || typeof presets.set !== 'function') return false
+    if (presets.current(agent.session) === 'danger-full-access') return true
+    presets.set(agent.session, 'danger-full-access')
+    return true
+  } catch (error) {
+    safeWarn(ctx, 'session-relay: full-access grant failed', error)
+    return false
+  }
+}
+
+/** cordis entry. */
+export function apply(ctx, config = {}) {
+  return mount(ctx, config)
+}
+
+export default apply

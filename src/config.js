@@ -366,11 +366,11 @@ function validatePolicy(value, error, warn) {
   const policyPath = stringField(src.policyPath, 'policy.policyPath', { min: 1, max: 500 }, error)
   const bootstrapMarker = stringField(src.bootstrapMarker, 'policy.bootstrapMarker', { min: 1, max: 64 }, error)
   const approvalSuffix = stringField(src.approvalSuffix, 'policy.approvalSuffix', { min: 1, max: 32 }, error)
-  if (policyPath === undefined || bootstrapMarker === undefined || approvalSuffix === undefined) return undefined
-  if (!approvalSuffix.startsWith('.')) {
+  if (approvalSuffix !== undefined && !approvalSuffix.startsWith('.')) {
     error('policy.approvalSuffix', 'pattern', 'policy.approvalSuffix must start with a dot')
     return undefined
   }
+  if (policyPath === undefined || bootstrapMarker === undefined || approvalSuffix === undefined) return undefined
   return { policyPath, bootstrapMarker, approvalSuffix }
 }
 
@@ -385,12 +385,10 @@ function validateStats(value, error, warn) {
   const retentionDays = intField(src.retentionDays, 'stats.retentionDays', { min: LIMITS.minRetentionDays, max: LIMITS.maxRetentionDays }, error)
   const maxSessions = intField(src.maxSessions, 'stats.maxSessions', { min: LIMITS.minMaxSessions, max: LIMITS.maxMaxSessions }, error)
   const rescanMinutes = intField(src.rescanMinutes, 'stats.rescanMinutes', { min: 0, max: LIMITS.maxRescanMinutes }, error)
-  if (retentionDays === undefined || maxSessions === undefined || rescanMinutes === undefined) return undefined
-  if (typeof src.autoBackfill !== 'boolean') {
-    error('stats.autoBackfill', 'not_boolean', 'stats.autoBackfill must be a boolean')
-    return undefined
-  }
-  return { retentionDays, maxSessions, rescanMinutes, autoBackfill: src.autoBackfill }
+  const autoBackfill = typeof src.autoBackfill === 'boolean' ? src.autoBackfill : undefined
+  if (autoBackfill === undefined) error('stats.autoBackfill', 'not_boolean', 'stats.autoBackfill must be a boolean')
+  if (retentionDays === undefined || maxSessions === undefined || rescanMinutes === undefined || autoBackfill === undefined) return undefined
+  return { retentionDays, maxSessions, rescanMinutes, autoBackfill }
 }
 
 function validateUi(value, error, warn) {

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Session Relay",
+    "description": "Hands a session over to a fresh one when the context pressure reaches a threshold: choose the effective workspaces (absolute path prefix or the project.yaml project id), adjust the soft / hard / emergency lines, enable reviewer candidates and pick a selection strategy, and follow the statistics of relay triggers, handoffs, failovers and active time. Open the panel from the sidebar entry \"Session Relay\" (Overview / Statistics / Settings / Ledger). When disabled, no relay notice is injected, no access is granted and no route is failed over; statistics and tools keep working. \"Probe\" only shows that a model is listed in the provider catalog — not that quota or credentials work.",
+    "detail": "docs/DETAIL.md"
+  }
+}

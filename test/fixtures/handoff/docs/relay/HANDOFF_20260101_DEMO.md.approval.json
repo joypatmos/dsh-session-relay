@@ -1,0 +1,13 @@
+{
+  "schema": "session-relay-approval/v1",
+  "policy": "v1.0.0",
+  "relay_id": "relay-20260101100000-demo00001",
+  "handoff": "docs/relay/HANDOFF_20260101_DEMO.md",
+  "handoff_sha256": "7502d2907eba0a28197ca1c65207c068881c597859f23e3cd80c1dc7c207b3b2",
+  "relay_status": "CONTINUE",
+  "reviewer": "kimi-b/k3.1-pro",
+  "verdict": "READY",
+  "review_file": "docs/relay/HANDOFF_20260101_DEMO_K3_REVIEW.md",
+  "approved_at": "2026-01-01 10:00:00",
+  "approved_by": "session-fixture-old-0000"
+}

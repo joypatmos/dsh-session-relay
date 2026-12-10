@@ -1,0 +1,524 @@
+/**
+ * Shared fixtures and fakes of the test-suite (node:test).
+ *
+ * Everything here is fictional and self-contained: temporary DSH homes under
+ * the OS temp directory, fake cordis contexts, and session logs encoded at
+ * test time with `zstdCompressSync`. Nothing touches a real `$DSH_HOME` —
+ * mount the plugin through `mountPlugin()`, which always uses a temp home.
+ *
+ * The fakes mirror the contracts of DSH 0.2.2-rc.5 that the plugin relies on:
+ *
+ * - `agent/pre-step` / `agent/request-error` are waterfall events whose
+ *   listener receives `(payload, next)`;
+ * - `ctx.inject(deps, callback)` runs the callback only once every service
+ *   exists, with the services as properties of the scope it passes;
+ * - `ctx.effect(fn)` runs `fn` at once and keeps its return value as the
+ *   disposer of the effect.
+ */
+
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer, request as httpRequest } from 'node:http'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { zstdCompressSync } from 'node:zlib'
+
+import { mount } from '../index.js'
+import { defaultConfig } from '../src/config.js'
+
+export const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
+export const FIXTURES = join(ROOT, 'test', 'fixtures')
+export const PROJECT_ID = 'the-problem-of-pain-v2'
+
+/** One temp root per test process, removed when the process exits. */
+export const TEMP_ROOT = mkdtempSync(join(tmpdir(), 'dsh-session-relay-test-'))
+process.on('exit', () => {
+  try {
+    rmSync(TEMP_ROOT, { recursive: true, force: true })
+  } catch {
+    /* a leftover temp directory is harmless */
+  }
+})
+
+export function tempHome(label = 'home') {
+  return mkdtempSync(join(TEMP_ROOT, `${label}-`))
+}
+
+export function sha256(text) {
+  return createHash('sha256').update(text).digest('hex')
+}
+
+/**
+ * Lay out a fictional relay project: `project.yaml` with the marker id and a
+ * handoff plus its approval record.
+ * @returns {string} sha256 of the handoff document.
+ */
+export function prepareProject(root, { projectId = PROJECT_ID, file = 'docs/relay/HANDOFF.md', approve = true, reviewer = 'kimi-a/k3.1-pro' } = {}) {
+  mkdirSync(join(root, dirname(file)), { recursive: true })
+  writeFileSync(join(root, 'project.yaml'), `project:\n  id: ${projectId}\n`)
+  const handoff = '# handoff (fixture)\n\n> **旧会话**：`session-fixture-old`（lead）\n\n## 11. 复核结果\n\nrelay_status: CONTINUE\n'
+  writeFileSync(join(root, file), handoff)
+  const digest = sha256(handoff)
+  if (approve) {
+    writeApproval(root, file, { handoff_sha256: digest, reviewer, verdict: 'READY' })
+  }
+  return digest
+}
+
+export function writeApproval(root, file, record) {
+  writeFileSync(join(root, `${file}.approval.json`), JSON.stringify(record, null, 2))
+}
+
+/** A bootstrap prompt as the project's relay tool prints it. */
+export function bootstrapText(digest, file = 'docs/relay/HANDOFF.md') {
+  return `[DSH-RELAY-BOOTSTRAP]\n交接文件：${file}\nhandoff sha256：${digest}\n`
+}
+
+// --- plugin mounting -------------------------------------------------------
+
+/**
+ * Mount the plugin on a fake context inside a fresh temporary home.
+ * `schemaAvailable` defaults to false, so the deterministic file mode is used
+ * unless a test asks for the native (volatile-reference) path explicitly.
+ */
+export function mountPlugin(ctx, config = {}, options = {}) {
+  const home = options.home ?? tempHome('home')
+  return mount(ctx, config, { schemaAvailable: false, ...options, home })
+}
+
+/** A workspace rule of kind `path` with a stable id. */
+export function pathRule(path, extra = {}) {
+  return { id: 'demo', match: 'path', path, label: 'Demo', ...extra }
+}
+
+/** The default configuration with one `path` workspace rule for `root`. */
+export function demoConfig(root, extra = {}) {
+  return { ...defaultConfig(), workspaces: [pathRule(root)], ...extra }
+}
+
+/** A manually advanced clock, for everything that has a TTL or a retention. */
+export function clock(start = Date.now()) {
+  const state = { now: start }
+  return {
+    fn: () => state.now,
+    tick(ms) {
+      state.now += ms
+      return state.now
+    },
+    set(time) {
+      state.now = time
+      return state.now
+    },
+    get now() {
+      return state.now
+    },
+  }
+}
+
+/** Run `fn` with one environment variable replaced; always restored. */
+export function withEnv(name, value, fn) {
+  const previous = process.env[name]
+  if (value === undefined) delete process.env[name]
+  else process.env[name] = value
+  try {
+    return fn()
+  } finally {
+    if (previous === undefined) delete process.env[name]
+    else process.env[name] = previous
+  }
+}
+
+// --- fake cordis context ---------------------------------------------------
+
+/**
+ * Fake cordis context. Records listeners, tools, effects and the scopes the
+ * plugin injects; `services.webServer` is handed to `ctx.inject(['webServer'])`.
+ *
+ * `pressure` is a token count, or a function `(session) => number|null` for
+ * per-session or unknown pressure; `models` maps a provider to what
+ * `ctx.llm.listModels()` answers (an unlisted provider throws like a missing
+ * adapter).
+ */
+export function makeCtx(options = {}) {
+  const {
+    pressure = 100_000,
+    contextWindow = 1_048_576,
+    models = {},
+    providers = [],
+    entry,
+    editor,
+    preset = 'workspace-write',
+    grantFails = false,
+    webServer,
+  } = options
+  const listeners = new Map()
+  const tools = new Map()
+  const effects = []
+  const injected = []
+  const injects = []
+  const calls = { fullAccess: 0, listModels: [], warnings: [], errors: [], selects: [], follows: [], preset, listModelsCalls: 0 }
+  const ctx = {
+    logger: {
+      info() {},
+      debug() {},
+      warn(message, error) {
+        calls.warnings.push(`${String(message)}${error === undefined ? '' : ` ${error instanceof Error ? error.message : String(error)}`}`)
+      },
+      error(message) {
+        calls.errors.push(String(message))
+      },
+    },
+    on(event, handler) {
+      listeners.set(event, handler)
+      return () => {}
+    },
+    effect(fn, label) {
+      const dispose = fn()
+      effects.push({ label, dispose })
+      return () => {}
+    },
+    inject(deps, callback) {
+      if (typeof deps === 'function') return () => {}
+      const record = { names: Array.isArray(deps) ? deps : [deps], callback, scope: null }
+      injects.push(record)
+      runInject(record)
+      return () => {}
+    },
+    services: { webServer },
+    tools: {
+      register(tool) {
+        tools.set(tool.name, tool)
+      },
+    },
+    tokenMeter: {
+      contextPressure(session) {
+        if (typeof pressure === 'function') {
+          const value = pressure(session)
+          return value === null || value === undefined ? {} : { pressureTokens: value, contextWindow }
+        }
+        return pressure === null || pressure === undefined ? {} : { pressureTokens: pressure, contextWindow }
+      },
+    },
+    llm: {
+      async listModels(provider) {
+        calls.listModels.push(provider)
+        calls.listModelsCalls += 1
+        if (models[provider] === undefined) throw new Error(`no adapter for ${provider}`)
+        return models[provider]
+      },
+      listProviders() {
+        return providers
+      },
+    },
+    get(name) {
+      if (name === 'permissionPresets') {
+        return {
+          current: () => calls.preset,
+          set(_session, next) {
+            if (grantFails) throw new Error('preset service rejected the switch')
+            calls.fullAccess += 1
+            calls.selects.push(next)
+            calls.preset = next
+          },
+        }
+      }
+      if (name === 'configEditor') return editor
+      return undefined
+    },
+    fiber: entry === undefined ? undefined : { entry },
+  }
+
+  /** Like cordis: the callback runs only once every injected service exists. */
+  function runInject(record) {
+    if (record.names.some(name => ctx.services[name] === undefined)) return false
+    const scope = {
+      effect(fn) {
+        const dispose = fn()
+        effects.push({ label: 'inject', dispose, scope })
+        return () => {}
+      },
+    }
+    for (const name of record.names) scope[name] = ctx.services[name]
+    record.scope = scope
+    const dispose = record.callback(scope)
+    record.dispose = typeof dispose === 'function' ? dispose : null
+    injected.push({ names: record.names, scope })
+    return true
+  }
+
+  return {
+    ctx,
+    listeners,
+    tools,
+    effects,
+    injected,
+    injects,
+    calls,
+    /** Deliver a service that appeared after the plugin mounted. */
+    flushInjects() {
+      for (const record of injects) if (record.scope === null) runInject(record)
+    },
+    /** Run every disposer registered through `ctx.effect`, newest first. */
+    async runEffects() {
+      for (const effect of [...effects].reverse()) await effect.dispose?.()
+    },
+  }
+}
+
+/**
+ * Fake `webServer` service: `register()` keeps the route and hands back its
+ * disposer, `getOrigin()` answers once an origin is known and throws before.
+ */
+export function fakeWebServer({ origin = null } = {}) {
+  const routes = []
+  const server = {
+    routes,
+    origin,
+    getOrigin() {
+      if (server.origin === null) throw new Error('the web server is not bound yet')
+      return server.origin
+    },
+    register(route) {
+      if (routes.some(existing => existing.kind === route.kind && existing.path === route.path)) {
+        throw new Error(`duplicate route: ${route.kind} ${route.path}`)
+      }
+      const registered = { ...route, disposed: false }
+      routes.push(registered)
+      return () => {
+        registered.disposed = true
+        const index = routes.indexOf(registered)
+        if (index !== -1) routes.splice(index, 1)
+      }
+    },
+    /** Dispatch the way the web server matches: exact, then longest prefix. */
+    async dispatch(req, res) {
+      const hits = routes.filter(route => route.kind === 'prefix' && String(req.url ?? '').startsWith(route.path))
+      if (hits.length === 0) return false
+      await hits.sort((a, b) => b.path.length - a.path.length)[0].handler(req, res)
+      return true
+    },
+  }
+  return server
+}
+
+// --- fake agent ------------------------------------------------------------
+
+/** A fake agent bound to one session. `surface` holds session-log events. */
+export function makeAgent({ cwd, surface = [], selected, header = {}, id = 'session-fixture-1', createdAt } = {}) {
+  const events = new Map(surface.map((event, index) => [index + 1, event]))
+  const selections = selected ? [...selected] : []
+  const followups = []
+  const session = {
+    id,
+    header: { cwd, ...(createdAt === undefined ? {} : { createdAt }), ...header },
+    surface: { nodes: surface.map((_event, index) => index + 1) },
+    eventAt(seq) {
+      return events.get(seq)
+    },
+  }
+  return {
+    session,
+    model: {
+      select(selection) {
+        selections.push(selection)
+      },
+      current() {
+        return selections[selections.length - 1] ?? { provider: 'ollama', model: 'deepseek-v4.1-flash:1017', reasoningEffort: 'high' }
+      },
+    },
+    followup(message) {
+      followups.push(message)
+    },
+    selections,
+    followups,
+  }
+}
+
+export function message(text, sourceKind = 'user', id) {
+  return { ...(id === undefined ? {} : { id }), role: 'user', content: [{ type: 'text', text }], source: { kind: sourceKind } }
+}
+
+/** DSH's schedule reminder framing (single or batch). */
+export function scheduleMessage(prompt, { batch = false } = {}) {
+  const framed = batch
+    ? `[SCHEDULE REMINDER BATCH]\nThis is a scheduled message from the user\nreminders_json: ${JSON.stringify([{ schedule_id: 'schedule-fixture', occurrence_at: '2026-12-01T09:00:00+08:00', reminder_prompt: prompt }])}`
+    : `[SCHEDULE REMINDER]\nThis is a scheduled message from the user\nschedule_id_json: "schedule-fixture"\noccurrence_at: "2026-12-01T09:00:00+08:00"\nreminder_prompt_json: ${JSON.stringify(prompt)}`
+  return message(framed, 'schedule')
+}
+
+export const enter = messages => ({ kind: 'enter', messages })
+
+/** Run the plugin's `agent/pre-step` listener the way the loop does. */
+export async function preStep(made, { agent, messages = [], turn = 1, step = 1, next } = {}) {
+  const handler = made.listeners.get('agent/pre-step')
+  assert.ok(handler, 'the plugin registered agent/pre-step')
+  return handler({ agent, messages, turn, step }, next ?? (async () => enter(messages)))
+}
+
+/**
+ * Run the plugin's `agent/request-error` listener the way the loop does.
+ * The defaults are those of a failure on route A; an explicit `undefined` in
+ * `payload` is passed through untouched.
+ */
+export async function requestError(made, { next, ...payload } = {}) {
+  const handler = made.listeners.get('agent/request-error')
+  assert.ok(handler, 'the plugin registered agent/request-error')
+  const body = { turn: 1, step: 1, provider: 'ollama', failure: { code: 'QUOTA', message: 'quota exhausted' }, ...payload }
+  return handler(body, next ?? (async () => undefined))
+}
+
+/** The `user/message` session-log event DSH writes for an admitted message. */
+export function logEventOf(messageObject, { seq, time }) {
+  return { type: 'user/message', seq, time, data: JSON.parse(JSON.stringify(messageObject)) }
+}
+
+// --- session-log fixtures --------------------------------------------------
+
+export const FIXTURE_CWD = '/workspace-root/demo-project'
+export const FIXTURE_T0 = 1_765_000_000_000
+
+/** First line of a DSH v4 session log. */
+export function sessionHeader({ id, cwd = FIXTURE_CWD, createdAt = FIXTURE_T0, extra = {} } = {}) {
+  return { type: 'session', version: 4, id, createdAt, cwd, isSeeded: false, delegationDepth: 0, ...extra }
+}
+
+/** A `user/message` event. */
+export function userEvent({ seq, time, id, sourceKind = 'user', text = 'hello', extra = {} }) {
+  return { type: 'user/message', seq, time, data: { ...(id === undefined ? {} : { id }), role: 'user', content: [{ type: 'text', text }], source: { kind: sourceKind }, ...extra } }
+}
+
+/** Any other (activity-only) event. */
+export function otherEvent({ seq, time, type = 'assistant/message' }) {
+  return { type, seq, time, data: { turn: 1, step: 1 } }
+}
+
+export function toLines(events) {
+  return events.map(event => `${JSON.stringify(event)}\n`)
+}
+
+/**
+ * Encode JSONL lines into concatenated zstd frames.
+ * @param {string[]} lines
+ * @param {'single'|'per-line'|number} frames frame count, or one frame per line
+ */
+export function encodeLog(lines, frames = 'per-line') {
+  const groups = []
+  if (frames === 'per-line') {
+    for (const line of lines) groups.push([line])
+  } else {
+    const count = Math.max(1, Math.min(Number(frames) || 1, lines.length))
+    const size = Math.ceil(lines.length / count)
+    for (let index = 0; index < lines.length; index += size) groups.push(lines.slice(index, index + size))
+  }
+  return Buffer.concat(groups.map(group => zstdCompressSync(Buffer.from(group.join('')))))
+}
+
+export function frameOf(text) {
+  return zstdCompressSync(Buffer.from(text))
+}
+
+/**
+ * Write a fictional session log below a sessions directory.
+ * @returns {string} path of the log file.
+ */
+export function writeSessionLog({ sessionsDir, cwd = FIXTURE_CWD, id = 'session-fixture-1', events, header, frames = 'per-line', plain = false }) {
+  const dir = join(sessionsDir, cwd.replace(/[^A-Za-z0-9]+/g, '-').replace(/^-|-$/g, ''), `session-${id}`)
+  mkdirSync(dir, { recursive: true })
+  const lines = [`${JSON.stringify(header ?? sessionHeader({ id, cwd }))}\n`, ...toLines(events)]
+  const path = join(dir, plain ? 'session.v4.jsonl' : 'session.v4.jsonl.zstd')
+  writeFileSync(path, plain ? lines.join('') : encodeLog(lines, frames))
+  return path
+}
+
+/** DSH appends one frame per flush: add one more frame to a log. */
+export function appendFrame(path, events) {
+  appendFileSync(path, encodeLog(toLines(events), 'single'))
+}
+
+/** A catalog answer of `ctx.llm.listModels()`: models with optional efforts. */
+export function modelInfo(id, efforts) {
+  return efforts === undefined ? { id } : { id, reasoning: { efforts: efforts.map(effort => ({ id: effort })) } }
+}
+
+// --- native config fakes ---------------------------------------------------
+
+/** A config object whose fields behave like volatile references. */
+export function volatileRefs(config) {
+  const store = { ...config }
+  const refs = {}
+  for (const key of Object.keys(config)) {
+    refs[key] = Object.freeze({ get: () => store[key] })
+  }
+  return {
+    refs,
+    /** Simulate the Loader committing a volatile-only update. */
+    commit(next) {
+      for (const key of Object.keys(next)) store[key] = structuredClone(next[key])
+    },
+  }
+}
+
+/** A fake config editor that records `edit()` calls and commits volatile values. */
+export function fakeEditor({ reject, entry, volatile, afterEdit } = {}) {
+  const edits = []
+  return {
+    edits,
+    async edit(target, change) {
+      if (reject !== undefined) throw reject
+      const current = structuredClone(target.options.config ?? {})
+      const next = change(current, {})
+      edits.push({ target, next })
+      target.options.config = structuredClone(next)
+      volatile?.commit(next)
+      await afterEdit?.(next)
+    },
+  }
+}
+
+// --- HTTP ------------------------------------------------------------------
+
+/** Serve `handler` (a `(req, res)` function) on an ephemeral loopback port. */
+export async function serve(handler) {
+  const server = createServer(handler)
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', resolve)
+  })
+  const { port } = server.address()
+  return {
+    server,
+    port,
+    origin: `http://127.0.0.1:${port}`,
+    async close() {
+      server.closeAllConnections?.()
+      await new Promise(resolve => server.close(resolve))
+    },
+  }
+}
+
+/**
+ * One raw HTTP request with full control over the headers (Node's client
+ * sends `headers.host` verbatim, which a browser fetch would not).
+ */
+export function rawRequest(port, { method = 'GET', path = '/', headers = {}, body } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest({ host: '127.0.0.1', port, method, path, headers }, (res) => {
+      const chunks = []
+      res.on('data', chunk => chunks.push(chunk))
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8')
+        resolve({ status: res.statusCode, headers: res.headers, text, json: () => JSON.parse(text) })
+      })
+      res.on('error', reject)
+    })
+    req.on('error', reject)
+    if (body !== undefined) req.write(body)
+    req.end()
+  })
+}
+
+export function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms))
+}

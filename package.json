@@ -40,7 +40,7 @@
   },
   "icon": "./icon.svg",
   "scripts": {
-    "test": "node --test test/",
+    "test": "node --test test/*.test.mjs",
     "check": "node scripts/check.mjs",
     "prepack": "npm run check",
     "sample-backfill": "node scripts/sample-backfill.mjs"
