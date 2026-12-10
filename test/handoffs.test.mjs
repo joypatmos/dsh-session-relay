@@ -161,8 +161,8 @@ test('approval records: the fields that are read, normalized and refused', () =>
     relayId: 'r'.repeat(120),
     relayStatus: 'CONTINUE',
     approvedAt: local(1, 2, 10),
-    matchesFile: false, 'the record names another document than the one it sits next to
-  })
+    matchesFile: false,
+  }, 'the record names another document than the one it sits next to')
 })
 
 test('unreadable or malformed approval records count as absent', () => {
@@ -195,6 +195,7 @@ test('identical documents are one handoff; the approved copy is the one shown', 
   assert.equal(result.truncated, false, 'de-duplication is not truncation')
 
   // Without an approval the newest copy is kept; rows without a hash stay apart.
+  // The order is by time alone: an approval does not jump the queue.
   const fresh = finalizeHandoffs([
     { file: 'a.md', sha256: 'same', at: 10, approval: null },
     { file: 'b.md', sha256: 'same', at: 20, approval: null },
@@ -203,7 +204,7 @@ test('identical documents are one handoff; the approved copy is the one shown', 
     { file: 'e.md', sha256: null, at: 6, approval: null },
     null,
   ])
-  assert.deepEqual(fresh.map(row => row.file), ['c.md', 'b.md', 'e.md', 'd.md'])
+  assert.deepEqual(fresh.map(row => row.file), ['b.md', 'c.md', 'e.md', 'd.md'])
   assert.equal(finalizeHandoffs(fresh, 2).length, 2)
   assert.equal(ROW_LIMIT, 200)
 })
@@ -230,11 +231,13 @@ test('the scan stays inside the workspace and inside its bounds', (t) => {
   const safe = scanHandoffs({ roots: [{ workspaceId: 'demo', root: linked }] })
   assert.deepEqual(safe.rows.map(row => row.file), ['docs/relay/HANDOFF_real.md'])
 
-  // Names: the prefix is matched case-insensitively; other files are not handoffs.
+  // Names: the prefix is matched case-insensitively; other files are not
+  // handoffs. The three carry distinct texts: identical copies would be
+  // de-duplicated into one row.
   const named = tempHome('handoff-names')
-  writeDocument(named, ['relay'], 'HANDOFF_upper.md')
-  writeDocument(named, ['relay'], 'handoff_lower.md')
-  writeDocument(named, ['relay', 'sub'], 'HANDOFF_nested.md')
+  writeDocument(named, ['relay'], 'HANDOFF_upper.md', '# upper (fixture)\n')
+  writeDocument(named, ['relay'], 'handoff_lower.md', '# lower (fixture)\n')
+  writeDocument(named, ['relay', 'sub'], 'HANDOFF_nested.md', '# nested (fixture)\n')
   writeDocument(named, ['relay'], 'HANDOFF.md.txt')
   writeDocument(named, ['relay'], 'HANDOFF.md.approval.json')
   writeDocument(named, ['relay'], 'NOTES.md')
@@ -316,13 +319,14 @@ test('scan roots: every path rule, and the recent project roots of project-id ru
     { workspaceId: 'orphan' },
     { workspaceId: 'some-old-rule', root: '/gone', lastSeen: 50 },
   ]
+  // Five most recent roots; a root hit by two sessions ranks by its latest hit.
   assert.deepEqual(handoffRoots(rules, sessions), [
     { workspaceId: 'alpha', root: '/ws/alpha' },
     { workspaceId: 'legacy', root: '/clones/b' },
     { workspaceId: 'legacy', root: '/clones/c' },
+    { workspaceId: 'legacy', root: '/clones/a' },
     { workspaceId: 'legacy', root: '/clones/e' },
     { workspaceId: 'legacy', root: '/clones/f' },
-    { workspaceId: 'legacy', root: '/clones/d' },
   ])
   assert.equal(PROJECT_ROOTS_LIMIT, 5)
   assert.deepEqual(handoffRoots([], sessions), [])
@@ -334,14 +338,17 @@ test('through the plugin: the ledger route, the KPI source, the range and the sc
   const root = join(home, 'ws')
   cpSync(FIXTURE_ROOT, root, { recursive: true })
   // Fixed times: the draft was written on Jan 5, the plugin runs on Jan 8.
-  utimesSync(join(root, DRAFT), local(1, 5, 9), local(1, 5, 9))
+  // (`utimesSync` reads a plain number as seconds, so it takes Date objects.)
+  const draftTime = new Date(local(1, 5, 9))
+  utimesSync(join(root, DRAFT), draftTime, draftTime)
   const time = clock(local(1, 8, 12))
   const made = makeCtx()
   const plugin = mountPlugin(made.ctx, demoConfig(root), { home, now: time.fn })
 
-  // Three bootstrap grants in the ledger are not three handoffs.
+  // Three bootstrap grants in the ledger are not three handoffs. The grants
+  // belong to the session that is already monitored, as they do live.
   plugin.stats.noteActivity({ sessionId: 's0', at: local(1, 1, 12), workspaceId: 'demo', label: 'Demo', cwd: root })
-  for (const key of ['g1', 'g2', 'g3']) plugin.stats.append({ kind: 'bootstrap_grant', key, at: local(1, 6, 12), sessionId: 's1', workspaceId: 'demo' })
+  for (const key of ['g1', 'g2', 'g3']) plugin.stats.append({ kind: 'bootstrap_grant', key, at: local(1, 6, 12), sessionId: 's0', workspaceId: 'demo' })
   assert.equal(plugin.stats.aggregate({ range: 'all' }).totals.handoffs, 0, 'the bare aggregate knows no scan; the plugin passes it in')
   const scanned = plugin.scanHandoffsNow()
   assert.equal(scanned.rows.length, 2)
@@ -397,10 +404,11 @@ test('through the plugin: the ledger route, the KPI source, the range and the sc
     await server.close()
   }
 
-  // The scan is cached for a minute and refreshed afterwards.
+  // The scan is cached for a minute and refreshed afterwards. (Each new
+  // document has its own text: identical copies would be de-duplicated.)
   plugin.scanHandoffsNow()
   const before = time.now
-  writeDocument(root, ['relay'], 'HANDOFF_20260108_NEW.md')
+  writeDocument(root, ['relay'], 'HANDOFF_20260108_NEW.md', '# new (fixture)\n')
   const cached = (await pluginHandoffs(plugin)).json()
   assert.equal(cached.scannedAt, before, 'inside the cache window nothing is rescanned')
   assert.equal(cached.rows.length, 2)
@@ -409,7 +417,7 @@ test('through the plugin: the ledger route, the KPI source, the range and the sc
   assert.ok(refreshed.scannedAt > before)
   assert.equal(refreshed.rows.length, 3, 'the new handoff appears once the cache expired')
   // A backfill invalidates the scan at once (new sessions may add project roots).
-  writeDocument(root, ['relay'], 'HANDOFF_20260109_NEWER.md')
+  writeDocument(root, ['relay'], 'HANDOFF_20260109_NEWER.md', '# newer (fixture)\n')
   await plugin.runBackfill()
   assert.equal((await pluginHandoffs(plugin)).json().rows.length, 4)
   // Saving the workspace rules reaches the scan as well.

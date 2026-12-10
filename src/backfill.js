@@ -186,6 +186,56 @@ export function extractEvents({ sessionId, cwd, workspaceId, events, marker = '[
   return out
 }
 
+/**
+ * Every session log below a sessions directory, newest first (modification
+ * time): both directory forms of the store, regular files named like a
+ * session log, at most `MAX_LISTED_FILES`. Read-only; symbolic links are
+ * never followed and an unreadable directory is left out.
+ *
+ * @returns {Array<{path: string, rel: string, sessionId: string, mtimeMs: number, size: number}>}
+ */
+export function listSessionLogs(sessionsDir) {
+  const out = []
+  let root
+  try {
+    root = readdirSync(sessionsDir, { withFileTypes: true })
+  } catch {
+    return out
+  }
+  for (const cwdEntry of root) {
+    if (!cwdEntry.isDirectory() || cwdEntry.isSymbolicLink()) continue
+    const cwdDir = join(sessionsDir, cwdEntry.name)
+    let sessionDirs
+    try {
+      sessionDirs = readdirSync(cwdDir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const sessionEntry of sessionDirs) {
+      if (!sessionEntry.isDirectory() || sessionEntry.isSymbolicLink() || !SESSION_DIR.test(sessionEntry.name)) continue
+      const sessionDir = join(cwdDir, sessionEntry.name)
+      let files
+      try {
+        files = readdirSync(sessionDir, { withFileTypes: true })
+      } catch {
+        continue
+      }
+      for (const file of files) {
+        if (!file.isFile() || !LOG_FILE.test(file.name)) continue
+        const path = join(sessionDir, file.name)
+        try {
+          const stat = statSync(path)
+          out.push({ path, rel: relative(sessionsDir, path), sessionId: sessionEntry.name.replace(SESSION_DIR, '$1'), mtimeMs: Math.floor(stat.mtimeMs), size: stat.size })
+        } catch {
+          /* vanished between listing and stat */
+        }
+        if (out.length >= MAX_LISTED_FILES) return out.sort((a, b) => b.mtimeMs - a.mtimeMs)
+      }
+    }
+  }
+  return out.sort((a, b) => b.mtimeMs - a.mtimeMs)
+}
+
 export class Backfill {
   /**
    * @param {{ sessionsDir: string, stats: object, matcher: { match(cwd: string): object }, config: () => object,
@@ -243,45 +293,7 @@ export class Backfill {
 
   /** Every session log under the sessions directory, newest first. */
   listFiles() {
-    const out = []
-    let root
-    try {
-      root = readdirSync(this.sessionsDir, { withFileTypes: true })
-    } catch {
-      return out
-    }
-    for (const cwdEntry of root) {
-      if (!cwdEntry.isDirectory() || cwdEntry.isSymbolicLink()) continue
-      const cwdDir = join(this.sessionsDir, cwdEntry.name)
-      let sessionDirs
-      try {
-        sessionDirs = readdirSync(cwdDir, { withFileTypes: true })
-      } catch {
-        continue
-      }
-      for (const sessionEntry of sessionDirs) {
-        if (!sessionEntry.isDirectory() || sessionEntry.isSymbolicLink() || !SESSION_DIR.test(sessionEntry.name)) continue
-        const sessionDir = join(cwdDir, sessionEntry.name)
-        let files
-        try {
-          files = readdirSync(sessionDir, { withFileTypes: true })
-        } catch {
-          continue
-        }
-        for (const file of files) {
-          if (!file.isFile() || !LOG_FILE.test(file.name)) continue
-          const path = join(sessionDir, file.name)
-          try {
-            const stat = statSync(path)
-            out.push({ path, rel: relative(this.sessionsDir, path), sessionId: sessionEntry.name.replace(SESSION_DIR, '$1'), mtimeMs: Math.floor(stat.mtimeMs), size: stat.size })
-          } catch {
-            /* vanished between listing and stat */
-          }
-          if (out.length >= MAX_LISTED_FILES) return out.sort((a, b) => b.mtimeMs - a.mtimeMs)
-        }
-      }
-    }
-    return out.sort((a, b) => b.mtimeMs - a.mtimeMs)
+    return listSessionLogs(this.sessionsDir)
   }
 
   /** Public state of the last and any running pass. */

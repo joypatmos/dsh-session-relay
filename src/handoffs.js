@@ -166,8 +166,12 @@ export function readHandoff(path, { workspaceId, root, approvalSuffix = '.approv
   }
 }
 
-/** De-duplicate identical documents and order newest first (≤ `limit`). */
-export function finalizeHandoffs(rows, limit = ROW_LIMIT) {
+/**
+ * Every distinct handoff of `rows`, newest first: identical documents are
+ * one handoff (the approved copy, else the newest one); rows without a hash
+ * stay apart.
+ */
+function mergeHandoffs(rows) {
   const bySha = new Map()
   const rest = []
   for (const row of rows) {
@@ -183,9 +187,12 @@ export function finalizeHandoffs(rows, limit = ROW_LIMIT) {
       bySha.set(row.sha256, row)
     }
   }
-  const merged = [...bySha.values(), ...rest]
-    .sort((a, b) => (b.at - a.at) || a.file.localeCompare(b.file))
-  return merged.slice(0, limit)
+  return [...bySha.values(), ...rest].sort((a, b) => (b.at - a.at) || a.file.localeCompare(b.file))
+}
+
+/** De-duplicate identical documents and order newest first (≤ `limit`). */
+export function finalizeHandoffs(rows, limit = ROW_LIMIT) {
+  return mergeHandoffs(rows).slice(0, limit)
 }
 
 function priority(entry) {
@@ -261,8 +268,11 @@ export function scanHandoffs({ roots = [], now = Date.now, approvalSuffix = '.ap
       }
     }
   }
-  const final = finalizeHandoffs(rows)
-  return { rows: final, dirs, entries, truncated: truncated || final.length < rows.length, warnings }
+  const merged = mergeHandoffs(rows)
+  // Truncated means a handoff may be missing: a bound cut the walk short, or
+  // the row limit cut the ledger. Identical copies collapsing into one row
+  // lose nothing and are not truncation.
+  return { rows: merged.slice(0, ROW_LIMIT), dirs, entries, truncated: truncated || merged.length > ROW_LIMIT, warnings }
 }
 
 /**
