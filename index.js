@@ -35,7 +35,7 @@ import {
   sanitizeConfig, unwrapVolatile, validateAndMerge,
 } from './src/config.js'
 import { SCAN_CACHE_MS, handoffRoots, scanHandoffs } from './src/handoffs.js'
-import { HttpError, PREFIX, createRouter } from './src/http.js'
+import { HttpError, PREFIX, createRouter, sanitizeMessage } from './src/http.js'
 import {
   ROUTES, alreadyInjected, bootstrapInfo, bootstrapMessageOf, buildFailoverMessage, buildRelayDueMessage,
   isRouteFailure, surfaceMessages, scheduledPrompt, textOf,
@@ -278,6 +278,19 @@ export function mount(ctx, config, options = {}) {
   const get = () => current
   let fileModeWarned = false
 
+  /** Issues of a save for the GUI: what the validator dropped, then what the reload found. */
+  function issuesOf(...lists) {
+    const seen = new Set()
+    const out = []
+    for (const issue of lists.flat()) {
+      const key = `${issue.field}\u0000${issue.code}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push({ ...issue })
+    }
+    return out
+  }
+
   /** Announce the fallback once per reason instead of on every save. */
   function warnFileModeOnce(reason) {
     if (fileModeWarned) return
@@ -290,21 +303,29 @@ export function mount(ctx, config, options = {}) {
       throw new ConfigError('invalid_config', 'config must be an object', { config: 'config must be an object' })
     }
     const mode = persistence()
+    let warnings = []
     if (mode.mode === 'native') {
       const editor = ctx.get('configEditor')
       const entry = ctx.fiber.entry
       // Validate first so a bad candidate is a 400 before anything is touched;
       // the callback validates again against the entry's current raw config.
-      validateAndMerge(entry.options?.config ?? {}, candidate)
-      await editor.edit(entry, (active) => toJson(validateAndMerge(active, candidate).config))
+      warnings = validateAndMerge(entry.options?.config ?? {}, candidate).warnings
+      await editor.edit(entry, (active) => {
+        const result = validateAndMerge(active, candidate)
+        warnings = result.warnings
+        return toJson(result.config)
+      })
       if (!disposed) resync('config-editor', { quiet: true })
     } else {
       const result = validateAndMerge(rawConfig(), candidate)
+      warnings = result.warnings
       fileStore.save(toJson(result.config), CONFIG_VERSION)
       resync('file-config', { quiet: true })
       warnFileModeOnce(mode.reason)
     }
-    return { ok: true, config: toJson(current), warnings: startupWarnings.map(issue => ({ ...issue })), persistence: persistence() }
+    // The validator's warnings (unknown fields that were dropped, §5.3) are
+    // reported here: the stored config is already clean when it is re-read.
+    return { ok: true, config: toJson(current), warnings: issuesOf(warnings, startupWarnings), persistence: persistence() }
   }
 
   async function resetConfig() {
@@ -508,21 +529,44 @@ export function mount(ctx, config, options = {}) {
 
   // --- HTTP ---------------------------------------------------------------
 
+  /** Host paths that must never reach a client. */
+  const sensitiveLiterals = () => {
+    const literals = [
+      { value: dataDir, label: '<data-dir>' },
+      { value: sessionsDir, label: '<sessions-dir>' },
+      { value: home, label: '<dsh-home>' },
+      { value: homedir(), label: '<home>' },
+      { value: process.cwd(), label: '<cwd>' },
+    ]
+    for (const rule of get().workspaces) {
+      if (rule.path) literals.push({ value: rule.path, label: '<workspace>' })
+    }
+    return literals
+  }
+
+  /**
+   * A refused edit reaches the GUI with the editor's own words (§5.1:
+   * "editor 拒绝/高优先层覆盖时原样报告给 GUI"), sanitized — an editor
+   * error may name a profile file. Validation errors keep their 400.
+   */
+  const editFailure = (error) => {
+    if (error instanceof HttpError || error?.name === 'ConfigError') return error
+    return new HttpError(409, 'config_edit_failed', sanitizeMessage(error?.message ?? String(error), sensitiveLiterals()), {})
+  }
+
+  /** A native write: after validation only the editor can fail here. */
+  const nativeWrite = async (write) => {
+    if (persistence().mode !== 'native') return write()
+    try {
+      return await write()
+    } catch (error) {
+      throw editFailure(error)
+    }
+  }
+
   const router = createRouter({
     getOrigin: () => (webServer ? webServer.getOrigin?.() : undefined),
-    sensitive: () => {
-      const literals = [
-        { value: dataDir, label: '<data-dir>' },
-        { value: sessionsDir, label: '<sessions-dir>' },
-        { value: home, label: '<dsh-home>' },
-        { value: homedir(), label: '<home>' },
-        { value: process.cwd(), label: '<cwd>' },
-      ]
-      for (const rule of get().workspaces) {
-        if (rule.path) literals.push({ value: rule.path, label: '<workspace>' })
-      }
-      return literals
-    },
+    sensitive: sensitiveLiterals,
     onError: error => safeWarn(ctx, 'session-relay: request failed', error),
     health: () => ({ ok: true, version, active: get().enabled, uptimeMs: Math.max(0, now() - startedAt) }),
     version: () => ({ name: 'dsh-session-relay', version, repositoryUrl: REPOSITORY_URL }),
@@ -530,8 +574,8 @@ export function mount(ctx, config, options = {}) {
     stats: query => statsView(query),
     ledger: query => stats.recent({ limit: Math.max(0, Math.min(Math.floor(Number(query.number('limit', 100)) || 0), 500)), kind: query.get('kind'), sessionId: query.get('sessionId') }),
     config: () => ({ ok: true, config: toJson(get()), warnings: startupWarnings.map(issue => ({ ...issue })), persistence: persistence() }),
-    saveConfig: body => saveConfig(body),
-    resetConfig: () => resetConfig(),
+    saveConfig: body => nativeWrite(() => saveConfig(body)),
+    resetConfig: () => nativeWrite(() => resetConfig()),
     probe: body => probeView({ force: body?.force === true }),
     backfill: async body => {
       const result = await runBackfill({ force: body?.force === true })
@@ -964,9 +1008,19 @@ function grantFullAccess(ctx, agent) {
   }
 }
 
-/** cordis entry. */
+/**
+ * cordis entry.
+ *
+ * A plugin body may hand back only a disposer or nothing: an API object makes
+ * cordis fail the fiber with `TypeError: Invalid effect`. The cleanup is
+ * registered through `ctx.effect` inside `mount`; the mounted API itself is
+ * reached through `mount()` (tests and embedders).
+ *
+ * The module deliberately has no default export. The Loader unwraps a module
+ * with `exports.default ?? exports`, so a default export would hide the
+ * sibling `Config` / `inject` / `name` exports from it: no schema (hence no
+ * volatile references and no native persistence) and no service gating.
+ */
 export function apply(ctx, config = {}) {
-  return mount(ctx, config)
+  mount(ctx, config)
 }
-
-export default apply

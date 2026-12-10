@@ -637,8 +637,12 @@ export function validateAndMerge(current, candidate) {
   // block, or one threshold pinned by hand): repair it to a complete object
   // before overlaying the candidate, exactly as startup would.
   const currentConfig = sanitizeConfig(base).config
-  const merged = mergeConfig(currentConfig, candidate)
-  return assertValidConfig(merged)
+  // The merge is what drops an unknown field of the candidate; collect those
+  // so the caller can report them next to the validator's own warnings.
+  const dropped = []
+  const merged = mergeConfig(currentConfig, candidate, { warn: (field, code, message) => dropped.push({ field, code, message }) })
+  const result = assertValidConfig(merged)
+  return { ...result, warnings: dedupeIssues([...dropped, ...result.warnings]) }
 }
 
 /** Data directory of the plugin: `$DSH_HOME/session-relay`. */
