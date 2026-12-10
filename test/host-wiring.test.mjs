@@ -31,7 +31,7 @@ import { pathToFileURL } from 'node:url'
 
 import * as entry from '../index.js'
 import { START_DELAY_MS } from '../index.js'
-import { defaultConfig, validateConfig } from '../src/config.js'
+import { defaultConfig, isVolatileRef, validateConfig } from '../src/config.js'
 import { PREFIX } from '../src/http.js'
 import {
   demoConfig, fakeWebServer, makeAgent, makeCtx, mountPlugin, preStep, tempHome, volatileRefs, withEnv,
@@ -264,7 +264,10 @@ test('native wiring: the config editor saves a complete validated config that st
     // The references cordis handed apply() are the stable ones: updated in place, still recognised.
     assert.equal(config.thresholdTokens.get(), 200_000)
     assert.equal(Object.isFrozen(config.thresholdTokens), true)
-    assert.equal(Object.isFrozen(config.thresholdTokens.get), true)
+    // cosmokit 1.9.0 freezes the reference object only (`Object.freeze` is
+    // shallow): its `get` closure is an ordinary, unfrozen function. What the
+    // plugin relies on is its own predicate, which must keep answering yes.
+    assert.equal(isVolatileRef(config.thresholdTokens), true, 'still recognised by the plugin after the Loader wrote it')
   }
 
   // The Loader notifies the fiber; the plugin re-reads the references — no remount.
