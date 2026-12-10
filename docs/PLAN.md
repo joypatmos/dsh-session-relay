@@ -1,6 +1,6 @@
-# dsh-session-relay v0.2.0 — 实施方案（Lead 草案 r2，已按 K3 r1 修订）
+# dsh-session-relay v0.2.0 — 实施方案（Lead 草案 r3，已按 K3 r1+r2 修订）
 
-> 状态：待 K3.1 Pro 复审（r2）
+> 状态：待 K3.1 Pro 复审（r3）
 > 作者：lead（DeepSeek-V4.1-Flash）
 > 日期：2026-12-10
 > 目标仓库：`$HOME/work/dsh-session-relay` → `https://github.com/<account>/dsh-session-relay`（public）
@@ -43,13 +43,13 @@
 - **G2 工作区选择**：两条规则：①绝对路径前缀；②项目标记（向上查找 `project.yaml` 的 `project.id`）。默认只有一条项目标记规则 `the-problem-of-pain-v2`，保证旧项目开箱即用且仓库无绝对路径。可增删改，保存后立即生效。
 - **G3 阈值可调**：硬线 / 软线 / 紧急线三条阈值可调（默认 450k / 430k / 480k），前后端双重校验；保存后热生效（volatile 配置，不重启插件）。
 - **G4 复核方多选**：候选可多选/启用/禁用（默认 kimi-a / kimi-b / kimi-c 的 `k3.1-pro`），策略「任意已注册（自动探测）/ 固定优先级」；`relay_reviewers` 工具供 lead 探测并选定；注入文本必须列出当前生效复核方链。**语义严格区分「目录已注册」与「额度/凭据已验证」**。
-- **G5 基础统计**：按日、按会话（运行时长/触发次数/峰值压力）、按工作区、按复核方（picks/handoffs）聚合；KPI 汇总；历史回填（支持多帧 zstd 会话日志）；`relay_stats` 工具。
+- **G5 基础统计**：按日、按会话（运行时长/触发次数/峰值压力）、按工作区、按复核方（picks/handoffs）聚合；KPI 汇总；历史回填（支持多帧 zstd 会话日志）；**P0 最小 handoff 扫描与聚合**（KPI「累计交接」的数据来源）；`relay_stats` 工具。
 - **G6 保留旧行为**：注入去重、bootstrap 仅凭真实 approval sha 提权（手动 marker 不提权）、failover 最多 2 次且非路由错误不切换、子代理不参与。
 - **G7 工程化**：`npm run check` 全绿；MIT LICENSE；中英 README；`docs/DETAIL.md`；原创 `icon.svg`；GitHub Actions CI；推送到 public 仓库。
 
 ### 2.2 P1（P0 测试全绿后按序做；做不完写入 Backlog，不阻断 P0 验收）
 
-- 台账页（扫描 `HANDOFF_*.md` + `.approval.json`，展示 reviewer/verdict/sha）；
+- 台账 **UI 页**（展示 P0 扫描结果）；
 - 统计页 SVG 柱状/条形图、CSV/JSON 导出；
 - `round-robin` 复核方策略；
 - 更完整的双语润色、亮暗主题细节打磨。
@@ -73,10 +73,11 @@
 | AC1 | 安装后 GUI | 侧边栏出现「会话接力」图标；点击进入主面板；设置/统计页签可切换；无控制台 slot 崩溃。**视觉项在无浏览器控制时只能标记「待用户目检」**，不得虚报通过 |
 | AC2 | 默认配置 | 首次运行：1 条项目标记规则 + 450k/430k/480k + kimi-a/b/c 三候选（启用，策略 first-available）；持久化模式在 `/state.persistence` 中报告为 `config-editor` 或 `file` |
 | AC3 | 工作区 | 新增路径工作区 `<tmp>/foo` 保存后，`<tmp>/foo/sub` 命中、`<tmp>/foobar` 不命中（`path.relative` 边界）；删除后立即失效；project-id 规则可命中任意深度的 cwd |
-| AC4 | 阈值 | 硬线改 200000 保存后，fake ctx 压力 210000 注入一次、190000 不注入；非法值（soft≥hard、hard>emergency、非整数、越界）被 400 拒绝且持久层不变 |
+| AC4 | 阈值 | 同时把软/硬/紧急改为 180000/200000/240000 保存后，fake ctx 压力 210000 注入一次、190000 不注入；非法值（soft≥hard、hard>emergency、非整数、越界）被 400 拒绝且持久层不变 |
 | AC5 | 复核方 | 只启用 kimi-b 时注入文本只列 kimi-b；`relay_reviewers pick` 返回 `{probed:false, catalogAvailable:true}` 语义与原因；全部不可用返回 `ok:false`；effort 必须是枚举且若模型目录声明 efforts 则校验包含该值 |
 | AC6 | 统计 | `/stats` 返回 totals/byDay/byWorkspace/byReviewer/sessions；手造 3 条 relay_due 数字正确；range 过滤正确；activeMs = 相邻活动间隔 ≤5min 的累加 |
-| AC7 | 回填 | 多帧 zstd fixture（两次 `zstdCompressSync` 追加）能完整解析；真实 `$DSH_HOME/sessions` 上历史 relay 可统计；重复回填不重复计数；bootstrap 回填事件命名 `bootstrap_seen`（**不是** grant） |
+| AC7 | 回填 | 多帧 zstd fixture（两次 `zstdCompressSync` 追加）能完整解析；真实 `$DSH_HOME/sessions` 能解析出会话与活动时间、不崩溃；重复回填不重复计数；live 注入后强制回填仍只计一次（统一 key=`relay_due#<message.id>`）；bootstrap 回填事件命名 `bootstrap_seen`（**不是** grant）。注：本机历史日志可能没有 relay_due，计数正确性以 fixture 为准 |
+| AC7b | handoff 扫描（P0） | 路径工作区与 project-id 近期 cwd 根上找到 `HANDOFF_*.md`；无 approval 时仍返回行（reviewer/verdict 为 null）；fixture 断言 reviewer/verdict/sha/range；KPI「累计交接」来自该扫描而非 bootstrap 事件 |
 | AC8 | 安全 | 跨站 Origin POST 403；非 JSON POST 415；超大 body 413；错误信息统一 sanitized，不回显 `DSH_HOME`/数据目录绝对路径 |
 | AC9 | 回归 | bootstrap sha 匹配 → 提权并记 `bootstrap_grant`；sha 不匹配/缺 approval/手动 marker → 不提权；failover A→B→C 最多 2 次；非路由错误不切换；子代理会话不注入不 failover |
 | AC10 | 工具 | `relay_status` 返回动态阈值、workspace 命中详情、reviewers、stats 摘要；`relay_route` 白名单行为不变；`relay_stats` 可用 |
@@ -85,7 +86,7 @@
 
 | ID | 场景 | 期望 |
 |---|---|---|
-| AC11 | 台账 | `/handoffs` 扫描路径工作区，返回 HANDOFF + approval 的 reviewer/verdict/sha；无文件返回空数组 |
+| AC11 | 台账 UI | 台账页展示 P0 扫描结果（表 + RELAY_STATUS + 审批人 + verdict + sha + 路径复制） |
 | AC12 | 导出/图表 | 统计页图与 CSV/JSON 导出可用；CSV 转义正确 |
 | AC13 | 发布 | public 仓库创建、`main` 推送成功、网页可访问；`npm pack --dry-run` 文件清单符合 `files` |
 
@@ -93,6 +94,7 @@
 
 - 单元/集成测试通过 = 「逻辑验证通过」；
 - `plugin_manager install_bundle` 返回 `applied` 且 `curl /health` 成功 = 「Host 在线验证通过」；
+- native 持久化验证：插件在线时 `POST /config` 改阈值 → `GET /state` 读回 → 只读检查 profile patch 已写入（不手改）→ 恢复原值；若安装返回 restart-required 无法执行，记为「待重启验证」；
 - 无浏览器控制时，侧边栏图标/页签渲染 = 「待用户目检」，不得记为通过；
 - 若安装返回 `restart-required`，AC1 的在线部分记为「待重启验证」，交付报告明确写出。
 
@@ -112,7 +114,7 @@
 │ 回退（若原生不可用）→ $DSH_HOME/session-relay/config.json（原子写，/state 报告模式）          │
 │ 统计仓 stats.js     → events.jsonl（追加/轮转/裁剪）+ sessions.json（防抖落盘）               │
 │ 回填   backfill.js  → $DSH_HOME/sessions/**/session.v*.jsonl[.zstd]（多帧解压、增量水位）     │
-│ 台账   handoffs.js  → 路径工作区 HANDOFF_*.md + *.approval.json（P1）                         │
+│ 台账   handoffs.js  → 路径工作区 HANDOFF_*.md + *.approval.json（P0 扫描/聚合）               │
 │ 复核方 reviewers.js → 候选目录、ctx.llm.listModels 目录可见性探测（60s 缓存）、策略选择       │
 │ HTTP   http.js      → 同源门卫 + 路由表 + 统一错误                                            │
 │ 守卫   index.js     → agent/pre-step 注入/去重/提权；agent/request-error failover             │
@@ -268,7 +270,9 @@ Config = z.object({
   "model":"<model-id>", "provider":"<provider>", "meta":{} }
 ```
 
-`kind`：`relay_due`、`bootstrap_grant`（**仅 live 校验+提权成功**）、`failover`、`reviewer_pick`、`backfill_relay_due`、`bootstrap_seen`（仅日志推断）、`handoff_seen`（仅台账展示，不计数）。事件唯一键：live 用 uuid；回填用 `sessionId#seq#kind`。
+`kind`：`relay_due`（含 `origin:'live'|'backfill'`）、`bootstrap_grant`（**仅 live 校验+提权成功**）、`bootstrap_seen`（仅日志推断）、`failover`（含 origin）、`reviewer_pick`、`handoff_seen`（仅台账展示，不计数）。
+
+**统一去重身份（跨 live/回填）**：`relay_due#<注入消息 message.id>` —— 注入消息由插件生成 id，live 记录该 id，回填从会话日志同一条 `user/message.id` 读出；无 id 的历史消息回退 `relay_due#<sessionId>#<seq>`。`failover` 同理用 failover 消息 id。写入前查全局 key 集合（容量上限 200k，LRU 淘汰最旧）；**强制回填不得与 live 事件双计**（K3 P0-6 回归测试）。
 
 ### 9.3 会话运行时长
 
@@ -299,14 +303,15 @@ Config = z.object({
 
 - 路径：`$DSH_HOME/sessions/<encoded-cwd>/session-<id>/session.v*.jsonl[.zstd]`。
 - **多帧解压**：DSH 每次 flush 追加独立 zstd frame；单次 `zstdDecompressSync` 只能解首帧。实现 `decompressZstdFrames(buffer)`：扫描每帧 magic/头，逐帧 `zstdDecompressSync` 后拼接；容忍伪 magic、损坏/截断尾帧（保留已解出部分并记 warning）。算法独立实现并加注释说明原因；测试用两次 `zstdCompressSync` 追加构造多帧 fixture，并含截断尾帧用例。**不可**以「整文件失败降级 warning」代替。
-- 解析：header/首个事件取 cwd 与 createdAt（实际形状：`type:"session"`、`version:4`、`createdAt`、`cwd`；事件时间字段为 `time`——以真实日志与参考测试桩为准，实施时先抽样只读验证）；`user/message` 且 `source.kind === 'session-relay'` → `backfill_relay_due`（key `sessionId#seq#kind`）；`source.kind === 'schedule'` 且 prompt 含 bootstrap marker → **`bootstrap_seen`**（不推断提权）；事件 time 序列用于 activeMs。
+- 解析：header/首个事件取 cwd 与 createdAt（实际形状：`type:"session"`、`version:4`、`createdAt`、`cwd`；事件时间字段为 `time`——以真实日志与参考测试桩为准，实施时先抽样只读验证）；`user/message` 且 `source.kind === 'session-relay'` → `relay_due`（`origin:'backfill'`，key=`relay_due#<message.id>`，缺失时回退 `sessionId#seq`）；`source.kind === 'schedule'` 且 prompt 含 bootstrap marker → **`bootstrap_seen`**（不推断提权）；事件 `time` 序列用于 activeMs。真实日志形状已抽样确认：首行 `{type:'session',version:4,id,createdAt,cwd,...}`，其后事件含 `seq`/`time`/`data`，`user/message` 含 `data.id`。
 - 增量水位：`backfill.json` 按 `{mtimeMs,size}` 跳过未变文件；`lastSeq` 只处理尾部新事件；已导入 key 集合去重（容量上限 200k，超出淘汰最旧）。retention 裁剪事件**不影响**去重（去重靠水位，不靠事件表）。
 - 分片非阻塞：每次最多 300 文件或 8 秒；状态在 `/state.backfill`；`POST /backfill` 可强制全量（忽略水位，仍按 key 去重）。
 - 启动延迟 30s 首次自动回填（`autoBackfill`），之后每 `rescanMinutes` 分钟增量。
 - 安全：只读 `$DSH_HOME/sessions` 与生效工作区；单文件 ≤64MB；不跟随工作区外符号链接。
 
-### 9.6 台账（P1）
+### 9.6 台账（P0 扫描/聚合 + P1 UI）
 
+- **P0 必须交付** `src/handoffs.js` 扫描 + `/handoffs` 聚合 + 测试（KPI「累计交接」唯一数据源）；台账 UI 页/图表/导出为 P1。
 - 扫描根：`match:'path'` 工作区 + project-id 规则近期命中 cwd 根（≤5）。
 - 候选：`<root>/docs/relay/HANDOFF_*.md`、`<root>/docs/evidence/*/HANDOFF_*.md`（深度 ≤4，目录 ≤500，文件 ≤500）；读前 64KB 解析 `RELAY_STATUS`、`旧会话`（尽力）；同目录 `<file>.approval.json` 解析 reviewer/verdict/handoff_sha256/relay_id/approved_at；sha 实测（≤512KB）；按 sha 去重；按 `approvedAt ?? mtime` 倒序，≤200 条。
 
@@ -333,7 +338,7 @@ Config = z.object({
 | POST | `/probe` | 候选 `catalogAvailable` + providers（缓存 60s） |
 | POST | `/backfill` | 启动回填，返回 started/summary |
 | POST | `/stats/reset` | `{confirm:true}` 清空 events/sessions（配置不动） |
-| GET | `/handoffs`（P1） | 台账列表 |
+| GET | `/handoffs` | 台账列表（P0 数据源） |
 
 安全（本机 loopback 部署）：
 
@@ -404,12 +409,13 @@ dsh-session-relay/
 ├── src/stats.js               # ledger、sessions、聚合、裁剪
 ├── src/zstd-frames.js         # 多帧解压（独立实现）
 ├── src/backfill.js            # 会话日志扫描解析
-├── src/handoffs.js            # P1 台账扫描
+├── src/handoffs.js            # P0 台账扫描/聚合
 ├── src/reviewers.js           # 候选/目录探测/策略
 ├── src/http.js                # 路由表/门卫/JSON 工具
 ├── test/*.test.mjs            # P0 ≥12 个测试
 ├── test/fixtures/             # 会话日志（含多帧 zstd）、handoff
 ├── scripts/check.mjs          # node --check + 测试 + 打包静态校验
+├── scripts/sample-backfill.mjs# 只读抽样真实会话日志，打印解析统计（不写数据目录）
 ├── README.md / README.en.md
 ├── CHANGELOG.md / LICENSE / .gitignore
 └── .github/workflows/ci.yml
@@ -425,14 +431,14 @@ Host 只 import Node 内置与 `./src/*.js`（`@deepseek-ai/schemastery` 为可�
 - 迁移：新默认值与旧生产配置一致（450/430/480、注入开、提权开、failover 开/2、项目标记规则），行为不变；旧 cordis 自定义值需在 GUI 重设（README 说明）。
 - 安装流程（lead 收口执行，全部记录）：
   1. 记录旧包路径/版本、profile 当前 bundle 列表、旧插件行配置（只读）；
-  2. 备份 `$DSH_HOME/profiles/<profile>/package.json` 与 `cordis.patch.yml` 到 `/tmp`（不改写，只备份）；
+  2. 备份 `$DSH_HOME/profiles/<profile>/package.json` 与 `cordis.patch.yml` 到 `<backup-dir>`（不改写，只备份）；
   3. `plugin_manager remove_bundle`（旧同名 bundle）→ `plugin_manager install_bundle <abs path>`；观察 `application` 值；
   4. 成功则 `curl /health`；若 `restart-required`，记录并在交付报告标注「待重启验证」；
   5. 核对 profile 中只有一份 `dsh-session-relay` bundle/row，无双实例；
   6. 失败回滚：恢复备份文件 + 重新 `install_bundle` 旧路径 +（如需要）重启。
 - 公开仓库：`gh repo create dsh-session-relay --public --source=. --push`；topics：`dsh-plugin`、`deepseek-harness`、`session-relay`、`context-window`、`plugin`。
 - 打包：`npm pack --dry-run --json` 核对 `files` 清单（本地目录安装不受 files 过滤，发布包必须核对）。
-- 公开前扫描：`/Users/`、`$HOME`、密钥样式、真实 session id、内网地址 → 全部替换为占位符。
+- 公开前扫描：本机绝对路径前缀、`$HOME` 实际值、密钥样式、真实 session id、内网地址 → 全部替换为占位符（具体匹配规则只放在 CI 扫描脚本与本地命令中，不写进公开文档正文）。
 
 ---
 
@@ -451,19 +457,20 @@ Host 只 import Node 内置与 `./src/*.js`（`@deepseek-ai/schemastery` 为可�
 
 | 测试 | 覆盖 |
 |---|---|
-| `config.test.mjs` | 默认值、字段校验逐条、跨字段、未知字段、合并、file 模式原子写/reset、native 模式 fake configEditor 调用与拒绝路径 |
+| `config.test.mjs` | 默认值、字段校验逐条、跨字段、未知字段、合并、file 模式原子写/reset、**file 模式「写盘→新实例重新加载」读回**、非法写入后文件内容不变、native 模式 fake configEditor 调用与拒绝路径 |
 | `workspaces.test.mjs` | path.relative 边界、`/a/foobar` 不命中、任意深度 project-id、子代理排除、缓存失效 |
-| `guard.test.mjs` | 阈值上下、注入一次、enabled=false、非工作区、紧急文案、surface 去重（fake ctx） |
-| `bootstrap.test.mjs` | sha 正常/篡改、缺 approval、手动 marker、turn/step 条件、grant 事件 |
+| `guard.test.mjs` | 阈值上下、注入一次、enabled=false、非工作区、紧急文案、surface 去重、**穿过软线不产生事件/计数**（fake ctx） |
+| `bootstrap.test.mjs` | sha 正常/篡改、缺 approval、手动 marker、turn/step 条件、grant 事件、**提权失败不写 bootstrap_grant** |
 | `failover.test.mjs` | A→B、B→C、最多 2 次、非路由错误、未注册 provider、子代理 |
-| `stats.test.mjs` | 追加/轮转/裁剪、totals/byDay/byWorkspace/byReviewer、range、activeMs、sessions 淘汰、retention 后强制回填不双计 |
+| `stats.test.mjs` | 追加/轮转/裁剪、totals/byDay/byWorkspace/byReviewer、range、activeMs、sessions 淘汰、**live 注入→强制回填仍只计一次**（统一 message.id key）、retention 裁剪后去重仍正确 |
 | `zstd-frames.test.mjs` | 单帧/双帧/三帧/截断尾帧/伪 magic |
-| `backfill.test.mjs` | 多帧 fixture 解析、水位去重、重复回填、cwd 归属、`bootstrap_seen` 命名 |
-| `reviewers.test.mjs` | 策略、目录探测缓存、全不可用、effort 校验、catalogAvailable 语义 |
+| `backfill.test.mjs` | 多帧 fixture 解析、水位去重、重复回填、cwd 归属、`bootstrap_seen` 命名、真实日志抽样（存在则跑，不存在则 skip 并打印原因） |
+| `reviewers.test.mjs` | 策略、目录探测缓存、全不可用、effort 枚举与目录校验、catalogAvailable/probed 语义、**不出现「已验证可用」字样** |
 | `api.test.mjs` | 每路由 200/400/403/405/413/415、GET 无 Origin 放行、POST 无 Origin 拒绝、错误脱敏 |
-| `host-wiring.test.mjs` | `ctx.inject(['webServer'])` 注册 prefix/路由；effect cleanup 后路由注销；configEditor 接线（mock） |
-| `handoffs.test.mjs`（P1） | 目录扫描、approval 解析、sha、去重、范围 |
-| `client.test.mjs` | window/React 桩驱动 apply：注册 main+sidebar.panellist；四个页签（或3+1）组件渲染；保存失败保留草稿；CSV 转义（P1）；locale zh/en 键一致；CSS 仅 token；定时器/style cleanup |
+| `host-wiring.test.mjs` | `ctx.inject(['webServer'])` 注册 prefix/路由；effect cleanup 后路由注销；configEditor 接线（fake entry/editor）；Config 存在时 volatile 路径与不存在时 file 路径都能装配 |
+| `handoffs.test.mjs`（**P0**） | 目录扫描、approval 解析（缺 approval 时 reviewer/verdict=null）、sha、去重、范围、fixture 工作区边界 |
+| `native-schema.test.mjs` | 能加载真实 `@deepseek-ai/schemastery` 时：Config 默认值可解析、每个可编辑字段带 volatile 元数据、min/max 拒绝非法值、跨字段校验；加载不到时 **skip 并打印原因**（CI 仍跑 stub 方案） |
+| `client.test.mjs` | window/React 桩驱动 apply：注册 main+sidebar.panellist；逐页签（概览/统计/设置，P1 台账）构造元素树；保存失败保留草稿；导出转义（P1）；locale zh/en 键一致；CSS 仅 token；`ctx.effect` 定时器/style cleanup |
 | `packaging.test.mjs` | package.json/exports/files/patch、locale meta、icon、无绝对路径/密钥、node --check、`npm pack --dry-run` 清单 |
 
 验收命令：
@@ -478,6 +485,16 @@ npm run check
 ```bash
 curl -s "$DSH_GUI_URL/api/dsh-session-relay/health"
 curl -s "$DSH_GUI_URL/api/dsh-session-relay/state"
+# native 持久化（仅插件在线时）：改阈值 -> 读回 -> 恢复
+curl -s -X POST -H 'content-type: application/json' -H "Origin: $DSH_GUI_URL" \
+  -d '{"...":"完整配置"}' "$DSH_GUI_URL/api/dsh-session-relay/config"
+```
+
+真实数据只读抽样（回填正确性）：
+
+```bash
+npm run check
+node scripts/sample-backfill.mjs --limit 20   # 只读，打印解析统计，不写入数据目录
 ```
 
 ---
@@ -524,10 +541,15 @@ curl -s "$DSH_GUI_URL/api/dsh-session-relay/state"
 | P1-4 client 测试 | 采纳 | §16 增加页签/保存失败/CSV/cleanup |
 | P1-5 回滚 | 采纳 | §14 备份/回滚/单实例核对/npm pack |
 | P1-6 范围 | 采纳 | §2 P0/P1 分层，P1 不阻断 |
+| r2 P0-5 handoff 统计未闭环 | 采纳 | 最小 handoff 扫描/聚合/测试移入 P0（§2.1 G5、§9.6、AC7b）；仅 UI 页留 P1 |
+| r2 P0-6 live/回填双计 | 采纳 | §9.2/§9.5 统一 key=`relay_due#<message.id>`（回填读 `user/message.id`），增加 live→强制回填回归 |
+| r2 P0-7 验收不可执行 | 采纳 | AC4 改为合法三元组；§3.3/§16 增加 native 持久化、file 重载读回、非法写入不变、提权失败无 grant、soft 无事件、真实 schema 测试 |
+| r2 P1-7 仓库清洁 | 采纳 | §14 改用 `<backup-dir>` 占位符，敏感匹配规则移入 CI 脚本 |
 
 ## 20. 评审记录
 
 | 轮次 | 评审方 | verdict | P0 | P1 | 结论/修复 |
 |---|---|---|---|---|---|
 | r1 | K3.1 Pro | NEEDS_FIX | 5 | 6 | 见 §19，已全部修订 |
-| r2 | K3.1 Pro | 待审 | - | - | - |
+| r2 | K3.1 Pro | NEEDS_FIX | 3 | 1 | handoff 统计进 P0、统一去重、验收可执行性、仓库清洁；已修订 |
+| r3 | K3.1 Pro | 待审 | - | - | - |
