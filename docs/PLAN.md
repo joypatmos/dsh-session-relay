@@ -1,6 +1,6 @@
 # dsh-session-relay v0.2.0 — 实施方案（Lead 草案 r3，已按 K3 r1+r2 修订）
 
-> 状态：待 K3.1 Pro 复审（r3）
+> 状态：**K3.1 Pro r3 READY / P0=0**（2026-12-10），进入施工
 > 作者：lead（DeepSeek-V4.1-Flash）
 > 日期：2026-12-10
 > 目标仓库：`$HOME/work/dsh-session-relay` → `https://github.com/<account>/dsh-session-relay`（public）
@@ -552,4 +552,4 @@ node scripts/sample-backfill.mjs --limit 20   # 只读，打印解析统计，�
 |---|---|---|---|---|---|
 | r1 | K3.1 Pro | NEEDS_FIX | 5 | 6 | 见 §19，已全部修订 |
 | r2 | K3.1 Pro | NEEDS_FIX | 3 | 1 | handoff 统计进 P0、统一去重、验收可执行性、仓库清洁；已修订 |
-| r3 | K3.1 Pro | 待审 | - | - | - |
+| r3 | K3.1 Pro | **READY** | 0 | 0 | 方案通过，可进入 GLM-5.4 施工 |
