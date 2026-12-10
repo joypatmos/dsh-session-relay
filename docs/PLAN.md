@@ -3,7 +3,7 @@
 > 状态：**K3.1 Pro r3 READY / P0=0**（2026-12-10），进入施工
 > 作者：lead（DeepSeek-V4.1-Flash）
 > 日期：2026-12-10
-> 目标仓库：`$HOME/work/dsh-session-relay` → `https://github.com/<account>/dsh-session-relay`（public）
+> 目标仓库：`$HOME/work/dsh-session-relay` → `https://github.com/<account>/dsh-session-relay`（**先 private，稳定后再转 public**）
 > 运行环境：DeepSeek Harness 0.2.2-rc.5（Desktop 打包版；Web GUI 由 `dsh-host-webserver` 提供，同机 loopback）
 
 > 说明：本文档将随仓库公开。**不得**写入本机绝对路径、用户名、密钥或真实会话内容；示例一律用 `<workspace-root>`、`$HOME`、`<session-id>` 等占位符。
@@ -88,7 +88,7 @@
 |---|---|---|
 | AC11 | 台账 UI | 台账页展示 P0 扫描结果（表 + RELAY_STATUS + 审批人 + verdict + sha + 路径复制） |
 | AC12 | 导出/图表 | 统计页图与 CSV/JSON 导出可用；CSV 转义正确 |
-| AC13 | 发布 | public 仓库创建、`main` 推送成功、网页可访问；`npm pack --dry-run` 文件清单符合 `files` |
+| AC13 | 发布 | **private** 仓库创建、`main` 推送成功、账号可访问；`npm pack --dry-run` 文件清单符合 `files`；公开待稳定后由用户决定 |
 
 ### 3.3 验证状态规则（不虚报）
 
@@ -436,7 +436,7 @@ Host 只 import Node 内置与 `./src/*.js`（`@deepseek-ai/schemastery` 为可�
   4. 成功则 `curl /health`；若 `restart-required`，记录并在交付报告标注「待重启验证」；
   5. 核对 profile 中只有一份 `dsh-session-relay` bundle/row，无双实例；
   6. 失败回滚：恢复备份文件 + 重新 `install_bundle` 旧路径 +（如需要）重启。
-- 公开仓库：`gh repo create dsh-session-relay --public --source=. --push`；topics：`dsh-plugin`、`deepseek-harness`、`session-relay`、`context-window`、`plugin`。
+- 仓库：`gh repo create dsh-session-relay --private --source=. --push`（用户 2026-12-10 指示：先私密，稳定后再公开）；稳定后 `gh repo edit --visibility public` 并加 topics：`dsh-plugin`、`deepseek-harness`、`session-relay`、`context-window`、`plugin`。
 - 打包：`npm pack --dry-run --json` 核对 `files` 清单（本地目录安装不受 files 过滤，发布包必须核对）。
 - 公开前扫描：本机绝对路径前缀、`$HOME` 实际值、密钥样式、真实 session id、内网地址 → 全部替换为占位符（具体匹配规则只放在 CI 扫描脚本与本地命令中，不写进公开文档正文）。
 
@@ -520,7 +520,7 @@ node scripts/sample-backfill.mjs --limit 20   # 只读，打印解析统计，�
 1. `$HOME/work/dsh-session-relay` 完整 git 仓库，`npm run check` 全绿；
 2. P0 代码/测试/README（中英）/LICENSE/CHANGELOG/icon/DETAIL/CI 齐全；
 3. P1 按序尽力，未完成项写入 README Backlog；
-4. public GitHub 仓库创建并推送成功；
+4. GitHub 仓库（先 private）创建并推送成功；
 5. `plugin_manager` 安装完成并记录 `application` 状态；能在线验证的项留证，不能的明确标注；
 6. 交付报告：完成项、验证证据、未验证项与原因、旧插件迁移/回滚说明、后续 Backlog。
 
@@ -553,3 +553,7 @@ node scripts/sample-backfill.mjs --limit 20   # 只读，打印解析统计，�
 | r1 | K3.1 Pro | NEEDS_FIX | 5 | 6 | 见 §19，已全部修订 |
 | r2 | K3.1 Pro | NEEDS_FIX | 3 | 1 | handoff 统计进 P0、统一去重、验收可执行性、仓库清洁；已修订 |
 | r3 | K3.1 Pro | **READY** | 0 | 0 | 方案通过，可进入 GLM-5.4 施工 |
+
+## 21. 用户变更（2026-12-10）
+
+- 仓库托管方式由 public 改为 **private**，待稳定后再公开；影响 §14、§18、AC13。实现与测试范围不变。

@@ -1,0 +1,76 @@
+{
+  "name": "dsh-session-relay",
+  "version": "0.2.0",
+  "private": false,
+  "type": "module",
+  "description": "Configurable context-window relay guard for DeepSeek Harness: workspace rules, adjustable thresholds, reviewer catalog, session-relay statistics with multi-frame zstd backfill, bootstrap full-access grant and bounded route failover — with a sidebar GUI.",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "src",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "docs/DETAIL.md",
+    "README.md",
+    "README.en.md",
+    "CHANGELOG.md",
+    "THIRD_PARTY_NOTICES.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-locale"
+      ]
+    }
+  },
+  "icon": "./icon.svg",
+  "scripts": {
+    "test": "node --test test/",
+    "check": "node scripts/check.mjs",
+    "prepack": "npm run check",
+    "sample-backfill": "node scripts/sample-backfill.mjs"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "session-relay",
+    "context-window",
+    "plugin"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/joypatmos/dsh-session-relay.git"
+  },
+  "homepage": "https://github.com/joypatmos/dsh-session-relay#readme",
+  "bugs": {
+    "url": "https://github.com/joypatmos/dsh-session-relay/issues"
+  },
+  "engines": {
+    "node": "^22.15.0 || >=24.0.0",
+    "dsh": ">=0.2.2-rc.5"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/schemastery": "~3.19.0"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/schemastery": {
+      "optional": true
+    }
+  }
+}

@@ -1,0 +1,24 @@
+# Session relay guard bundle (host plugin + web client).
+#
+# Host side keeps the context-window guard, the bootstrap full-access grant and
+# the bounded A -> B -> C route failover; client side adds the sidebar entry and
+# the relay panel (overview / statistics / settings).
+#
+# Every setting has a built-in default and is edited in the panel, so this row
+# carries no `config`: a same-id override in a profile patch replaces the whole
+# config object. To pin values by hand, add a same-id override in your profile's
+# cordis.patch.yml instead:
+#
+#   - id: session-relay
+#     config:
+#       enabled: true
+#       thresholdTokens: 450000        # hard line, multiples of 1000
+#       softThresholdTokens: 430000
+#       emergencyThresholdTokens: 480000
+#
+# The workspace rule defaults to the project marker
+# `project.yaml: project.id: the-problem-of-pain-v2`, so the row contains no
+# absolute path. See README.md and docs/DETAIL.md for the full field list.
+- insert:
+    - id: session-relay
+      name: dsh-session-relay
