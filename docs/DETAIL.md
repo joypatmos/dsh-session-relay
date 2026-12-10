@@ -1,0 +1,63 @@
+# 会话接力 / Session Relay
+
+上下文压力达到阈值时，提醒模型把当前会话「接力」到新会话的 DeepSeek Harness 插件。
+A DeepSeek Harness plugin that tells the model to hand a session over to a fresh one when the context pressure reaches a threshold.
+
+## 功能
+
+- **守卫**：会话的工作目录命中工作区规则、且上下文压力达到硬线时，向当前步骤注入一条接力提醒；每个会话通常只注入一次。
+- **工作区规则**：绝对路径前缀，或 `project.yaml` 里的项目标记。默认只有一条为旧项目保留的规则，需要添加自己的规则后才会有会话被监控。
+- **三条阈值**：软线 / 硬线 / 紧急线均可调，保存后热生效。
+- **复核方候选**：可选、可排序、可自定义 provider / model；支持「任意已注册（自动探测）」与「固定优先级」两种策略。
+- **bootstrap 提权**：由 schedule 投递、且 handoff 文件与审批记录的 sha256 都校验通过的会话，自动授予完全访问。
+- **路由故障转移**：路由失败时按 A → B → C 有界切换（仅对已校验的 bootstrap 会话）。
+- **统计与台账**：按日 / 会话 / 工作区 / 复核方的统计，事件台账与 HANDOFF 文件台账，可回填已有会话日志。
+- **Agent 工具**：`relay_status`、`relay_route`、`relay_stats`、`relay_reviewers`。
+
+## 用法
+
+1. 在侧边栏点击「会话接力」打开面板。
+2. 在「设置 → 工作区规则」里添加自己的路径规则或项目标记规则，保存。
+3. 按需调整阈值；在「复核方候选」里把示例候选换成自己已注册的 provider / model，保存后点「探测」。
+4. 在「概览」点「回填历史」导入已有会话日志。启动 30 秒后也会自动回填。
+
+## 关闭后
+
+面板顶部的「启用」开关关闭后：不再注入接力提醒、不提权、不切换路由；面板、工具与已有统计仍可使用。
+在插件管理里停用或卸载本插件，则侧边栏入口、工具与接口一并消失。统计数据保留在插件数据目录中，不会自动删除。
+
+## 限制
+
+- 复核方的「探测」只表示模型目录里登记了该模型，**不代表额度或凭据可用**；插件从不发起真实调用来验证。
+- 路由链 A / B / C 是内置常量，不能修改。软线只用于状态展示。故障转移只对已校验的 bootstrap 会话生效。
+- 「累计交接」来自工作区里 `docs` 下的 `HANDOFF_*.md` 文件扫描，没有这些文件时为 0。
+- 接口没有鉴权，只适用于本机回环地址的部署；Web 服务绑定非回环地址时所有写操作都会被拒绝。
+- 读接口的返回里包含会话的工作目录路径、会话 id 与模型名，请勿公开粘贴。
+- 界面的实际观感（图标、亮暗主题、窄屏）尚待在真实浏览器中确认。
+
+## Features (English)
+
+- **Guard**: injects one relay notice into the current step when the context pressure of a monitored session reaches the hard line.
+- **Workspace rules**: an absolute path prefix or the `project.yaml` project marker. The single default rule is kept for the previous project; add your own rules or no session is monitored.
+- **Three lines**: soft / hard / emergency, adjustable, applied without a restart.
+- **Reviewer candidates**: enable, reorder, add your own provider / model; strategies "first available (probed)" and "fixed priority".
+- **Bootstrap grant**: a scheduled bootstrap whose handoff and approval record verify by sha256 is granted full access.
+- **Route failover**: bounded A → B → C on a route failure, for verified bootstrap sessions only.
+- **Statistics and ledgers**: by day / session / workspace / reviewer, an event ledger, a handoff document ledger, and a backfill of the existing session logs.
+- **Agent tools**: `relay_status`, `relay_route`, `relay_stats`, `relay_reviewers`.
+
+## Usage (English)
+
+1. Click "Session Relay" in the sidebar.
+2. Under Settings → Workspace rules add a path rule or a project-marker rule of your own and save.
+3. Adjust the lines; replace the example reviewer candidates with your own registered provider / model, save, then press "Probe".
+4. Press "Backfill history" on the Overview tab. A backfill also runs automatically 30 seconds after start.
+
+## Limitations (English)
+
+- "Probe" only shows that the model is listed in the provider catalog; quota and credentials are **not** verified.
+- The route chain A / B / C is a built-in constant. The soft line is display only. The failover applies to verified bootstrap sessions only.
+- "Handoffs" comes from a scan of `HANDOFF_*.md` files under `docs` in the workspace; without them it is 0.
+- The API has no authentication and is meant for a loopback deployment; writes are refused on a non-loopback address.
+- Read responses contain working-directory paths, session ids and model names; do not paste them in public.
+- The rendered look of the UI (icon, light/dark theme, narrow screens) still awaits a check in a real browser.

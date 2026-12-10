@@ -1,0 +1,600 @@
+# dsh-session-relay
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Node](https://img.shields.io/badge/node-%5E22.15%20%7C%7C%20%3E%3D24-339933.svg)](package.json)
+
+[中文](README.md) | **English**
+
+A DeepSeek Harness (DSH) plugin. When the context pressure reaches a threshold it tells the model to hand the
+session over to a fresh one, and it makes the scope, the three threshold lines and the reviewer candidates
+configurable, with a sidebar panel that keeps the statistics and ledgers.
+
+- **Guard**: injects one relay notice when the hard line is reached; a bootstrap session whose handoff and approval
+  record verify by sha256 is granted full access; a route failure fails over along A → B → C, a bounded number of times.
+- **Configurable**: the effective workspaces (absolute path prefix or the `project.yaml` project marker),
+  the soft / hard / emergency lines, the reviewer candidates and the selection strategy. Saves apply without a restart.
+- **On the record**: statistics by day, session, workspace and reviewer, an event ledger, a ledger of the handoff
+  documents, and a backfill of the existing session logs (including multi-frame zstd logs).
+- **Stays inside its lane**: reads local data only, records no conversation text and no secrets, makes no model
+  inference call and modifies no file in a workspace.
+
+## Contents
+
+- [Features](#features)
+- [Install](#install)
+- [Quick start](#quick-start)
+- [How it works](#how-it-works)
+- [Configuration](#configuration)
+- [HTTP API](#http-api)
+- [Statistics](#statistics)
+- [Security and privacy](#security-and-privacy)
+- [Known limitations and backlog](#known-limitations-and-backlog)
+- [Migrating from 0.1.0](#migrating-from-010)
+- [Development](#development)
+- [License](#license)
+
+## Features
+
+| Capability | What it does |
+| --- | --- |
+| Workspace rules | Two ways to match: an absolute path prefix, or the project marker in `project.yaml`. 0–20 rules, matched in order, effective as soon as they are saved |
+| Three lines | Soft / hard / emergency, all adjustable (default 430k / 450k / 480k), validated on both the client and the host |
+| Reviewer candidates | Enable, reorder and add your own provider/model entries; strategy "first available (probed)" or "fixed priority" |
+| Panel | Sidebar entry "Session Relay" with four tabs: Overview / Statistics / Settings / Ledger, in Chinese and English, following the light/dark theme |
+| Statistics | By day, session, workspace and reviewer; CSV / JSON export |
+| History backfill | Reads the DSH session logs, multi-frame zstd included; automatic after start, or on demand |
+| Agent tools | `relay_status`, `relay_route`, `relay_stats`, `relay_reviewers` |
+
+### Workspace rules
+
+Whether a session takes part in the relay is decided by its working directory (cwd):
+
+- **Path prefix** (`match: path`): the cwd lies under an absolute path, subdirectories included.
+  The test is `path.relative`, so `<workspace-root>/foo` does not match a sibling named `<workspace-root>/foobar`.
+- **Project marker** (`match: project-id`): the plugin walks up from the cwd looking for a `project.yaml` that contains
+  a line of the form `id: <project-id>`; the directory that holds it becomes the project root. The project can live
+  anywhere, so the configuration needs no absolute path.
+
+The default is a single project-marker rule with the id `the-problem-of-pain-v2` — kept for users migrating from the
+previous project. Add your own rules under Settings → Workspace rules; otherwise no session is monitored.
+
+```yaml
+# <workspace-root>/project.yaml
+project:
+  id: my-project
+```
+
+Rules are tried in order: path rules first, then project markers. The nearest ancestor directory wins; at one
+directory, rule order breaks ties. A session that matches no rule is left alone by the plugin and only shows up
+in the "add from recent sessions" dropdown of the settings page.
+
+### The three lines
+
+| Line | Default | Effect |
+| --- | --- | --- |
+| Soft `softThresholdTokens` | 430,000 | Only feeds the `state` of `relay_status` (shown as `SOFT`); produces no event and no statistic |
+| Hard `thresholdTokens` | 450,000 | Reaching it injects the relay notice and counts one "relay due" |
+| Emergency `emergencyThresholdTokens` | 480,000 | Reaching it switches the notice to the urgent wording |
+
+Rules: `soft < hard < emergency`, each a multiple of 1000. When you drag a slider in the settings page the neighbouring
+lines move out of the way; typed numbers are checked by the inline hints and validated again by the host on save.
+The "context window" field on the page is only used for the ratio display and the "hard line above 90% of the window"
+warning; it is not saved.
+
+### Reviewer candidates
+
+The candidates are an ordered list of `provider / model` entries (by default `k3.1-pro` under the `kimi-a`, `kimi-b`
+and `kimi-c` routes — **they are only examples**; replace them with routes and model ids registered in your setup).
+
+| Strategy | Behaviour |
+| --- | --- |
+| `first-available` (default; "first available (probed)" in the UI) | Takes the first enabled candidate whose model the provider's model catalog lists |
+| `priority` ("fixed priority") | Takes the first enabled candidate without reading the catalog |
+
+> **"Probed" means catalog visibility only.** `catalogAvailable: true` says that `llm.listModels(provider)` returned
+> the model. It does **not** show that quota, credentials or the reasoning tier work — the plugin never makes a real
+> call to find out, and `probed` is always `false` on every surface.
+
+The injected relay notice lists the effective reviewer chain in order and states that catalog visibility only means
+the model is registered.
+
+### Panel
+
+Click "Session Relay" in the sidebar to open the panel. The header carries the version, the enabled switch, a manual
+refresh and the auto-refresh interval (5 / 15 / 30 / 60 s / off). The chosen interval is saved as `ui.refreshMs`;
+"off" lasts for the current page session only.
+
+| Tab | Content |
+| --- | --- |
+| Overview | 4 KPIs (monitored sessions, relay due (hard line), handoffs, average active time), the latest 20 sessions, the latest 30 events, a backfill status strip with a "Backfill history" button |
+| Statistics | Range switch (24 hours / 7 days / 30 days / all), a column chart by day (relay due / handoffs), tables by workspace, by reviewer and the session detail, CSV export (session detail) or JSON export (the whole statistics result) |
+| Settings | General, thresholds, workspace rules, reviewer candidates, advanced options; a sticky save bar (Save / Discard changes / Reset to defaults) |
+| Ledger | The handoff document ledger (RELAY_STATUS, reviewer, verdict, sha256, approval time, old session; path and sha can be copied) and the event ledger (filter by kind, latest 100) |
+
+### History backfill
+
+DSH stores sessions under `$DSH_HOME/sessions/**/session.v*.jsonl[.zstd]`. A compressed log is a **concatenation of
+zstd frames** (one frame per flush), and a single decompress call returns only the first frame. The plugin locates the
+frame boundaries from the frame structure and decodes frame by frame (falling back to a "decode to the candidate cut
+vs decode to the end of the file" byte comparison when the structure cannot be walked), and it tolerates a truncated
+tail frame and a fake magic number inside a frame.
+
+The backfill recovers from the logs: session active time, past relay notices and failovers (recorded with
+`origin: backfill`), and `bootstrap_seen`. It is incremental and idempotent: unchanged files are skipped, only the new
+tail is processed, and one notice is never counted twice by the live record and the backfill.
+
+## Install
+
+### Requirements
+
+- DeepSeek Harness `>=0.2.2-rc.5`
+- Node.js `^22.15.0 || >=24.0.0` (the multi-frame decode uses the built-in `zstdDecompressSync` of `node:zlib`)
+- Zero runtime dependencies, no build step. `@deepseek-ai/schemastery` is an optional peer: when it resolves the plugin
+  uses the native configuration, otherwise it falls back to a file (see [Configuration](#two-persistence-modes)).
+
+### Install
+
+**Option A: let the agent in DSH install it.** Give it the absolute path of this checkout in a session and ask it to run:
+
+```
+plugin_manager install_bundle <plugin-dir>
+```
+
+**Option B: from the UI.** Open **Plugins** > **Add plugin** and pick the directory of this checkout.
+
+The `application` field of the installation result tells you whether the change is live: `applied` means it is;
+`restart-required` means DSH has to be restarted. A new installation may become live through hot reloading (go by that
+result); **replacing an already installed package of the same name (an upgrade) requires a restart of DSH** to load
+the new code.
+
+Once installed you find "Session Relay" in the sidebar. This confirms that the service is up (replace `<gui-url>` with
+the address of the DSH web GUI):
+
+```bash
+curl -s "<gui-url>/api/dsh-session-relay/health"
+```
+
+### Disable, upgrade, uninstall
+
+- **The "Enabled" switch in the panel** (the `enabled` setting): when off, the plugin injects no relay notice, grants
+  nothing and fails over no route. The panel, the tools and the existing statistics stay available, but live activity
+  is no longer recorded while it is off.
+- **Turning the plugin off on the Plugins page**: the sidebar entry, the tools and the HTTP API go away until it is
+  enabled again.
+- **Upgrade**: install the new package over the old one, then restart DSH.
+- **Uninstall**: ask the agent to run `plugin_manager remove_bundle`, or remove it on the Plugins page. Uninstalling
+  does not delete the statistics under `$DSH_HOME/session-relay/`; remove that directory yourself when you want to.
+
+## Quick start
+
+1. Open "Session Relay" → **Settings → Workspace rules** and add a path rule (for example `<workspace-root>`) or a
+   project-marker rule (together with a `project.yaml`), then press Save. No session is monitored until a rule matches.
+2. Adjust the three lines if you need to. A line set too low triggers relays constantly; the minimum is 10,000.
+3. Under **Reviewer candidates**, replace the example candidates with your own provider / model, choose the strategy
+   and the effort, save, then press "Probe" to see the catalog visibility.
+4. Go back to **Overview** and press "Backfill history" to import the existing session logs. From then on the plugin
+   backfills automatically 30 seconds after start, and incrementally on the rescan interval.
+
+## How it works
+
+The plugin lives in the host process and listens to the `agent/pre-step` and `agent/request-error` events. Whatever
+goes wrong only reaches the host log; a model step is never broken.
+
+### Guard (`agent/pre-step`)
+
+For every session that enters a step, provided it is not an excluded subagent and its cwd matches a workspace rule:
+
+1. It records one activity observation (active time, peak pressure, working directory).
+2. When `autoFullAccess` is on and this is turn 1 / step 1: it looks for a bootstrap prompt delivered by the schedule
+   among the messages of the step; if there is one it verifies the handoff and the approval record, and only then
+   grants `danger-full-access` and records `bootstrap_grant`.
+3. When `injectOnThreshold` is on, the session surface holds no message injected by the plugin yet, and the context
+   pressure is at or above the hard line: it appends one relay notice and records `relay_due`. At or above the
+   emergency line the notice uses the urgent wording.
+
+The relay notice is a `role: user` message. It states the measured pressure and the three lines, the path of the policy
+document, the effective reviewer chain, the hint to call `relay_reviewers(action=pick)` first, and the rule that the
+old session turns read-only once the handoff is done. When the workspace holds a `tools/session_relay.py`, the notice
+suggests drafting and sealing with it; otherwise it says to draft following the project convention. A session normally
+receives the notice once.
+
+### Bootstrap full-access grant
+
+All of the following must hold:
+
+- The prompt was delivered by the schedule (`source.kind` is `schedule`) and starts with `policy.bootstrapMarker`
+  (default `[DSH-RELAY-BOOTSTRAP]`);
+- The prompt contains the two lines `handoff sha256: <64 hex digits>` and `交接文件: <path>`;
+- The handoff file lies inside the project root (or the session cwd), is at most 5 MB, and its actual sha256 equals
+  the one in the prompt;
+- A file `<handoff file name><approvalSuffix>` (default `.approval.json`) sits beside it whose `handoff_sha256` equals
+  that sha.
+
+A pasted marker, a tampered handoff, and a missing or mismatching approval record never escalate. The `reviewer`,
+`verdict` and `relay_id` of the approval record are written into the `bootstrap_grant` event.
+
+### Route failover (`agent/request-error`)
+
+It applies to **verified bootstrap sessions only**: on a route failure (quota, authentication, rate limit, credentials,
+transport, 5xx, …) the plugin takes the next registered route along the built-in chain, switches to it, queues one
+follow-up message so the model continues, and records `failover`. A session is switched at most `maxFailovers` times
+(default 2). A failure that is not a route failure switches nothing; the end of the chain is terminal.
+
+The built-in chain (a constant in 0.2.0, not configurable):
+
+| Priority | provider | model | effort |
+| --- | --- | --- | --- |
+| A | `ollama` | `deepseek-v4.1-flash:1017` | `high` |
+| B | `ollama-b` | `deepseek-v4.1-flash:1017` | `high` (pending) |
+| C | `deepseek-account` | `deepseek-flash` | `max` |
+
+### Agent tools
+
+| Tool | Parameters | Purpose |
+| --- | --- | --- |
+| `relay_status` | none | Reads the relay state of this session: pressure and the three lines, `state` (`NORMAL` / `SOFT` / `RELAY_DUE` / `UNKNOWN`), whether the notice was injected, whether it is a bootstrap session, the permission preset, whether the current route is on the whitelist, the matched workspace, the reviewer catalog, a statistics summary, the persistence mode and the backfill status |
+| `relay_route` | `{provider, model, reasoningEffort?}` | Selects the lead route for the next model step. Accepts A / B / C of the table above only; `reasoningEffort` is omitted or equal to the route's effort; the provider must be registered |
+| `relay_stats` | `{action: summary\|sessions\|ledger, range?, limit?}` | The aggregate (default `summary` + `all`), the session list or the latest events; `limit` is 1–500 |
+| `relay_reviewers` | `{action: list\|pick}` | Lists the candidates with `catalogAvailable`; `pick` selects one by the strategy, records `reviewer_pick` on success and returns the hint for creating the read-only review subagent |
+
+The four tools are not affected by the `enabled` switch.
+
+## Configuration
+
+Every field has a built-in default; day to day you change them on the Settings tab. The complete defaults:
+
+```json
+{
+  "enabled": true,
+  "workspaces": [
+    { "id": "legacy-project", "match": "project-id", "projectId": "the-problem-of-pain-v2", "label": "the-problem-of-pain-v2" }
+  ],
+  "thresholdTokens": 450000,
+  "softThresholdTokens": 430000,
+  "emergencyThresholdTokens": 480000,
+  "injectOnThreshold": true,
+  "autoFullAccess": true,
+  "autoFailover": true,
+  "maxFailovers": 2,
+  "excludeSubagents": true,
+  "reviewers": {
+    "strategy": "first-available",
+    "effort": "high",
+    "candidates": [
+      { "id": "kimi-a/k3.1-pro", "provider": "kimi-a", "model": "k3.1-pro", "label": "Kimi A · K3.1 Pro", "enabled": true },
+      { "id": "kimi-b/k3.1-pro", "provider": "kimi-b", "model": "k3.1-pro", "label": "Kimi B · K3.1 Pro", "enabled": true },
+      { "id": "kimi-c/k3.1-pro", "provider": "kimi-c", "model": "k3.1-pro", "label": "Kimi C · K3.1 Pro", "enabled": true }
+    ]
+  },
+  "policy": {
+    "policyPath": "docs/SESSION_RELAY_POLICY_2b9998bd.md",
+    "bootstrapMarker": "[DSH-RELAY-BOOTSTRAP]",
+    "approvalSuffix": ".approval.json"
+  },
+  "stats": { "retentionDays": 180, "maxSessions": 2000, "rescanMinutes": 5, "autoBackfill": true },
+  "ui": { "refreshMs": 15000 }
+}
+```
+
+### Fields
+
+| Field | Default | Range | Meaning |
+| --- | --- | --- | --- |
+| `enabled` | `true` | boolean | Master switch. `false` injects nothing, grants nothing, fails over nothing and records no live activity; the panel and the tools stay usable |
+| `workspaces` | 1 project-marker rule | 0–20 rules | The workspace rules, matched in order. May be empty (no session is monitored then) |
+| `workspaces[].match` | `path` | `path` \| `project-id` | How the rule matches |
+| `workspaces[].path` | — | absolute path, ≤ 4096 characters, unique | The path prefix when `match` is `path` |
+| `workspaces[].projectId` | — | `^[A-Za-z0-9._-]{1,64}$`, unique | The project marker when `match` is `project-id` |
+| `workspaces[].id` | generated by the host when omitted (prefix `ws-`) | `^[A-Za-z0-9._-]{1,64}$`, unique | Rule id; sessions and statistics are attributed by it |
+| `workspaces[].label` | last path segment or `projectId` | ≤ 80 characters | Display label |
+| `softThresholdTokens` | `430000` | 10,000–1,000,000, multiple of 1000 | Soft line, status display only |
+| `thresholdTokens` | `450000` | 10,000–1,000,000, multiple of 1000 | Hard line; reaching it injects the notice |
+| `emergencyThresholdTokens` | `480000` | 10,000–1,048,576, multiple of 1000 | Emergency line; reaching it switches to the urgent wording |
+| `injectOnThreshold` | `true` | boolean | Whether to inject at the hard line. With `false` the guard only records statistics |
+| `autoFullAccess` | `true` | boolean | Whether a verified bootstrap is granted full access |
+| `autoFailover` | `true` | boolean | Whether to switch routes on a route failure |
+| `maxFailovers` | `2` | integer 0–5 | Maximum switches per session |
+| `excludeSubagents` | `true` | boolean | Subagent sessions are neither injected, failed over nor counted |
+| `reviewers.strategy` | `first-available` | `first-available` \| `priority` | The reviewer selection strategy |
+| `reviewers.effort` | `high` | `off` \| `low` \| `medium` \| `high` \| `max` | The reasoning tier written into the relay notice and the `relay_reviewers` hint |
+| `reviewers.candidates` | 3 example candidates | 1–8 entries, at least 1 enabled | The ordered candidate list |
+| `reviewers.candidates[].provider` / `.model` | — | `^[A-Za-z0-9._:/@+-]{1,80}$` | Provider route id and model id |
+| `reviewers.candidates[].id` | `provider/model` | ≤ 160 characters, unique | Candidate id |
+| `reviewers.candidates[].label` | `provider / model` | ≤ 80 characters | Display label |
+| `reviewers.candidates[].enabled` | `true` | boolean | Whether the candidate takes part in the selection |
+| `policy.policyPath` | `docs/SESSION_RELAY_POLICY_2b9998bd.md` | 1–500 characters | Path of the policy document quoted in the relay notice (relative to the workspace) |
+| `policy.bootstrapMarker` | `[DSH-RELAY-BOOTSTRAP]` | 1–64 characters | The opening marker of a bootstrap prompt |
+| `policy.approvalSuffix` | `.approval.json` | 1–32 characters, starting with `.` | File suffix of the approval record |
+| `stats.retentionDays` | `180` | 7–3650 | Days to keep events; pruned at load |
+| `stats.maxSessions` | `2000` | 100–10000 | Session index limit; beyond it the least recently active sessions are evicted |
+| `stats.rescanMinutes` | `5` | 0–1440 | Automatic backfill interval in minutes. `0` means once after start only |
+| `stats.autoBackfill` | `true` | boolean | Whether to backfill automatically (first run 30 seconds after start) |
+| `ui.refreshMs` | `15000` | 5000–300000 | Auto-refresh interval of the panel in milliseconds |
+
+Every field except `policy.*` can be edited in the panel; `policy.*` is set by hand or through `POST /config`.
+
+### Validation
+
+- The three lines must satisfy `soft < hard < emergency`.
+- `enabled: false` only short-circuits the guard and the failover; the tools keep working.
+- Unknown fields are dropped with a warning. An invalid `POST /config` is refused as a whole (400) and the stored
+  configuration stays as it was.
+- A hand-written configuration that does not validate still lets the plugin start: each offending group of fields
+  falls back to its default, and the reason is listed in the `warnings` of `/state` and `/config`.
+
+### Two persistence modes
+
+| Mode | Where it is saved | How it applies |
+| --- | --- | --- |
+| `native` | The configuration of the active profile (through the DSH config editor) | Fields are volatile and update in place; the plugin does not restart |
+| `file` (fallback) | `$DSH_HOME/session-relay/config.json` (directory `0700`, file `0600`, atomic replace) | Written to disk, then the in-memory configuration is swapped |
+
+The decision — `native` only when **all four** hold, otherwise `file`:
+
+1. The optional peer `@deepseek-ai/schemastery` resolves and the `Config` schema builds;
+2. The row configuration handed over by the DSH Loader consists of volatile references (the row was loaded with the schema);
+3. The host provides a `configEditor` service with an `edit` method;
+4. The plugin is managed by the Loader (`ctx.fiber.entry` exists).
+
+The active mode and its reason are in the `persistence` field of `GET /state` and `GET /config` (the panel header shows
+it too). The `reason` values of `file` mode: `schemastery-not-resolvable`, `schemastery-load-failed`,
+`schema-shape-unexpected`, `schema-build-failed`, `no-volatile-refs`, `config-editor-unavailable`, `no-loader-entry`.
+
+### Hand-written configuration
+
+To pin values in a file, add a same-id override to the `cordis.patch.yml` of your own profile:
+
+```yaml
+- id: session-relay
+  config:
+    enabled: true
+    thresholdTokens: 450000        # hard line, a multiple of 1000
+    emergencyThresholdTokens: 480000
+```
+
+Two things to know:
+
+- A same-id override **replaces the whole `config`** of that row; it does not merge field by field.
+- In `native` mode the Loader validates these values against the schema, and a save from the panel makes the config
+  editor write that row again. In `file` mode the row configuration is the initial value, and **after the first save
+  from the panel `config.json` wins**.
+
+## HTTP API
+
+The service runs inside the DSH host process; the port is whichever DSH uses. Prefix `/api/dsh-session-relay`.
+Every response is JSON with `Cache-Control: no-store`.
+
+| Method | Path | Purpose | Parameters / body |
+| --- | --- | --- | --- |
+| `GET` | `/health` | Liveness | Returns `{ok, version, active, uptimeMs}` |
+| `GET` | `/version` | Name, version and repository | — |
+| `GET` | `/state` | First-screen data of the panel | Configuration, persistence mode, lines, KPIs, the latest 20 sessions, the latest 30 events, the reviewer catalog, `workspace.seen`, backfill and ledger status |
+| `GET` | `/stats` | Aggregate statistics | `range=24h\|7d\|30d\|all` (default `7d`), `limitSessions` (1–200) |
+| `GET` | `/ledger` | Event ledger, newest first | `limit` (0–500, default 100), `kind` (comma-separated), `sessionId` |
+| `GET` | `/handoffs` | Handoff document ledger, ≤ 200 rows | — |
+| `GET` | `/config` | Current configuration | Also `warnings` and `persistence` |
+| `POST` | `/config` | Save the configuration | A complete or **partial** configuration object; merged onto the stored one, then validated, persisted and applied. Returns `{ok, config, warnings, persistence}` |
+| `POST` | `/config/reset` | Back to the defaults | Requires `{"confirm": true}` |
+| `POST` | `/probe` | Refresh the catalog visibility of the candidates | `{"force": true}` skips the 60-second cache |
+| `POST` | `/backfill` | Backfill now | `{"force": true}` ignores the watermark (keys still de-duplicate). While a pass is running it returns `started: false`, `reason: "already-running"` |
+| `POST` | `/stats/reset` | Clears events, the session index and the backfill watermark (the configuration is untouched) | Requires `{"confirm": true}`. The next backfill imports the logs afresh |
+
+Request rules: `sec-fetch-site: cross-site` is always refused; a request that carries `Origin` must match the server
+origin exactly; **write requests (POST) must carry `Origin`**, use `Content-Type: application/json` and stay within
+a 64 KB body. GET does not require `Origin`, which keeps curl and scripts simple.
+
+```bash
+# read: no Origin needed
+curl -s "<gui-url>/api/dsh-session-relay/state"
+
+# write: Origin must equal the address of the DSH web GUI
+curl -s -X POST -H 'content-type: application/json' -H "Origin: <gui-url>" \
+  -d '{"force": false}' "<gui-url>/api/dsh-session-relay/backfill"
+```
+
+### Error codes
+
+An error returns `{"error": {"code": "...", "message": "...", "details": {}}}`.
+
+| HTTP | `code` | Trigger |
+| --- | --- | --- |
+| 404 | `not_found` | Unknown route |
+| 403 | `cross_site` | `sec-fetch-site: cross-site` |
+| 403 | `origin_required` | A write request without `Origin` |
+| 403 | `origin_unavailable` | The request carries `Origin` but the server origin cannot be determined |
+| 403 | `origin_mismatch` | `Origin` differs from the server origin |
+| 405 | `method_not_allowed` | The route does not support the method (the response carries an `Allow` header) |
+| 403 | `non_loop_back` | A write request while the web server is bound to a non-loopback address |
+| 415 | `unsupported_media_type` | `Content-Type` is not `application/json` |
+| 413 | `payload_too_large` | The body exceeds 64 KB |
+| 400 | `invalid_json` | The body is not valid JSON |
+| 400 | `invalid_range` | `range` is not one of the four values |
+| 400 | `invalid_config` | The configuration failed validation; `details` names the fields |
+| 400 | `confirmation_required` | An endpoint that needs confirmation got no `confirm: true` |
+| 409 | `config_edit_failed` | The config editor refused the write (for example because a higher layer overrides it) |
+| 500 | `internal_error` | Anything else; the details are in the host log only |
+
+Order of the checks: route (404) → same-origin guard (403) → method (405) → loopback check (403) → body
+(415 / 413 / 400) → handler.
+
+## Statistics
+
+### Data files
+
+All under `$DSH_HOME/session-relay/` (directory `0700`, files `0600`):
+
+| File | Content |
+| --- | --- |
+| `events.jsonl` | The event ledger, append-only. Rotated to `events.1.jsonl` and `events.2.jsonl` at 8 MB (2 generations are kept); pruned by `stats.retentionDays` at load |
+| `sessions.json` | The session index (first seen, last seen, active time, peak pressure, activity per day); written atomically after a 5-second debounce |
+| `backfill.json` | The backfill watermark: `{mtimeMs, size, lastSeq}` and the skip reason of every session log, plus the latest 20,000 de-duplication keys |
+| `config.json` | Exists in `file` mode only |
+
+### Event kinds
+
+| `kind` | Meaning |
+| --- | --- |
+| `relay_due` | A relay notice was injected (`origin: live` or `backfill`) |
+| `bootstrap_grant` | **Live only**: the handoff and approval sha256 verified and full access was granted |
+| `bootstrap_seen` | **Backfill only**: the log contains a bootstrap prompt. A log cannot prove that a grant happened, so this only says "seen" |
+| `failover` | One route switch |
+| `reviewer_pick` | One successful `relay_reviewers pick` |
+| `handoff_seen` | Reserved kind; 0.2.0 produces none |
+
+### Definitions
+
+- **Monitored session**: a session whose cwd matched a workspace rule and that has an activity record. Sessions that
+  matched no rule are not counted.
+- **Active time `activeMs`**: the activity observations of a session are put in time order and **the gaps of at most
+  5 minutes between consecutive observations are summed**. Only a forward observation adds time, so a late backfill
+  never counts the same time twice. `wallMs` is the wall-clock time from first seen to last seen.
+- **Relay due**: the number of `relay_due` events, i.e. the notices actually injected (not the number of times the
+  line was crossed). Live and backfill share one identity, `relay_due#<injected message id>` (logs without an id fall
+  back to `relay_due#<sessionId>#<seq>`), so a forced backfill never doubles a live record. `failover` works the same way.
+- **Handoffs**: **from the handoff document scan alone**, placed in the range by approval time (by file modification
+  time when there is no approval record). `bootstrap_*` events are not counted, which avoids double counting.
+- **By reviewer**: `picks` come from `reviewer_pick` events; `handoffs` come from the `reviewer` field of the approval
+  record of a handoff document.
+- **Aggregate limits**: at most 90 days by day (zero-filled inside the range), 20 rows by workspace, 16 rows by
+  reviewer, 200 session rows; the aggregate is cached for 5 seconds.
+- The **soft line** produces no event and appears in no KPI.
+
+### Handoff document scan
+
+The scan roots are the directories of every path rule plus the project roots recently matched by project-marker rules
+(at most 5 per rule). Only files named `HANDOFF_*.md` below `<root>/docs` are read; the walk is bounded (depth ≤ 4,
+directories ≤ 500, entries ≤ 20,000, rows ≤ 500) and **never follows symbolic links**. The first 64 KB of a file
+yield `relay_status:` (the last occurrence) and the old-session id; the sha256 covers at most 512 KB (marked as a
+partial hash beyond that). When `<file name><approvalSuffix>` exists beside the file, the reviewer, verdict,
+`handoff_sha256`, `relay_id` and approval time are parsed from it. Identical documents are merged by sha into one row;
+at most 200 rows are kept; the result is cached for 60 seconds.
+
+## Security and privacy
+
+- **Same origin, loopback**: the HTTP API sits on the web server that ships with DSH. Cross-site and foreign-origin
+  requests get a 403, and POST requires `Origin`. When the web server is bound to a non-loopback address every write
+  is refused — this version has no authentication of its own. Keep the DSH web server on a loopback address.
+- **The read API has no authentication**: GET does not require `Origin`, so any process that can reach the port can
+  read. Successful responses of `/state`, `/stats`, `/ledger` and `/handoffs` contain the absolute working-directory
+  paths of sessions, session ids, provider / model names, and the relative path and sha256 of handoff documents
+  (the panel displays them). Do not paste that output into public places.
+- **Sanitised errors**: a message that would name the data directory, the sessions directory, `$DSH_HOME`, the home
+  directory, the process working directory or a path workspace gets a placeholder instead; anything shaped like an
+  absolute path becomes `<path>`. An error that is not the plugin's own turns into the generic 500 sentence, and the
+  raw text goes to the host log only.
+- **Where it writes**: the plugin writes under `$DSH_HOME/session-relay/` only (in `native` mode the configuration is
+  written into the profile by the DSH config editor). It modifies no file inside a workspace; the handoff scan and the
+  session-log reads are read-only and do not follow symbolic links.
+- **Metadata only**: events hold the cwd, times, token counts, model names, handoff paths and shas. No conversation
+  text is recorded; field names shaped like `apiKey`, `token`, `secret`, `password` or `credential` are dropped, and
+  free-form values have a length limit. The plugin does not read credentials.
+- **The grant has a bar**: only a bootstrap session delivered by the schedule whose handoff and approval record match
+  by sha256 is granted full access.
+- **Network**: the plugin makes no network request of its own. "Probe" calls `llm.listModels()` / `llm.listProviders()`
+  of the host; whether that reaches the network depends on the provider's adapter. The plugin never makes a model
+  inference call.
+- **What it adds to a session**: at the hard line the plugin appends one notice to the current step; after a failover
+  it appends one follow-up message. With `enabled` off, or the plugin uninstalled, neither message is added.
+
+## Known limitations and backlog
+
+### Known limitations (current behaviour)
+
+- "Probe" of a reviewer is catalog visibility only; quota, credentials and reasoning tier are unverified.
+- The route chain A / B / C and their efforts are built-in constants; they cannot be changed in the panel.
+- The soft line is only displayed in the state of `relay_status`.
+- The failover applies to verified bootstrap sessions only.
+- "Handoffs" depends on `HANDOFF_*.md` files that follow the naming convention (and their approval records) in the
+  workspace; without them it is 0.
+- The backfill can only recover what the logs hold: when an old log carries no notice injected by the plugin, there
+  is no historical "relay due".
+- Live activity is not recorded while `enabled` is off (a backfill still recovers what the logs hold).
+- `policy.*` is set by hand or through HTTP; `POST /stats/reset` has no button in the panel.
+- The injected relay notice is a fixed Chinese template.
+- Development and testing were done on macOS with Node 22; Windows and Linux are untested.
+- **The UI has not been inspected in a real browser**: the development environment has no browser automation. Stub
+  tests cover the sidebar and panel slot registration, the element tree of the four tabs, the locale key parity and the
+  token-only styles, but the actual look of the icon, the light/dark themes and the narrow layout still needs a human
+  check, and this documentation has no screenshots yet.
+
+### Backlog (not implemented yet)
+
+- A real probe of quota and credentials (it needs a real call).
+- The `round-robin` reviewer strategy.
+- Authentication and an explicit opt-in for non-loopback deployments.
+- A configurable route chain.
+- The `handoff_seen` event, screenshots and further polish of the light/dark themes.
+
+Not planned (non-goals): replacing the project script `session_relay.py`, creating review subagents automatically,
+a file-system browser, multi-user / remote authentication, self-update.
+
+## Migrating from 0.1.0
+
+0.1.0 was the previous plugin, maintained inside the project repository and installed through a profile `link:`.
+0.2.0 is a standalone package with the same package name and plugin row id (`dsh-session-relay` / `session-relay`);
+its defaults equal the old production configuration and the behaviour is unchanged.
+
+1. Remove the old bundle (`plugin_manager remove_bundle`), then [install](#install) the new package.
+2. Make sure the profile holds exactly one `dsh-session-relay`, then restart DSH.
+3. Thresholds written by hand in the profile row (`thresholdTokens` and so on) still take effect; check the remaining
+   settings in the panel. Old fields that the new configuration model does not have are ignored with a warning.
+
+See [CHANGELOG](CHANGELOG.md) for the detailed changes.
+
+## Development
+
+```bash
+npm run check   # syntax check + every test + packaging checks (what CI runs)
+npm test        # tests only: node --test test/*.test.mjs
+```
+
+The tests run on `node:test` with fictional data only: temporary DSH homes, fake cordis contexts and multi-frame logs
+generated at test time with `zstdCompressSync`; no real `$DSH_HOME` is touched. `native-schema.test.mjs` validates the
+schema against the real `@deepseek-ai/schemastery` when it resolves and skips otherwise.
+
+| File | Coverage |
+| --- | --- |
+| `test/config.test.mjs` | Defaults, per-field and cross-field validation, merging, the write and refusal paths of both persistence modes |
+| `test/workspaces.test.mjs` | Path boundaries, project markers at any depth, subagent exclusion, cache invalidation |
+| `test/guard.test.mjs` | Below and above the lines, injected once, the disabled short-circuit, urgent wording, no event from the soft line |
+| `test/bootstrap.test.mjs` | sha intact / tampered, missing approval, pasted marker, no `bootstrap_grant` when the grant fails |
+| `test/failover.test.mjs` | A → B → C, the switch limit, no switch on a non-route failure, the `relay_route` whitelist |
+| `test/stats.test.mjs` | Append / rotate / prune, aggregates and ranges, `activeMs`, live + forced backfill counted once |
+| `test/zstd-frames.test.mjs` | Single frame / multi-frame / truncated tail / fake magic |
+| `test/backfill.test.mjs` | Multi-frame log parsing, the watermark, repeated backfills, `bootstrap_seen`, a read-only sample of the real store (skipped when absent) |
+| `test/handoffs.test.mjs` | Ledger scan, approval parsing, sha de-duplication, scan bounds |
+| `test/reviewers.test.mjs` | Both strategies, the catalog cache, the `catalogAvailable` / `probed` semantics |
+| `test/api.test.mjs` | Status codes of every route, the same-origin guard, body rules, error sanitising |
+| `test/host-wiring.test.mjs` | Route registration and removal, config editor wiring, assembly in both persistence modes |
+| `test/native-schema.test.mjs` | Defaults, volatile fields and bounds of the schema against the real schemastery |
+| `test/client.test.mjs` | The client under stubs: slot registration, the four tabs, the draft kept on a failed save, export escaping, locale key parity |
+| `test/helpers.mjs`, `test/fixtures/` | Shared fake contexts, temporary directories, session-log and handoff samples |
+
+`node scripts/sample-backfill.mjs --limit 20` takes a read-only sample of the real session logs and prints what the
+backfill would make of them. It writes nothing, and its output names no path, user name or session id.
+
+### Layout
+
+| Path | Role |
+| --- | --- |
+| `index.js` | Host entry: configuration, guard, bootstrap grant, failover, the four tools, HTTP routes |
+| `client.js` | Client entry: sidebar entry, main panel, copy and styles |
+| `src/config.js` | Defaults, semantic validation, schema, file fallback |
+| `src/workspaces.js` | Workspace matching and cache |
+| `src/protocol.js` | Markers, decoding and builders of the injected messages; the built-in route chain |
+| `src/stats.js` | Event ledger, session index, aggregates |
+| `src/backfill.js` | Session-log listing and parsing |
+| `src/zstd-frames.js` | Multi-frame zstd decoding |
+| `src/handoffs.js` | Handoff document scan |
+| `src/reviewers.js` | Reviewer candidates, catalog visibility, selection strategy |
+| `src/http.js` | Same-origin guard, route table, shared JSON and error handling |
+| `locale/{zh,en}.json` | Title and description shown in Plugin Manager |
+| `docs/DETAIL.md` | Plugin detail page |
+| `scripts/` | `check.mjs` (the check entry point), `sample-backfill.mjs` (read-only sample) |
+| `test/` | Tests and samples |
+
+## License
+
+[MIT](LICENSE) © 2026 joypatmos
+
+Third-party acknowledgements are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md); how to report a security issue is in [SECURITY.md](SECURITY.md).

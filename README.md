@@ -1,0 +1,550 @@
+# dsh-session-relay
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Node](https://img.shields.io/badge/node-%5E22.15%20%7C%7C%20%3E%3D24-339933.svg)](package.json)
+
+**中文** | [English](README.en.md)
+
+一个 DeepSeek Harness（DSH）插件：上下文压力达到阈值时，提醒模型把当前会话「接力」到新会话，
+并把生效范围、三条阈值与复核方候选做成可配置项，配一个带统计与台账的侧边栏面板。
+
+- **守卫**：达到硬线时注入一条接力提醒；bootstrap 会话经 handoff 与审批记录的 sha256 校验后自动授予完全访问；
+  路由失败时按 A → B → C 做有界故障转移。
+- **一切可调**：生效工作区（路径前缀 / `project.yaml` 项目标记）、软线 / 硬线 / 紧急线、复核方候选与选择策略。
+  保存后热生效，不用重启。
+- **有据可查**：按日 / 会话 / 工作区 / 复核方的统计、事件台账、HANDOFF 文件台账，
+  并能回填已有会话日志（含多帧 zstd 压缩日志）。
+- **不越界**：只读本机数据，不记录对话正文与密钥，不发起模型推理调用，不修改工作区文件。
+
+## 目录
+
+- [功能](#功能)
+- [安装](#安装)
+- [快速开始](#快速开始)
+- [工作原理](#工作原理)
+- [配置](#配置)
+- [HTTP 接口](#http-接口)
+- [统计口径](#统计口径)
+- [安全与隐私](#安全与隐私)
+- [已知限制与 Backlog](#已知限制与-backlog)
+- [从 0.1.0 迁移](#从-010-迁移)
+- [开发](#开发)
+- [许可](#许可)
+
+## 功能
+
+| 能力 | 说明 |
+| --- | --- |
+| 工作区规则 | 两种匹配方式：绝对路径前缀、`project.yaml` 的项目标记。0–20 条，按顺序匹配，保存即生效 |
+| 三条阈值 | 软线 / 硬线 / 紧急线均可调（默认 430k / 450k / 480k），前后端双重校验 |
+| 复核方候选 | 多选、排序、自定义 provider/model；策略「任意已注册（自动探测）」或「固定优先级」 |
+| 面板 | 侧边栏「会话接力」：概览 / 统计 / 设置 / 台账四个页签，中英双语，跟随亮暗主题 |
+| 统计 | 按日、按会话、按工作区、按复核方；CSV / JSON 导出 |
+| 历史回填 | 读取 DSH 会话日志补齐历史，支持多帧 zstd；启动后自动执行，也可手动触发 |
+| Agent 工具 | `relay_status`、`relay_route`、`relay_stats`、`relay_reviewers` |
+
+### 工作区规则
+
+一条会话是否「参与接力」由它的工作目录（cwd）决定：
+
+- **路径前缀**（`match: path`）：cwd 位于某个绝对路径之下即命中（含子目录）。
+  判定用 `path.relative`，所以 `<workspace-root>/foo` 不会误命中 `<workspace-root>/foobar`。
+- **项目标记**（`match: project-id`）：从 cwd 逐级向上查找 `project.yaml`，
+  其中有独占一行的 `id: <project-id>` 即命中，命中的目录作为项目根。项目放在哪里都行，配置里不必出现绝对路径。
+
+默认只有一条项目标记规则，id 为 `the-problem-of-pain-v2`——它是为从旧项目迁移的用户保留的。
+其他项目请在「设置 → 工作区规则」里添加自己的规则，否则不会有会话被监控。
+
+```yaml
+# <workspace-root>/project.yaml
+project:
+  id: my-project
+```
+
+规则按顺序匹配：先看路径规则，再看项目标记；最近的祖先目录优先，同一目录下以规则顺序为准。
+没有命中任何规则的会话不受插件影响，只会出现在设置页「从最近会话添加」的下拉候选里。
+
+### 三条阈值
+
+| 线 | 默认 | 作用 |
+| --- | --- | --- |
+| 软线 `softThresholdTokens` | 430,000 | 只用于 `relay_status` 的 `state`（显示为 `SOFT`），不产生事件与统计 |
+| 硬线 `thresholdTokens` | 450,000 | 达到即注入接力提醒，记一次「接力触发」 |
+| 紧急线 `emergencyThresholdTokens` | 480,000 | 达到时提醒改用紧急措辞 |
+
+约束：`软线 < 硬线 < 紧急线`，均为 1000 的倍数。设置页里拖动滑杆时相邻的线会自动让位，
+直接输入的数字由行内提示校验，保存时主机再校验一次。页面上的「上下文窗口」只用来算占比与
+「硬线超过窗口 90%」的提醒，不会保存。
+
+### 复核方候选
+
+候选是一份有序的 `provider / model` 列表（默认 `kimi-a`、`kimi-b`、`kimi-c` 三个路由下的 `k3.1-pro`，
+**它们只是示例**，请改成你环境里已注册的路由与模型名）。
+
+| 策略 | 行为 |
+| --- | --- |
+| `first-available`（默认，界面叫「任意已注册（自动探测）」） | 按顺序取第一个已启用、且 provider 模型目录里登记了该模型的候选 |
+| `priority`（「固定优先级」） | 直接取第一个已启用的候选，不读取目录 |
+
+> **「探测」只表示目录可见。** `catalogAvailable: true` 仅说明 `llm.listModels(provider)` 的返回里有该模型，
+> **不代表**额度、凭据或思考档位可用——插件从不发起真实调用去验证这一点，所有接口的 `probed` 恒为 `false`。
+
+注入的接力提醒会按顺序列出当前生效的复核方链，并明确标注「目录可见仅表示模型目录已登记」。
+
+### 面板
+
+侧边栏点击「会话接力」（Session Relay）打开主面板。顶栏有版本号、启用开关、手动刷新与自动刷新间隔（5 / 15 / 30 / 60 秒 / 关）。
+选定的间隔会保存为 `ui.refreshMs`；「关闭」只在本次页面有效。
+
+| 页签 | 内容 |
+| --- | --- |
+| 概览 | 4 个 KPI（监控会话、接力触发（硬线）、累计交接、平均活跃时长）、最近 20 个会话、最近 30 条事件、回填状态条与「回填历史」按钮 |
+| 统计 | 范围切换（24 小时 / 7 天 / 30 天 / 全部）、按日柱状图（接力触发 / 交接）、按工作区 / 按复核方 / 会话明细三张表、导出 CSV（会话明细）或 JSON（完整统计结果） |
+| 设置 | 常规、阈值、工作区规则、复核方候选、高级选项；底部有粘性保存条（保存 / 放弃更改 / 恢复默认） |
+| 台账 | 交接文件台账（RELAY_STATUS、审批人、结论、sha256、审批时间、旧会话，可复制路径与 sha）与事件台账（可按类型筛选，最近 100 条） |
+
+### 历史回填
+
+DSH 把会话写在 `$DSH_HOME/sessions/**/session.v*.jsonl[.zstd]`。压缩日志是**多个 zstd 帧的拼接**
+（每次 flush 追加一帧），而一次解压调用只解出第一帧。插件按帧结构定位边界逐帧解压
+（结构走不通时退回「解到候选切点 vs 解到文件尾」的字节比对），并能容忍截断的尾帧与帧内伪魔数。
+
+回填从日志里还原：会话活跃时长、历史上的接力提醒与故障转移（记为 `origin: backfill`）、
+以及 `bootstrap_seen`。它是增量且幂等的：未变化的文件跳过，只处理新增的尾部，
+同一条提醒不会被实时记录与回填重复计数。
+
+## 安装
+
+### 要求
+
+- DeepSeek Harness `>=0.2.2-rc.5`
+- Node.js `^22.15.0 || >=24.0.0`（多帧解压依赖内置 `node:zlib` 的 `zstdDecompressSync`）
+- 零运行时依赖、无构建步骤。`@deepseek-ai/schemastery` 是可选 peer：能解析时使用原生配置，
+  否则自动回退到文件配置（见[配置](#两种持久化模式)）。
+
+### 安装
+
+**方式 A：让 DSH 里的 agent 安装。** 在会话里给出本仓库的绝对路径，让它执行：
+
+```
+plugin_manager install_bundle <plugin-dir>
+```
+
+**方式 B：从界面安装。** 打开 **Plugins** > **Add plugin**，选择本仓库目录。
+
+安装结果里的 `application` 字段决定是否已生效：`applied` 表示已生效；`restart-required` 表示需要重启 DSH。
+新安装有可能通过热加载直接生效（以上述结果为准）；**替换已安装的同名包（升级）需要重启 DSH** 才会加载新代码。
+
+装好后在侧边栏找到「会话接力」。可以用下面的命令确认服务在线（把 `<gui-url>` 换成 DSH Web GUI 的地址）：
+
+```bash
+curl -s "<gui-url>/api/dsh-session-relay/health"
+```
+
+### 停用、升级与卸载
+
+- **面板里的「启用」开关**（配置项 `enabled`）：关闭后不再注入接力提醒、不提权、不切换路由；
+  面板、工具与已有统计仍然可用，但停用期间不再记录实时活动。
+- **在 Plugins 页关闭插件**：侧边栏入口、工具与 HTTP 接口一并消失，直到重新启用。
+- **升级**：覆盖安装同名包后重启 DSH。
+- **卸载**：让 agent 执行 `plugin_manager remove_bundle`，或在 Plugins 页移除。
+  卸载不会删除 `$DSH_HOME/session-relay/` 下的统计数据，需要时请手动清理。
+
+## 快速开始
+
+1. 打开「会话接力」→ **设置 → 工作区规则**，添加一条路径规则（如 `<workspace-root>`）
+   或项目标记规则（配合 `project.yaml`），点「保存」。没有命中任何规则的会话不会被监控。
+2. 按需要调整三条阈值。阈值设得太低会频繁触发接力，下限是 10,000。
+3. 在 **复核方候选** 里把示例候选换成自己的 provider / model，选好策略与 effort，保存后点「探测」查看目录可见性。
+4. 回到 **概览**，点「回填历史」导入已有会话日志；之后插件会在启动 30 秒后自动回填，并按重扫间隔增量执行。
+
+## 工作原理
+
+插件挂在宿主进程里，监听 `agent/pre-step` 与 `agent/request-error` 两个事件。任一环节出错都只写宿主日志，不影响模型的 step。
+
+### 守卫（`agent/pre-step`）
+
+对每个进入 step 的会话，若它不是被排除的子代理、且 cwd 命中工作区规则：
+
+1. 记录一次活动（活跃时长、峰值压力、工作目录）。
+2. 若开启了 `autoFullAccess` 且这是第 1 轮的第 1 步：检查本步消息里有没有由 schedule 投递的 bootstrap 提示词；
+   有则校验 handoff 与审批记录，通过后才授予 `danger-full-access` 并记 `bootstrap_grant`。
+3. 若开启了 `injectOnThreshold`、会话表面还没有插件注入的消息、且上下文压力 ≥ 硬线：
+   追加一条接力提醒，记 `relay_due`。压力 ≥ 紧急线时用紧急措辞。
+
+接力提醒是一条 `role: user` 的消息，内容包括：实测压力与三条阈值、策略文档路径、当前生效的复核方链、
+「先调用 `relay_reviewers(action=pick)` 选定复核方」的提示，以及「交接完成后旧会话转只读」。
+如果工作区里有 `tools/session_relay.py`，提醒会建议用它起草与封包；没有则按项目约定起草。
+每个会话通常只注入一次。
+
+### bootstrap 自动提权
+
+必须同时满足以下条件才会提权：
+
+- 提示词由 schedule 投递（`source.kind` 为 `schedule`），且以 `policy.bootstrapMarker`（默认 `[DSH-RELAY-BOOTSTRAP]`）开头；
+- 提示词里有 `handoff sha256: <64 位十六进制>` 与 `交接文件: <路径>` 两行；
+- handoff 文件位于项目根（或会话 cwd）之内，不超过 5 MB，实际 sha256 与提示词一致；
+- 同目录下有 `<handoff 文件名><approvalSuffix>`（默认 `.approval.json`），其 `handoff_sha256` 等于该 sha。
+
+手贴的标记、被改动的 handoff、缺失或不匹配的审批记录都不会提权。审批记录里的 `reviewer`、`verdict`、`relay_id`
+会写进 `bootstrap_grant` 事件。
+
+### 路由故障转移（`agent/request-error`）
+
+只对**已校验的 bootstrap 会话**生效：遇到路由类失败（配额、鉴权、限流、凭据、传输、5xx 等）时，
+沿内置链向后找第一个已注册的路由并切换，再追加一条后续消息让模型继续，记 `failover`。
+每个会话最多切换 `maxFailovers` 次（默认 2）。非路由类错误不切换；链尾不再切换。
+
+内置链（0.2.0 为常量，不可配置）：
+
+| 顺位 | provider | model | effort |
+| --- | --- | --- | --- |
+| A | `ollama` | `deepseek-v4.1-flash:1017` | `high` |
+| B | `ollama-b` | `deepseek-v4.1-flash:1017` | `high`（待定） |
+| C | `deepseek-account` | `deepseek-flash` | `max` |
+
+### Agent 工具
+
+| 工具 | 参数 | 用途 |
+| --- | --- | --- |
+| `relay_status` | 无 | 读取本会话的接力状态：压力与三阈值、`state`（`NORMAL` / `SOFT` / `RELAY_DUE` / `UNKNOWN`）、是否已注入、是否 bootstrap 会话、权限预设、当前路由是否在白名单内、工作区命中详情、复核方目录、统计摘要、持久化模式与回填状态 |
+| `relay_route` | `{provider, model, reasoningEffort?}` | 为下一步选择主模型路由。只接受上表 A / B / C；`reasoningEffort` 省略或等于该路由的档位；provider 需已注册 |
+| `relay_stats` | `{action: summary\|sessions\|ledger, range?, limit?}` | 聚合统计（默认 `summary` + `all`）、会话列表或最近事件，`limit` 1–500 |
+| `relay_reviewers` | `{action: list\|pick}` | 列出候选及 `catalogAvailable`；`pick` 按策略选定一个，成功时记 `reviewer_pick` 并返回创建只读复核子代理的提示 |
+
+四个工具不受 `enabled` 开关影响。
+
+## 配置
+
+每个字段都有内置默认值，日常在「设置」页修改即可。完整默认值：
+
+```json
+{
+  "enabled": true,
+  "workspaces": [
+    { "id": "legacy-project", "match": "project-id", "projectId": "the-problem-of-pain-v2", "label": "the-problem-of-pain-v2" }
+  ],
+  "thresholdTokens": 450000,
+  "softThresholdTokens": 430000,
+  "emergencyThresholdTokens": 480000,
+  "injectOnThreshold": true,
+  "autoFullAccess": true,
+  "autoFailover": true,
+  "maxFailovers": 2,
+  "excludeSubagents": true,
+  "reviewers": {
+    "strategy": "first-available",
+    "effort": "high",
+    "candidates": [
+      { "id": "kimi-a/k3.1-pro", "provider": "kimi-a", "model": "k3.1-pro", "label": "Kimi A · K3.1 Pro", "enabled": true },
+      { "id": "kimi-b/k3.1-pro", "provider": "kimi-b", "model": "k3.1-pro", "label": "Kimi B · K3.1 Pro", "enabled": true },
+      { "id": "kimi-c/k3.1-pro", "provider": "kimi-c", "model": "k3.1-pro", "label": "Kimi C · K3.1 Pro", "enabled": true }
+    ]
+  },
+  "policy": {
+    "policyPath": "docs/SESSION_RELAY_POLICY_2b9998bd.md",
+    "bootstrapMarker": "[DSH-RELAY-BOOTSTRAP]",
+    "approvalSuffix": ".approval.json"
+  },
+  "stats": { "retentionDays": 180, "maxSessions": 2000, "rescanMinutes": 5, "autoBackfill": true },
+  "ui": { "refreshMs": 15000 }
+}
+```
+
+### 字段表
+
+| 字段 | 默认值 | 范围 | 含义 |
+| --- | --- | --- | --- |
+| `enabled` | `true` | 布尔 | 总开关。`false` 时不注入、不提权、不切换，也不记录实时活动；面板与工具仍可用 |
+| `workspaces` | 1 条项目标记规则 | 0–20 条 | 工作区规则数组，按顺序匹配。允许为空（此时没有会话被监控） |
+| `workspaces[].match` | `path` | `path` \| `project-id` | 匹配方式 |
+| `workspaces[].path` | — | 绝对路径，≤ 4096 字符，不可重复 | `match: path` 时的路径前缀 |
+| `workspaces[].projectId` | — | `^[A-Za-z0-9._-]{1,64}$`，不可重复 | `match: project-id` 时的项目标记 |
+| `workspaces[].id` | 省略时由主机生成（`ws-` 前缀） | `^[A-Za-z0-9._-]{1,64}$`，不可重复 | 规则 id，会话与统计按它归属 |
+| `workspaces[].label` | 路径末段或 `projectId` | ≤ 80 字符 | 显示名称 |
+| `softThresholdTokens` | `430000` | 10,000–1,000,000，1000 的倍数 | 软线，仅用于状态展示 |
+| `thresholdTokens` | `450000` | 10,000–1,000,000，1000 的倍数 | 硬线，达到即注入 |
+| `emergencyThresholdTokens` | `480000` | 10,000–1,048,576，1000 的倍数 | 紧急线，达到改用紧急措辞 |
+| `injectOnThreshold` | `true` | 布尔 | 达到硬线是否注入。`false` 时守卫只记录统计 |
+| `autoFullAccess` | `true` | 布尔 | bootstrap 校验通过后是否授予完全访问 |
+| `autoFailover` | `true` | 布尔 | 路由失败时是否自动切换 |
+| `maxFailovers` | `2` | 0–5 的整数 | 每个会话最多切换次数 |
+| `excludeSubagents` | `true` | 布尔 | 子代理会话不注入、不切换、不统计 |
+| `reviewers.strategy` | `first-available` | `first-available` \| `priority` | 复核方选择策略 |
+| `reviewers.effort` | `high` | `off` \| `low` \| `medium` \| `high` \| `max` | 写入接力提醒与 `relay_reviewers` 建议的思考档位 |
+| `reviewers.candidates` | 3 个示例候选 | 1–8 项，至少 1 项启用 | 有序候选列表 |
+| `reviewers.candidates[].provider` / `.model` | — | `^[A-Za-z0-9._:/@+-]{1,80}$` | provider 路由名与模型 id |
+| `reviewers.candidates[].id` | `provider/model` | ≤ 160 字符，不可重复 | 候选 id |
+| `reviewers.candidates[].label` | `provider / model` | ≤ 80 字符 | 显示名称 |
+| `reviewers.candidates[].enabled` | `true` | 布尔 | 是否参与选择 |
+| `policy.policyPath` | `docs/SESSION_RELAY_POLICY_2b9998bd.md` | 1–500 字符 | 接力提醒里引用的策略文档路径（工作区相对） |
+| `policy.bootstrapMarker` | `[DSH-RELAY-BOOTSTRAP]` | 1–64 字符 | bootstrap 提示词的起始标记 |
+| `policy.approvalSuffix` | `.approval.json` | 1–32 字符，以 `.` 开头 | 审批记录的文件后缀 |
+| `stats.retentionDays` | `180` | 7–3650 | 事件保留天数，加载时裁剪 |
+| `stats.maxSessions` | `2000` | 100–10000 | 会话索引上限，超出按最近活跃时间淘汰 |
+| `stats.rescanMinutes` | `5` | 0–1440 | 自动回填间隔（分钟）。`0` 表示只在启动后回填一次 |
+| `stats.autoBackfill` | `true` | 布尔 | 是否自动回填（启动 30 秒后首次执行） |
+| `ui.refreshMs` | `15000` | 5000–300000 | 面板自动刷新间隔（毫秒） |
+
+除 `policy.*` 外的字段都能在面板里修改；`policy.*` 只能手写或通过 `POST /config` 修改。
+
+### 校验规则
+
+- 三条阈值必须满足 `软线 < 硬线 < 紧急线`。
+- `enabled: false` 只让守卫与故障转移短路，工具照常可用。
+- 未知字段会被丢弃并给出 warning；`POST /config` 收到非法值时整体拒绝（400），已存的配置不变。
+- 手写的配置有问题时，插件仍能启动：出错的字段组逐个回退为默认值，并在 `/state` 与 `/config` 的 `warnings` 里列出原因。
+
+### 两种持久化模式
+
+| 模式 | 保存位置 | 生效方式 |
+| --- | --- | --- |
+| `native`（原生） | 当前 profile 的配置（经 DSH 的 config editor） | 字段是 volatile 的，原地热生效，插件不重启 |
+| `file`（回退） | `$DSH_HOME/session-relay/config.json`（目录 `0700`、文件 `0600`、原子替换） | 写盘后热替换内存中的配置 |
+
+判定顺序——四项**全部**满足才是 `native`，否则是 `file`：
+
+1. 可选 peer `@deepseek-ai/schemastery` 能解析，并成功构建出 `Config` schema；
+2. DSH Loader 传入的行配置是 volatile 引用（即该行按 schema 加载）；
+3. 宿主提供 `configEditor` 服务且有 `edit` 方法；
+4. 插件由 Loader 管理（存在 `ctx.fiber.entry`）。
+
+当前模式与原因可在 `GET /state`、`GET /config` 的 `persistence` 字段查看（面板顶栏也会显示）。
+`file` 模式的 `reason` 取值：`schemastery-not-resolvable`、`schemastery-load-failed`、`schema-shape-unexpected`、
+`schema-build-failed`、`no-volatile-refs`、`config-editor-unavailable`、`no-loader-entry`。
+
+### 手写配置
+
+想用文件固定某些值，可在自己 profile 的 `cordis.patch.yml` 里加一条同 id 的 override：
+
+```yaml
+- id: session-relay
+  config:
+    enabled: true
+    thresholdTokens: 450000        # 硬线，1000 的倍数
+    emergencyThresholdTokens: 480000
+```
+
+注意两点：
+
+- 同 id 的 override 会**整体替换**该行的 `config`，不是逐字段合并。
+- `native` 模式下这些值由 Loader 按 schema 校验，面板保存后由 config editor 重新写回该行；
+  `file` 模式下行配置作为初值，**面板保存过一次后以 `config.json` 为准**。
+
+## HTTP 接口
+
+服务运行在 DSH 宿主进程里，端口随 DSH。前缀 `/api/dsh-session-relay`，全部返回 JSON 且 `Cache-Control: no-store`。
+
+| 方法 | 路径 | 用途 | 参数 / 请求体 |
+| --- | --- | --- | --- |
+| `GET` | `/health` | 存活探测 | 返回 `{ok, version, active, uptimeMs}` |
+| `GET` | `/version` | 名称、版本与仓库地址 | — |
+| `GET` | `/state` | 面板首屏数据 | 配置、持久化模式、阈值、KPI、最近 20 个会话、最近 30 条事件、复核方目录、`workspace.seen`、回填与台账状态 |
+| `GET` | `/stats` | 聚合统计 | `range=24h\|7d\|30d\|all`（默认 `7d`）、`limitSessions`（1–200） |
+| `GET` | `/ledger` | 事件台账，新的在前 | `limit`（0–500，默认 100）、`kind`（逗号分隔）、`sessionId` |
+| `GET` | `/handoffs` | 交接文件台账，≤ 200 行 | — |
+| `GET` | `/config` | 当前配置 | 另含 `warnings` 与 `persistence` |
+| `POST` | `/config` | 保存配置 | 完整或**部分**配置对象；合并到已存配置上再校验、持久化、热生效。返回 `{ok, config, warnings, persistence}` |
+| `POST` | `/config/reset` | 恢复默认配置 | 必须 `{"confirm": true}` |
+| `POST` | `/probe` | 刷新候选的目录可见性 | `{"force": true}` 跳过 60 秒缓存 |
+| `POST` | `/backfill` | 立即回填 | `{"force": true}` 忽略水位（仍按 key 去重）。正在运行时返回 `started: false`、`reason: "already-running"` |
+| `POST` | `/stats/reset` | 清空事件、会话索引与回填水位（配置不动） | 必须 `{"confirm": true}`。下一次回填会重新导入日志 |
+
+请求规则：`sec-fetch-site: cross-site` 一律拒绝；带 `Origin` 的请求必须与服务端 origin 完全一致；
+**写请求（POST）必须带 `Origin`**，且 `Content-Type: application/json`、请求体 ≤ 64 KB。
+GET 不要求 `Origin`，方便 curl 与脚本。
+
+```bash
+# 读：不需要 Origin
+curl -s "<gui-url>/api/dsh-session-relay/state"
+
+# 写：Origin 必须与 DSH Web GUI 的地址一致
+curl -s -X POST -H 'content-type: application/json' -H "Origin: <gui-url>" \
+  -d '{"force": false}' "<gui-url>/api/dsh-session-relay/backfill"
+```
+
+### 错误码
+
+出错时返回 `{"error": {"code": "...", "message": "...", "details": {}}}`。
+
+| HTTP | `code` | 触发条件 |
+| --- | --- | --- |
+| 404 | `not_found` | 未知路由 |
+| 403 | `cross_site` | `sec-fetch-site: cross-site` |
+| 403 | `origin_required` | 写请求缺少 `Origin` |
+| 403 | `origin_unavailable` | 请求带了 `Origin`，但服务端 origin 无法确定 |
+| 403 | `origin_mismatch` | `Origin` 与服务端不一致 |
+| 405 | `method_not_allowed` | 该路由不支持此方法（响应带 `Allow` 头） |
+| 403 | `non_loop_back` | Web 服务绑定在非 loopback 地址时的写请求 |
+| 415 | `unsupported_media_type` | `Content-Type` 不是 `application/json` |
+| 413 | `payload_too_large` | 请求体超过 64 KB |
+| 400 | `invalid_json` | 请求体不是合法 JSON |
+| 400 | `invalid_range` | `range` 不是四个取值之一 |
+| 400 | `invalid_config` | 配置校验失败，`details` 按字段给出原因 |
+| 400 | `confirmation_required` | 需要确认的接口没带 `confirm: true` |
+| 409 | `config_edit_failed` | config editor 拒绝了写入（例如被更高优先级的层覆盖） |
+| 500 | `internal_error` | 其它错误，细节只在宿主日志里 |
+
+检查顺序：路由（404）→ 同源门卫（403）→ 方法（405）→ loopback 检查（403）→ 请求体（415 / 413 / 400）→ 处理函数。
+
+## 统计口径
+
+### 数据文件
+
+都在 `$DSH_HOME/session-relay/` 下（目录 `0700`、文件 `0600`）：
+
+| 文件 | 内容 |
+| --- | --- |
+| `events.jsonl` | 事件台账，只追加。≥ 8 MB 时轮转为 `events.1.jsonl`、`events.2.jsonl`（共保留 2 份），加载时按 `stats.retentionDays` 裁剪 |
+| `sessions.json` | 会话索引（首见、最近活跃、活跃时长、峰值压力、按日活跃），防抖 5 秒原子写 |
+| `backfill.json` | 回填水位：每个会话日志的 `{mtimeMs, size, lastSeq}`、跳过原因与最近 20,000 条去重 key |
+| `config.json` | 仅 `file` 模式存在 |
+
+### 事件类型
+
+| `kind` | 含义 |
+| --- | --- |
+| `relay_due` | 注入了一条接力提醒（`origin: live` 或 `backfill`） |
+| `bootstrap_grant` | **仅实时**：handoff 与审批 sha256 校验通过并已授予完全访问 |
+| `bootstrap_seen` | **仅回填**：日志里出现了 bootstrap 提示词。日志无法证明提权发生过，所以只记「看到」 |
+| `failover` | 一次路由切换 |
+| `reviewer_pick` | `relay_reviewers pick` 成功一次 |
+| `handoff_seen` | 预留的类型，0.2.0 不产生 |
+
+### 口径
+
+- **监控会话**：cwd 命中工作区规则、且有活动记录的会话。未命中的会话不进统计。
+- **活跃时长 `activeMs`**：把会话的每次活动按时间排序，**相邻间隔 ≤ 5 分钟的差值累加**。
+  只有向前推进的观测才累加，所以迟到的回填不会把时间重复计入。`wallMs` 是首见到最近活跃的墙钟时长。
+- **接力触发**：`relay_due` 事件的条数，也就是实际注入提醒的次数（不是越过硬线的次数）。
+  实时与回填用同一个身份 `relay_due#<注入消息 id>`（没有 id 的旧日志回退为 `relay_due#<sessionId>#<seq>`），
+  所以强制回填不会与实时记录重复计数。`failover` 同理。
+- **累计交接**：**只来自 HANDOFF 文件扫描**，按审批时间归入统计范围（没有审批记录则按文件修改时间）。
+  `bootstrap_*` 事件不参与计数，避免重复。
+- **按复核方**：`picks` 来自 `reviewer_pick` 事件；`handoffs` 来自交接文件审批记录里的 `reviewer` 字段。
+- **聚合上限**：按日 ≤ 90 天（范围内补零）、按工作区 ≤ 20 行、按复核方 ≤ 16 行、会话明细 ≤ 200 行；聚合结果缓存 5 秒。
+- **软线**不产生事件，也不出现在任何 KPI 里。
+
+### HANDOFF 文件扫描
+
+扫描根是所有路径规则对应的目录，加上项目标记规则最近命中的项目根（每条规则 ≤ 5 个）。
+只扫描 `<根>/docs` 之下、文件名匹配 `HANDOFF_*.md` 的文件；遍历有上限（深度 ≤ 4、目录 ≤ 500、条目 ≤ 20,000、行 ≤ 500），
+**不跟随符号链接**。每个文件读前 64 KB 取 `relay_status:`（取最后一次出现）与「旧会话」id，
+sha256 只覆盖前 512 KB（超出时标为「部分哈希」）。同目录的 `<文件名><approvalSuffix>` 若存在，
+会解析出审批人、结论、`handoff_sha256`、`relay_id` 与审批时间。内容相同的文件按 sha 合并为一条，最多保留 200 行，缓存 60 秒。
+
+## 安全与隐私
+
+- **同源与回环**：HTTP 接口挂在 DSH 自带的 Web 服务上，跨站与异源请求一律 403，POST 强制要求 `Origin`。
+  如果 Web 服务绑定在非 loopback 地址，所有写请求都会被拒绝——本版本没有自己的鉴权。
+  请让 DSH 的 Web 服务保持监听回环地址。
+- **读接口没有鉴权**：GET 不要求 `Origin`，凡能连上该端口的进程都能读。`/state`、`/stats`、`/ledger`、`/handoffs`
+  的成功响应里包含会话的工作目录绝对路径、会话 id、provider / model 名、交接文件的相对路径与 sha256
+  （面板显示所需）。请勿把这些输出贴到公开场合。
+- **错误脱敏**：错误消息里若出现数据目录、会话目录、`$DSH_HOME`、用户主目录、进程工作目录或路径工作区，
+  会被替换成占位符；形如绝对路径的片段替换为 `<path>`；非插件自有的错误统一返回 500 的通用文案，原始信息只进宿主日志。
+- **写入范围**：插件只写 `$DSH_HOME/session-relay/`（`native` 模式下配置由 DSH 的 config editor 写入 profile）。
+  不修改工作区里的任何文件；扫描交接文件与读取会话日志都是只读，不跟随符号链接。
+- **只存元数据**：事件只记录 cwd、时间、token 数、模型名、handoff 路径与 sha 等。不记录对话正文；
+  形如 `apiKey`、`token`、`secret`、`password`、`credential` 的字段名会被丢弃，自由文本的值有长度上限。插件不读取凭据。
+- **提权有门槛**：只有 schedule 投递、且 handoff 与审批记录的 sha256 都对得上的 bootstrap 会话才会被授予完全访问。
+- **联网情况**：插件自身不发起网络请求。「探测」调用宿主的 `llm.listModels()` / `llm.listProviders()`，
+  是否联网取决于对应 provider 的适配器；插件从不发起模型推理调用。
+- **对会话的影响**：达到硬线时插件会向当前 step 追加一条提醒消息，故障转移后追加一条后续消息。关闭 `enabled` 或卸载插件后不再有这两种消息。
+
+## 已知限制与 Backlog
+
+### 已知限制（当前行为）
+
+- 复核方的「探测」只是目录可见，额度、凭据、思考档位均未验证。
+- 路由链 A / B / C 与各自的档位是内置常量，不能通过面板修改。
+- 软线只用于 `relay_status` 的状态展示。
+- 故障转移只对已校验的 bootstrap 会话生效。
+- 「累计交接」依赖工作区里有符合命名约定的 `HANDOFF_*.md`（及其审批记录），没有这些文件时为 0。
+- 历史回填只能还原日志里有的内容：旧日志里若没有插件注入的提醒，就没有历史的「接力触发」。
+- `enabled` 关闭期间不记录实时活动（回填仍可补上日志里的历史）。
+- `policy.*` 只能手写或走 HTTP；`POST /stats/reset` 没有面板按钮。
+- 注入的接力提醒是固定的中文模板。
+- 开发与测试在 macOS + Node 22 上完成，Windows / Linux 未实测。
+- **界面未经真实浏览器目检**：开发环境没有浏览器自动化。侧边栏与面板的 slot 注册、四个页签的元素树、
+  文案键一致性、样式只使用主题 token 等由桩测试覆盖，但图标、亮暗主题与窄屏下的实际观感仍待用户确认，文档也暂无截图。
+
+### Backlog（尚未实现）
+
+- 真实的额度 / 凭据探测（需要发起真实调用）。
+- `round-robin` 复核方策略。
+- 非 loopback 部署下的鉴权与显式放行。
+- 可配置的路由链。
+- `handoff_seen` 事件、界面截图与亮暗主题细节的进一步打磨。
+
+不会做（非目标）：替代项目脚本 `session_relay.py`、自动创建复核子代理、文件系统浏览器、多用户 / 远程鉴权、自更新。
+
+## 从 0.1.0 迁移
+
+0.1.0 是随项目仓库维护的旧插件，通过 profile 的 `link:` 安装。0.2.0 是独立包，包名与插件行 id 不变
+（`dsh-session-relay` / `session-relay`），默认值与旧的生产配置一致，行为不变。
+
+1. 先移除旧的 bundle（`plugin_manager remove_bundle`），再按[安装](#安装)装上新包。
+2. 确认 profile 里只有一份 `dsh-session-relay`，然后重启 DSH。
+3. 旧版在 profile 行里手写的阈值（`thresholdTokens` 等）仍然有效；其余设置请到面板里确认一遍。
+   新配置模型里不存在的旧字段会被忽略并记 warning。
+
+详细变更见 [CHANGELOG](CHANGELOG.md)。
+
+## 开发
+
+```bash
+npm run check   # 语法检查 + 全部测试 + 打包检查（CI 执行的就是它）
+npm test        # 只跑测试：node --test test/*.test.mjs
+```
+
+测试基于 `node:test`，全部使用虚构数据：临时的 DSH Home、假的 cordis 上下文、运行时用 `zstdCompressSync`
+生成的多帧日志，不接触真实的 `$DSH_HOME`。`native-schema.test.mjs` 在能解析到真实的
+`@deepseek-ai/schemastery` 时校验 schema，解析不到时跳过。
+
+| 文件 | 覆盖 |
+| --- | --- |
+| `test/config.test.mjs` | 默认值、逐字段与跨字段校验、合并、两种持久化模式的写入与拒绝路径 |
+| `test/workspaces.test.mjs` | 路径边界、项目标记任意深度、子代理排除、缓存失效 |
+| `test/guard.test.mjs` | 阈值上下、只注入一次、停用短路、紧急文案、软线不产生事件 |
+| `test/bootstrap.test.mjs` | sha 正常 / 篡改、缺审批、手贴标记、提权失败不记 `bootstrap_grant` |
+| `test/failover.test.mjs` | A → B → C、次数上限、非路由错误不切换、`relay_route` 白名单 |
+| `test/stats.test.mjs` | 追加 / 轮转 / 裁剪、聚合与范围、`activeMs`、实时 + 强制回填不双计 |
+| `test/zstd-frames.test.mjs` | 单帧 / 多帧 / 截断尾帧 / 伪魔数 |
+| `test/backfill.test.mjs` | 多帧日志解析、水位、重复回填、`bootstrap_seen`、真实会话库只读抽样（没有时跳过） |
+| `test/handoffs.test.mjs` | 台账扫描、审批解析、sha 去重、扫描边界 |
+| `test/reviewers.test.mjs` | 两种策略、目录探测缓存、`catalogAvailable` / `probed` 语义 |
+| `test/api.test.mjs` | 每条路由的状态码、同源门卫、请求体规则、错误脱敏 |
+| `test/host-wiring.test.mjs` | 路由注册与注销、config editor 接线、两种持久化模式的装配 |
+| `test/native-schema.test.mjs` | 用真实 schemastery 校验 schema 的默认值、volatile 与取值范围 |
+| `test/client.test.mjs` | 桩环境驱动客户端：slot 注册、四个页签、保存失败保留草稿、导出转义、文案键一致 |
+| `test/helpers.mjs`、`test/fixtures/` | 共享的假 ctx、临时目录、会话日志与 handoff 样例 |
+
+`node scripts/sample-backfill.mjs --limit 20` 可以只读抽样真实的会话日志并打印解析统计，
+不写任何文件，输出里不含路径、用户名或会话 id。
+
+### 目录
+
+| 路径 | 作用 |
+| --- | --- |
+| `index.js` | 宿主入口：配置、守卫、bootstrap 提权、故障转移、四个工具、HTTP 路由 |
+| `client.js` | 客户端入口：侧边栏入口、主面板、文案与样式 |
+| `src/config.js` | 默认值、语义校验、schema、文件回退 |
+| `src/workspaces.js` | 工作区匹配与缓存 |
+| `src/protocol.js` | 注入消息的标记、解码与构造，内置路由链 |
+| `src/stats.js` | 事件台账、会话索引、聚合 |
+| `src/backfill.js` | 会话日志扫描与解析 |
+| `src/zstd-frames.js` | 多帧 zstd 解压 |
+| `src/handoffs.js` | HANDOFF 文件扫描 |
+| `src/reviewers.js` | 复核方候选、目录可见性、选择策略 |
+| `src/http.js` | 同源门卫、路由表、统一的 JSON 与错误处理 |
+| `locale/{zh,en}.json` | 插件管理里显示的标题与描述 |
+| `docs/DETAIL.md` | 插件详情页 |
+| `scripts/` | `check.mjs`（检查入口）、`sample-backfill.mjs`（只读抽样） |
+| `test/` | 测试与样例 |
+
+## 许可
+
+[MIT](LICENSE) © 2026 joypatmos
+
+第三方致谢见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，安全问题的报告方式见 [SECURITY.md](SECURITY.md)。
