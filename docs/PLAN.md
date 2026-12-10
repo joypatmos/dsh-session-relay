@@ -553,7 +553,15 @@ node scripts/sample-backfill.mjs --limit 20   # 只读，打印解析统计，�
 | r1 | K3.1 Pro | NEEDS_FIX | 5 | 6 | 见 §19，已全部修订 |
 | r2 | K3.1 Pro | NEEDS_FIX | 3 | 1 | handoff 统计进 P0、统一去重、验收可执行性、仓库清洁；已修订 |
 | r3 | K3.1 Pro | **READY** | 0 | 0 | 方案通过，可进入 GLM-5.4 施工 |
+| r4 | K3.1 Pro（kimi-c） | **READY** | 0 | 0 | 成果复核：修复 2 个统计 P0 + 3 个 P1 后通过；`npm run check` 228/228；见 §21 |
 
 ## 21. 用户变更（2026-12-10）
 
 - 仓库托管方式由 public 改为 **private**，待稳定后再公开；影响 §14、§18、AC13。实现与测试范围不变。
+
+## 21. 交付验证记录（2026-12-10）
+
+- 本机安装：`plugin_manager remove_bundle dsh-session-relay`（v0.1.0）→ `install_bundle link:/…/work/dsh-session-relay`，返回 `application: applied`，版本 **0.2.0**，profile 仅一条 `dsh-session-relay` bundle / `session-relay` row。
+- 在线验证：`relay_status` 返回 `persistence: "native"`、`configSource: "profile patch (config editor)"`、workspace 命中判定、动态阈值、复核方目录、stats 摘要；`relay_stats` 已从真实会话日志回填（188 会话 / 29 handoffs / byDay·byWorkspace·byReviewer）；`relay_reviewers` 返回 kimi-a/b/c 的 `k3.1-pro` 候选（`probed:false`，仅目录可见）；数据目录 `$DSH_HOME/session-relay/` 已生成 events/sessions/backfill 数据文件（目录 0700、文件 0600）。
+- 未验证：侧边栏图标/四页签/亮暗主题等**视觉项**需用户在浏览器目检；`configEditor` 的 GUI 保存→读回需在页面点一次保存确认（host 侧 native 路径已由在线 `persistence` 与单测覆盖）。
+- 仓库：先创建 **private** 仓库（用户指示：稳定后再公开）。
