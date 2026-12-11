@@ -59,7 +59,7 @@ Whether a session takes part in the relay is decided by its working directory (c
   anywhere, so the configuration needs no absolute path.
 
 **0.3.1 ships no workspace rule by default**: add a path or project-marker rule under Settings → Workspace rules
-first, otherwise no session is monitored. 0.2.x shipped one project-marker example rule; users who relied on it must
+first, otherwise no session is monitored. 0.2.x and 0.3.0 shipped one project-marker example rule; users who relied on it must
 add their own after upgrading (see [Upgrading from 0.3.0](#upgrading-from-030)).
 
 ```yaml
@@ -469,6 +469,7 @@ An error returns `{"error": {"code": "...", "message": "...", "details": {}}}`.
 | 400 | `invalid_config` | The configuration failed validation; `details` names the fields |
 | 400 | `confirmation_required` | An endpoint that needs confirmation got no `confirm: true` |
 | 409 | `config_edit_failed` | The config editor refused the write (for example because a higher layer overrides it) |
+| 502 | `update_check_*` | The Check-for-updates call failed: `timeout` / `network` / `rate_limited` / `refused` / `no_release` / `bad_response` / `failed` / `unavailable`; `message` is short and path-free |
 | 500 | `internal_error` | Anything else; the details are in the host log only |
 
 Order of the checks: route (404) → same-origin guard (403) → method (405) → loopback check (403) → body

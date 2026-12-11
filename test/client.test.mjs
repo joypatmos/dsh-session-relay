@@ -49,7 +49,7 @@ const ORIGIN = 'http://127.0.0.1:54216'
 const PLUGIN_ID = 'dsh-session-relay'
 const NS = 'plugin.sessionRelay'
 const PANEL_ID = 'session-relay'
-const VERSION = '0.2.1'
+const VERSION = '0.3.1'
 /** A fixed "now": 2026-12-10 12:00:00 local time. */
 const NOW = new Date(2026, 11, 10, 12, 0, 0).getTime()
 const MINUTE = 60_000
@@ -531,6 +531,7 @@ function createBackend({ transport = 'browser' } = {}) {
     saveMode: 'ok',
     backfillMode: 'ok',
     updateMode: 'ok',
+    updateForces: [],
     log: [],
     // `browser` is the panel loaded from the web GUI; `desktop` is the
     // Electron shell, whose `forwardWebRequest` strips Origin and
@@ -626,7 +627,8 @@ function createBackend({ transport = 'browser' } = {}) {
       ok: true, generatedAt: NOW, scannedAt: NOW - MINUTE, truncated: false, warnings: 0,
       scanned: { roots: 1, dirs: 2, entries: 3 }, rows: clone(handoffRows),
     }),
-    updateCheck: async () => {
+    updateCheck: async options => {
+      state.updateForces.push(options?.force === true)
       if (state.updateMode === 'rate-limited') {
         throw new HttpError(502, 'update_check_rate_limited', "GitHub's anonymous rate limit is exhausted (60 requests per hour); try again later")
       }
@@ -1705,6 +1707,20 @@ describe('client.js: settings form and writes', () => {
     assert.equal(links[0].props.rel, 'noreferrer noopener')
   })
 
+  it('a second click while a check is running sends no second request', async () => {
+    const double = createWorld()
+    const tree = await openSettings(double)
+    const check = button(tree, '检查更新')
+    click(check)
+    click(check)
+    for (let attempt = 0; attempt < 50 && gets(double, '/update-check').length === 0; attempt += 1) await immediate()
+    await double.settle()
+    assert.equal(gets(double, '/update-check').length, 1)
+    assert.deepEqual(double.backend.state.updateForces, [false])
+    double.renderer.unmount()
+    double.host.disposeAll()
+  })
+
   it('a rate-limited answer is a classified error, and checking again recovers', async () => {
     const limited = createWorld()
     limited.backend.state.updateMode = 'rate-limited'
@@ -1719,6 +1735,7 @@ describe('client.js: settings form and writes', () => {
     for (let attempt = 0; attempt < 50 && gets(limited, '/update-check').length < 2; attempt += 1) await immediate()
     tree = await limited.settle()
     assert.match(flatText(tree), /发现新版本 v9\.9\.9/)
+    assert.deepEqual(limited.backend.state.updateForces, [false, true], 'the retry bypasses the host failure cache')
     limited.renderer.unmount()
     limited.host.disposeAll()
   })

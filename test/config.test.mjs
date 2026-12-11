@@ -231,6 +231,19 @@ test('file mode: atomic save, reload by a new instance, reset keeps the version'
   assert.deepEqual(readdirSync(join(home, 'session-relay')), ['config.json'])
 })
 
+test('an explicit workspace rule survives the 0.3.1 empty default across save and reload', () => {
+  const rule = { id: 'legacy-project', match: 'project-id', projectId: 'demo-project', label: 'demo-project' }
+  const saved = validateAndMerge(defaultConfig(), { workspaces: [rule] })
+  assert.equal(saved.ok, true)
+  assert.deepEqual(saved.config.workspaces, [rule])
+  const home = tempHome('config-migration')
+  const store = new FileConfigStore(join(home, 'session-relay'))
+  store.save(saved.config, CONFIG_VERSION)
+  const reloaded = new FileConfigStore(join(home, 'session-relay')).load()
+  assert.deepEqual(reloaded.config.workspaces, [rule], 'the new empty default never replaces an explicit rule')
+  assert.deepEqual(validateAndMerge(defaultConfig(), reloaded.config).config.workspaces, [rule])
+})
+
 test('file mode: an unreadable config.json is moved aside, not trusted', () => {
   const home = tempHome('config-broken')
   const store = new FileConfigStore(join(home, 'session-relay'))

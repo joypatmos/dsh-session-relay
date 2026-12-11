@@ -43,7 +43,7 @@ A DeepSeek Harness plugin that tells the model to hand a session over to a fresh
 ## Features (English)
 
 - **Guard**: injects one relay notice into the current step when the context pressure of a monitored session reaches the hard line.
-- **Workspace rules**: an absolute path prefix or the `project.yaml` project marker. The single default rule is kept for the previous project; add your own rules or no session is monitored.
+- **Workspace rules**: an absolute path prefix or the `project.yaml` project marker. 0.3.1 ships no default rule: add one first, or no session is monitored.
 - **Three lines**: soft / hard / emergency, adjustable, applied without a restart.
 - **Reviewer candidates**: enable, reorder, add your own provider / model; strategies "first available (probed)" and "fixed priority".
 - **Bootstrap grant**: a scheduled bootstrap whose handoff, approval record and reviewer receipt bind completely by
@@ -51,6 +51,7 @@ A DeepSeek Harness plugin that tells the model to hand a session over to a fresh
   files have a size cap and the read verifies they did not change. Only the auto-grant is denied, never execution.
   The decision lives in `src/handoff-gate.js`.
 - **Route failover**: bounded A → B → C on a route failure, for verified bootstrap sessions only.
+- **Update check**: a read-only Settings button asks GitHub for the latest release only when pressed; it displays the result and caches it for 10 minutes, and never downloads or installs anything.
 - **Statistics and ledgers**: by day / session / workspace / reviewer, an event ledger, a handoff document ledger, and a backfill of the existing session logs.
 - **Agent tools**: `relay_status`, `relay_route`, `relay_stats`, `relay_reviewers`.
 

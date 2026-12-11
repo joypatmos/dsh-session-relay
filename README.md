@@ -55,7 +55,7 @@
   其中有独占一行的 `id: <project-id>` 即命中，命中的目录作为项目根。项目放在哪里都行，配置里不必出现绝对路径。
 
 **0.3.1 起默认没有任何工作区规则**：先在「设置 → 工作区规则」里添加一条路径规则或项目标记规则，
-否则不会有会话被监控。0.2.x 内置过一条项目标记示例规则，依赖它的用户升级后需要自行补一条（见
+否则不会有会话被监控。0.2.x / 0.3.0 内置过一条项目标记示例规则，依赖它的用户升级后需要自行补一条（见
 [从 0.3.0 升级](#从-030-升级)）。
 
 ```yaml
@@ -436,6 +436,7 @@ curl -s -X POST -H 'content-type: application/json' -H "Origin: <gui-url>" \
 | 400 | `invalid_config` | 配置校验失败，`details` 按字段给出原因 |
 | 400 | `confirmation_required` | 需要确认的接口没带 `confirm: true` |
 | 409 | `config_edit_failed` | config editor 拒绝了写入（例如被更高优先级的层覆盖） |
+| 502 | `update_check_*` | 「检查更新」失败：`timeout` / `network` / `rate_limited` / `refused` / `no_release` / `bad_response` / `failed` / `unavailable`，`message` 为简短、无路径的说明 |
 | 500 | `internal_error` | 其它错误，细节只在宿主日志里 |
 
 检查顺序：路由（404）→ 同源门卫（403）→ 方法（405）→ loopback 检查（403）→ 请求体（415 / 413 / 400）→ 处理函数。

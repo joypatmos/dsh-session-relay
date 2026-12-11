@@ -24,15 +24,16 @@
 
 ### 变更
 
-- **默认工作区规则移除**：`defaultConfig().workspaces` 现在是空数组，仓库不再包含内部项目代号；
+- **默认工作区规则移除**：`defaultConfig().workspaces` 现在是空数组，0.3.1 的代码、测试与发布文档不再包含内部项目代号
+  （`docs/relay` 下按审批 sha 绑定的历史审计记录保留原样，未改写）；
   默认的项目标记示例、文档、fixtures 全部改用中性 `demo-project`。0.2.x / 0.3.0 升级且依赖旧默认规则的
   用户，需要在「设置 → 工作区规则」补一条路径或项目标记规则并保存；已保存显式规则的配置不受影响
   （README 新增「从 0.3.0 升级」一节）。
 
 ### 测试
 
-- 新增 `test/update-check.test.mjs` 12 例：semver 优先级、响应解析、10 分钟缓存与 `force`、失败分类
-  （404 / 403 限流 / 429 / 5xx / 坏 JSON / 坏 tag / 超时 / 断网）、非本仓库 URL 回退，
+- 新增 `test/update-check.test.mjs` 15 例：semver 优先级与边界、响应解析、10 分钟缓存与 `force`、失败分类
+  （404 / 403 限流 / 429 / 5xx / 坏 JSON / 坏 tag / 超时 / 断网 / 无 fetch / 超大响应）、非本仓库 URL 回退，
   以及路由的 200 / 502 / 405 映射。
 - 默认配置测试改为空规则；项目标记相关用例显式传入规则，不再依赖内置示例。
 - 全量 `npm run check`：tests 通过、package 0 problems、hygiene 0 findings。

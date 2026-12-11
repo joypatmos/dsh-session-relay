@@ -932,6 +932,11 @@ window.__ModuleLoader__.load({
       'update.cached': '缓存结果',
       'update.rateLimited': 'GitHub 的匿名限额已用尽（每小时 60 次），请稍后再试',
       'update.noRelease': '仓库还没有已发布的版本',
+      'update.network': '无法连接 GitHub，请检查网络后重试',
+      'update.timeout': 'GitHub 响应超时，请稍后重试',
+      'update.refused': 'GitHub 拒绝了检查请求，请稍后重试',
+      'update.badResponse': 'GitHub 返回了无法识别的响应',
+      'update.unavailable': '当前运行时不支持联网检查',
       'update.failed': '检查失败：{message}',
       'update.privacy': '这是插件唯一的联网功能：请求不带凭据、Cookie 或会话数据，也不会自动重试。',
 
@@ -1264,6 +1269,11 @@ window.__ModuleLoader__.load({
       'update.cached': 'cached result',
       'update.rateLimited': 'GitHub\'s anonymous rate limit is exhausted (60 per hour); try again later',
       'update.noRelease': 'This repository has no published release yet',
+      'update.network': 'Could not reach GitHub; check the network and try again',
+      'update.timeout': 'GitHub did not answer in time; try again later',
+      'update.refused': 'GitHub refused the check; try again later',
+      'update.badResponse': 'GitHub returned a response this panel could not read',
+      'update.unavailable': 'This runtime provides no network access',
       'update.failed': 'Check failed: {message}',
       'update.privacy': 'This is the plugin\'s only network feature: the request carries no credentials, cookies or session data, and it never retries on its own.',
 
@@ -3368,7 +3378,11 @@ window.__ModuleLoader__.load({
         let message
         if (error.code === 'update_check_rate_limited') message = t('update.rateLimited')
         else if (error.code === 'update_check_no_release') message = t('update.noRelease')
-        else if (error.code === 'update_check_network') message = t('error.network')
+        else if (error.code === 'update_check_network') message = t('update.network')
+        else if (error.code === 'update_check_timeout') message = t('update.timeout')
+        else if (error.code === 'update_check_refused') message = t('update.refused')
+        else if (error.code === 'update_check_bad_response') message = t('update.badResponse')
+        else if (error.code === 'update_check_unavailable') message = t('update.unavailable')
         else message = t('update.failed', { message: typeof error.message === 'string' && error.message !== '' ? error.message : t('error.unknown') })
         result = h('p', { className: 'sr-error', role: 'alert' }, message)
       }
@@ -3377,7 +3391,7 @@ window.__ModuleLoader__.load({
         h('p', { className: 'sr-card-hint' }, t('update.hint')),
         h('div', { className: 'sr-update-row' },
           h('span', { className: 'sr-update-current' }, `${t('update.current')}: v${typeof current === 'string' && current !== '' ? current : '—'}`),
-          h(Btn, { onClick: onCheck, disabled: checking },
+          h(Btn, { onClick: () => onCheck(status === 'error'), disabled: checking },
             checking ? h(Spinner) : null,
             checking ? t('update.checking') : (status === 'idle' ? t('update.check') : t('update.checkAgain')))),
         result,
@@ -4233,12 +4247,12 @@ window.__ModuleLoader__.load({
       }, [])
 
       /** One on-demand, read-only release check; the host caches the answer. */
-      const checkUpdate = useCallback(async () => {
+      const checkUpdate = useCallback(async (force = false) => {
         if (inFlight.current.update) return
         inFlight.current.update = true
         setUpdateView({ status: 'checking', data: null, error: null })
         try {
-          const data = await request('/update-check')
+          const data = await request(`/update-check${force === true ? '?force=1' : ''}`)
           if (mountedRef.current !== true) return
           setUpdateView({ status: 'ready', data, error: null })
         } catch (error) {
@@ -4502,7 +4516,7 @@ window.__ModuleLoader__.load({
               onAdd: addCandidate,
             }),
             h(AdvancedCard, { draft, issues, t, locale, onField: setField, onGroup: setGroupField }),
-            h(UpdateCard, { current: version, view: updateView, t, locale, onCheck: () => { void checkUpdate() } }),
+            h(UpdateCard, { current: version, view: updateView, t, locale, onCheck: force => { void checkUpdate(force) } }),
             h(SaveBar, {
               dirty,
               saving: saveStatus === 'saving',

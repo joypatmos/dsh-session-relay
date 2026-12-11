@@ -17,6 +17,7 @@
 export const DEFAULT_TIMEOUT_MS = 5_000
 export const DEFAULT_CACHE_MS = 10 * 60 * 1000
 export const DEFAULT_FAILURE_CACHE_MS = 60 * 1000
+export const MAX_BODY_BYTES = 1024 * 1024
 export const API_VERSION = '2022-11-28'
 
 /** A failed check, classified for the client (`timeout`, `network`, `rate_limited`, …). */
@@ -34,14 +35,34 @@ export class UpdateCheckError extends Error {
  * @returns {{ major: number, minor: number, patch: number, prerelease: string | null } | null}
  */
 export function parseVersion(value) {
-  const match = /^v?(\d{1,9})\.(\d{1,9})\.(\d{1,9})(?:-([0-9A-Za-z.-]{1,64}))?$/.exec(String(value ?? '').trim())
+  const match = /^v?(\d{1,9})\.(\d{1,9})\.(\d{1,9})(?:-([0-9A-Za-z.-]{1,64}))?(?:\+([0-9A-Za-z.-]{1,64}))?$/.exec(String(value ?? '').trim())
   if (match === null) return null
+  // SemVer forbids leading zeros in the numeric core and in numeric
+  // prerelease identifiers, and build metadata may not hold empty identifiers.
+  if ([match[1], match[2], match[3]].some(part => part.length > 1 && part[0] === '0')) return null
+  if (match[4] !== undefined && !validIdentifiers(match[4], true)) return null
+  if (match[5] !== undefined && !validIdentifiers(match[5], false)) return null
   return {
     major: Number(match[1]),
     minor: Number(match[2]),
     patch: Number(match[3]),
     prerelease: match[4] ?? null,
   }
+}
+
+function validIdentifiers(value, prerelease) {
+  return value.split('.').every((part) => {
+    if (part === '') return false
+    if (prerelease && /^\d+$/.test(part) && part.length > 1 && part[0] === '0') return false
+    return true
+  })
+}
+
+/** Numeric identifiers compare by value; length then lexicographic avoids `Number` precision loss. */
+function compareNumericIdentifier(left, right) {
+  if (left.length !== right.length) return left.length < right.length ? -1 : 1
+  if (left === right) return 0
+  return left < right ? -1 : 1
 }
 
 /**
@@ -69,8 +90,8 @@ export function compareVersions(left, right) {
     const an = /^\d+$/.test(as[index])
     const bn = /^\d+$/.test(bs[index])
     if (an && bn) {
-      const difference = Number(as[index]) - Number(bs[index])
-      if (difference !== 0) return difference < 0 ? -1 : 1
+      const difference = compareNumericIdentifier(as[index], bs[index])
+      if (difference !== 0) return difference
     } else if (an !== bn) {
       return an ? -1 : 1
     } else if (as[index] !== bs[index]) {
@@ -121,7 +142,7 @@ function safeReleaseUrl(repo, tag, candidate) {
 export function createUpdateChecker({
   repo,
   currentVersion,
-  fetchImpl = globalThis.fetch,
+  fetchImpl = typeof globalThis.fetch === 'function' ? globalThis.fetch : undefined,
   now = Date.now,
   timeoutMs = DEFAULT_TIMEOUT_MS,
   cacheMs = DEFAULT_CACHE_MS,
@@ -132,7 +153,7 @@ export function createUpdateChecker({
     throw new TypeError('repo must look like "owner/name"')
   }
   if (parseVersion(currentVersion) === null) throw new TypeError('currentVersion must be a semantic version')
-  if (typeof fetchImpl !== 'function') throw new TypeError('fetchImpl must be a function')
+  if (fetchImpl !== undefined && typeof fetchImpl !== 'function') throw new TypeError('fetchImpl must be a function')
   const endpoint = `https://api.github.com/repos/${repo}/releases/latest`
   let cached = null
   let failure = null
@@ -142,23 +163,43 @@ export function createUpdateChecker({
     return new UpdateCheckError('update_check_timeout', `GitHub did not answer within ${Math.round(timeoutMs / 1_000)} s`)
   }
 
+  function oversizedError() {
+    return new UpdateCheckError('update_check_bad_response', 'GitHub returned an oversized response')
+  }
+
   async function requestLatest() {
+    if (typeof fetchImpl !== 'function') {
+      throw new UpdateCheckError('update_check_unavailable', 'This runtime provides no fetch')
+    }
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    // A deadline race bounds the whole exchange even when a custom fetch
+    // implementation ignores the abort signal; the signal still cancels a
+    // native body read that stalls after the headers.
+    let timer = null
+    const deadline = new Promise((_resolve, reject) => {
+      timer = setTimeout(() => {
+        controller.abort()
+        reject(timeoutError())
+      }, timeoutMs)
+    })
     try {
       let response
       try {
-        response = await fetchImpl(endpoint, {
-          method: 'GET',
-          redirect: 'error',
-          headers: {
-            accept: 'application/vnd.github+json',
-            'user-agent': userAgent,
-            'x-github-api-version': API_VERSION,
-          },
-          signal: controller.signal,
-        })
+        response = await Promise.race([
+          fetchImpl(endpoint, {
+            method: 'GET',
+            redirect: 'error',
+            headers: {
+              accept: 'application/vnd.github+json',
+              'user-agent': userAgent,
+              'x-github-api-version': API_VERSION,
+            },
+            signal: controller.signal,
+          }),
+          deadline,
+        ])
       } catch (error) {
+        if (error instanceof UpdateCheckError) throw error
         if (error?.name === 'AbortError' || error?.name === 'TimeoutError') throw timeoutError()
         throw new UpdateCheckError('update_check_network', 'Could not reach GitHub; check the network and retry')
       }
@@ -177,9 +218,13 @@ export function createUpdateChecker({
       }
       let release
       try {
-        release = await response.json()
+        const declared = Number(headerOf(response, 'content-length'))
+        if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) throw oversizedError()
+        const text = await Promise.race([response.text(), deadline])
+        if (text.length > MAX_BODY_BYTES) throw oversizedError()
+        release = JSON.parse(text)
       } catch (error) {
-        // The abort signal also covers a body that stalls after the headers.
+        if (error instanceof UpdateCheckError) throw error
         if (error?.name === 'AbortError' || error?.name === 'TimeoutError') throw timeoutError()
         throw new UpdateCheckError('update_check_bad_response', 'GitHub returned a body that is not JSON')
       }
@@ -216,8 +261,10 @@ export function createUpdateChecker({
     if (!force && cached !== null && startedAt - cached.at < cacheMs) {
       return { ...cached.value, cached: true }
     }
-    if (!force && failure !== null && startedAt - failure.at < failureCacheMs) throw failure.error
+    // Join an in-flight check before reading the failure cache: a forced retry
+    // must not let a concurrent caller observe the stale failure it replaces.
     if (inflight !== null) return inflight
+    if (!force && failure !== null && startedAt - failure.at < failureCacheMs) throw failure.error
     inflight = requestLatest()
       .then((value) => {
         cached = { at: startedAt, value }
