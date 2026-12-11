@@ -25,7 +25,7 @@ p1: 0
 ## 复核方逐项判断
 
 - **A 桩保真**：`transportHeaders` 与传入真实路由的 `req.headers` 是同一对象；desktop 分支删除 `origin`/`sec-fetch-site`，`Host` 由目标 URL 补回，请求仍走真实 `src/http.js` 路由。
-- **B 用例质量**：覆盖真实设置表单保存、200、请求体、后端落库副作用与「无 403」；使用独立 world/backend/timers，无共享状态污染；文件末尾全量路由审计不受影响。
+- **B 用例质量**：覆盖真实设置表单保存、200、请求体、假宿主配置状态更新与「无 403」；使用独立 world/backend/timers，无共享状态污染；文件末尾全量路由审计不受影响。
 - **C 版本一致性**：三处一致；CHANGELOG 条目与真实改动相符，`test/api.test.mjs` 的真实 socket 测试确由 `d52adce` 引入，列入 0.2.1 恰当。
 - **D 发布机制**：本地目录安装与包安装使用一致的 exports / patch；`npm pack` 清单满足 `docs/PLAN.md` §14；建议提交 `chore(release): 0.2.1` + annotated tag `v0.2.1`。
 - **E hygiene**：54 个文本文件 0 findings；增量仅含占位配置与 loopback 地址。
