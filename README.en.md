@@ -271,7 +271,7 @@ transport, 5xx, …) the plugin takes the next registered route along the built-
 follow-up message so the model continues, and records `failover`. A session is switched at most `maxFailovers` times
 (default 2). A failure that is not a route failure switches nothing; the end of the chain is terminal.
 
-The built-in chain (a constant in 0.2.0, not configurable):
+The built-in chain (still a built-in constant, not configurable):
 
 | Priority | provider | model | effort |
 | --- | --- | --- | --- |

@@ -18,8 +18,8 @@
 
 - **bootstrap 审批门禁**：自动提权不再只看「handoff + 审批记录」两个 sha，还要求审批记录绑定
   **复核回执**（`review_file` + 完整 `review_sha256`），且回执里出现被审 handoff 的完整 sha、
-  最后一个 ```yaml 代码块为 `verdict: READY` / `p0: 0`。新增 `src/handoff-gate.js` 承担全部校验，
-  `index.js` 的 `verifyBootstrap` 变成它的薄封装。
+  最后一个带 `verdict:` 的 fenced 代码块（约定用 `yaml`）为 `verdict: READY` / `p0: 0`。
+  新增 `src/handoff-gate.js` 承担全部校验，`index.js` 的 `verifyBootstrap` 变成它的薄封装。
 - **路径三重校验**：词法 containment + realpath containment + 拒绝末段符号链接；handoff / 审批 / 回执
   各自有大小上限（5 MiB / 256 KiB / 512 KiB）。读取走 `open → fstat → read → fstat`：打开规范路径并带
   `O_NOFOLLOW | O_NONBLOCK`，`dev` / `ino` 必须与校验时一致，读取期间 size / mtime 变化即拒绝，

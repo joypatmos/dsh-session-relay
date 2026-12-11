@@ -37,11 +37,13 @@
   复核方独立重放此前三个 parser 攻击样例，均不再产生 false `READY`；65 位 hex prompt 返回 `null`。
 - P0-1 已闭合：行级 fence 语义与回归用例均经独立复核。
 - P0-2 已闭合：canonical 路径 + `O_NOFOLLOW` + `dev`/`ino` 身份核对使原攻击窗口 fail closed。
-- 剩余 P1：mid-read mutation 的确定性测试仍缺（无注入点）；CHANGELOG 测试数量过时。
-  两处已在提交前处理：补 descriptor 身份/O_NOFOLLOW 用例，并更正 `bootstrap.test.mjs` 22 例、
-  `handoff-gate.test.mjs` 7 例、全量 245/245。
-- 未提交项实际为 **4 M + 5 ?? = 9 项**（6 个实现/测试文件 + handoff、回执、审批），
-  此前 handoff 与首轮回执写的「4 M＋3 ??（7 项）」应以此为准；不阻断接续。
+- 剩余 P1：mid-read mutation 的确定性测试仍缺（`readBounded` 直接单元测试覆盖了 descriptor 身份替换与
+  `O_NOFOLLOW`，但没有在 `readSync` 中途改写文件的确定性用例）；CHANGELOG 测试数量过时。提交前已补
+  descriptor 身份 / `O_NOFOLLOW` 用例，并更正 `bootstrap.test.mjs` 22 例、`handoff-gate.test.mjs` 7 例、
+  全量 245/245；mid-read mutation 仍作为未覆盖项保留，不以身份用例冒充。
+- 未提交项数量：handoff §4 写「4 个 M + 2 个 ??」，其复核回执写「4 M＋3 ??」，两者都不完整；
+  封包时实测为 **4 M + 5 ?? = 9 项**（4 个实现/测试文件 + 2 个新增实现/测试文件 + handoff、回执、审批），
+  以实测为准；不阻断接续。
 
 ## 说明
 
