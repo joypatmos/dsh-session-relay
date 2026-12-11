@@ -1,0 +1,14 @@
+{
+  "schema": "session-relay-approval/v2",
+  "policy": "v1.1.0",
+  "relay_id": "relay-202612111547-0c59c93f",
+  "handoff": "docs/relay/HANDOFF_20261211_1518_0c59c93f.md",
+  "handoff_sha256": "4c10026a03b92f0648b4198c6a80f541f3a4a237a51bda37fe5695903bd3e776",
+  "relay_status": "CONTINUE",
+  "reviewer": "kimi-a/k3.1-pro",
+  "verdict": "READY",
+  "review_file": "docs/relay/HANDOFF_20261211_1518_0c59c93f_K3_REVIEW.md",
+  "review_sha256": "75246a3f6553c9d718cf47cd3e7eb2d70002153961b1785c7901f24f5e6f7d4d",
+  "approved_at": "2026-12-11 15:47:37",
+  "approved_by": "session-0c59c93f"
+}
