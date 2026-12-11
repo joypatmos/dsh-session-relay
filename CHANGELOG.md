@@ -5,6 +5,15 @@
 
 ## [Unreleased]
 
+### Backlog
+
+- 复核方的真实额度 / 凭据探测（需要发起真实调用）。
+- `round-robin` 复核方策略。
+- 非 loopback 部署下的鉴权与显式放行。
+- 可配置的路由链。
+
+## [0.2.1] - 2026-12-11
+
 ### 修复
 
 - **Desktop 应用里保存失败（403 `origin_required`）**：面板从 `dsh-app://app` 渲染，Electron 外壳
@@ -14,12 +23,11 @@
 - **回环判断收紧**：`Host` 改为按 WHATWG `http(s)` authority 解析（拒绝 `[::1]evil.example`、
   `127.999.999.999`、userinfo、路径、非法端口），`::` 不再算 loopback（它是未指定地址，绑定即对所有网卡开放）。
 
-### Backlog
+### 测试
 
-- 复核方的真实额度 / 凭据探测（需要发起真实调用）。
-- `round-robin` 复核方策略。
-- 非 loopback 部署下的鉴权与显式放行。
-- 可配置的路由链。
+- `test/client.test.mjs` 新增「桌面外壳传输」桩：模拟外壳删除 `Origin` 与 `Sec-Fetch-Site`、仅保留回环
+  `Host` 的转发形态，断言面板保存不再被 403 拒绝且写入真实落库；此前该套件只覆盖浏览器形态。
+- `test/api.test.mjs` 的真实 `node:http` socket 传输测试与 5 个写路由覆盖随 0.2.0 之后的修复一并发布。
 
 ## [0.2.0] - 2026-12-10
 

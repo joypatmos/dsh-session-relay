@@ -521,7 +521,7 @@ const NATIVE = { mode: 'native', reason: 'schema+config-editor', schemaAvailable
 /** Every fetch of every world of this file, for the route audit at the end. */
 const ALL = { calls: [], consoleErrors: [], hostLog: [] }
 
-function createBackend() {
+function createBackend({ transport = 'browser' } = {}) {
   const state = {
     config: defaultConfig(),
     calls: [],
@@ -531,6 +531,10 @@ function createBackend() {
     saveMode: 'ok',
     backfillMode: 'ok',
     log: [],
+    // `browser` is the panel loaded from the web GUI; `desktop` is the
+    // Electron shell, whose `forwardWebRequest` strips Origin and
+    // Sec-Fetch-Site before fetching this server.
+    transport,
   }
   /** index.js `stateView()`; `empty` is a host that has not seen anything yet. */
   function stateView() {
@@ -636,6 +640,13 @@ function createBackend() {
     try {
       // A browser adds the Origin header to a same-origin write (and to no read).
       const headers = { host: target.host, 'sec-fetch-site': 'same-origin', ...(init.headers ?? {}), ...(body === undefined ? {} : { origin: ORIGIN }) }
+      // The Desktop shell proxy deletes Origin and Sec-Fetch-Site; only the
+      // loopback Host it re-adds from the target URL survives the hop.
+      if (state.transport === 'desktop') {
+        delete headers.origin
+        delete headers['sec-fetch-site']
+      }
+      call.transportHeaders = headers
       const chunks = body === undefined ? [] : [Buffer.from(init.body)]
       const req = {
         method: call.method,
@@ -765,7 +776,7 @@ function createHost({ language = 'zh', locale = true } = {}) {
 function createWorld(hostOptions) {
   const document = createDocument()
   const timers = createTimers()
-  const backend = createBackend()
+  const backend = createBackend({ transport: hostOptions?.transport ?? 'browser' })
   const { React, mount } = createReact()
   const consoleErrors = []
   const clipboard = []
@@ -1495,6 +1506,25 @@ describe('client.js: settings form and writes', () => {
     tree = await world.settle()
     assert.match(statusText(tree), /所有更改均已保存/)
     assert.equal(world.backend.state.config.maxFailovers, 3)
+  })
+
+  it('a save forwarded by the Desktop shell (Origin stripped) still lands', async () => {
+    const desktop = createWorld({ transport: 'desktop' })
+    let tree = await openSettings(desktop)
+    change(byId(tree, 'sr-maxFailovers'), '3')
+    tree = await desktop.settle()
+    click(saveButton(tree))
+    tree = await desktop.settle()
+    const post = posts(desktop, '/config').at(-1)
+    assert.equal(post.status, 200, 'the loopback Host alone satisfied the write gate')
+    assert.equal(post.transportHeaders.origin, undefined, 'the shell proxy deletes Origin before forwarding')
+    assert.equal(post.transportHeaders['sec-fetch-site'], undefined)
+    assert.equal(post.transportHeaders.host, new URL(ORIGIN).host, 'the forwarded Host is the server own authority')
+    assert.equal(post.body.maxFailovers, 3)
+    assert.equal(desktop.backend.state.config.maxFailovers, 3)
+    assert.match(statusText(tree), /所有更改均已保存/)
+    assert.deepEqual(desktop.backend.calls().filter(call => call.status === 403), [], 'no write was refused')
+    desktop.renderer.unmount()
   })
 
   it('workspace rules can be added, edited, reordered and removed', async () => {
