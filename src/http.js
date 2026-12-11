@@ -298,6 +298,7 @@ const ROUTES = {
   '/backfill': { post: (deps, ctx) => deps.backfill(ctx.body) },
   '/stats/reset': { post: (deps, ctx) => { requireConfirm(ctx.body); return deps.resetStats() } },
   '/handoffs': { get: (deps, ctx) => deps.handoffs(ctx.query) },
+  '/update-check': { get: (deps, ctx) => deps.updateCheck({ force: ctx.query.get('force') === '1' }) },
 }
 
 /**

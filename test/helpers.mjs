@@ -30,7 +30,7 @@ import { defaultConfig } from '../src/config.js'
 
 export const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 export const FIXTURES = join(ROOT, 'test', 'fixtures')
-export const PROJECT_ID = 'the-problem-of-pain-v2'
+export const PROJECT_ID = 'demo-project'
 
 /** One temp root per test process, removed when the process exits. */
 export const TEMP_ROOT = mkdtempSync(join(tmpdir(), 'dsh-session-relay-test-'))
@@ -156,6 +156,11 @@ export function mountPlugin(ctx, config = {}, options = {}) {
 /** A workspace rule of kind `path` with a stable id. */
 export function pathRule(path, extra = {}) {
   return { id: 'demo', match: 'path', path, label: 'Demo', ...extra }
+}
+
+/** One project-marker rule for the fixture project (`PROJECT_ID`). */
+export function projectIdRule(projectId = PROJECT_ID, extra = {}) {
+  return { id: 'legacy-project', match: 'project-id', projectId, label: projectId, ...extra }
 }
 
 /** The default configuration with one `path` workspace rule for `root`. */

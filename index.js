@@ -45,12 +45,13 @@ import {
 } from './src/protocol.js'
 import { ReviewerDirectory } from './src/reviewers.js'
 import { SESSIONS_LIMIT, StatsStore, rangeStart } from './src/stats.js'
+import { UpdateCheckError, createUpdateChecker } from './src/update-check.js'
 import { WorkspaceMatcher, createdAtOf, isSubagentHeader } from './src/workspaces.js'
 
 export const name = 'session-relay'
 export const inject = ['tools', 'tokenMeter', 'llm']
 /** Keep in sync with package.json (the packaging test asserts it). */
-export const version = '0.3.0'
+export const version = '0.3.1'
 export const REPOSITORY_URL = 'https://github.com/joypatmos/dsh-session-relay'
 export const START_DELAY_MS = 30_000
 
@@ -511,6 +512,29 @@ export function mount(ctx, config, options = {}) {
     return { ok: true, ...list, note: 'catalogAvailable only means the provider catalog lists the model; quota and credentials are not probed (probed=false)' }
   }
 
+  /**
+   * The read-only release check. It runs only when the panel asks for it, and
+   * its failure is a 502 with a classed code rather than a generic 500: the
+   * message is short and carries no path, so it is safe to show in the panel.
+   */
+  const checkUpdates = createUpdateChecker({
+    repo: REPOSITORY_URL.replace(/^https:\/\/github\.com\//, ''),
+    currentVersion: version,
+    // Resolve `fetch` at call time: a mount must never depend on a global that
+    // a different runtime may not provide.
+    fetchImpl: (url, options) => (typeof globalThis.fetch === 'function'
+      ? globalThis.fetch(url, options)
+      : Promise.reject(new UpdateCheckError('update_check_unavailable', 'This runtime provides no fetch'))),
+  })
+  async function updateView(options) {
+    try {
+      return await checkUpdates(options)
+    } catch (error) {
+      if (error instanceof UpdateCheckError) throw new HttpError(502, error.code, error.message)
+      throw error
+    }
+  }
+
   // --- HTTP ---------------------------------------------------------------
 
   /** Host paths that must never reach a client. */
@@ -574,6 +598,7 @@ export function mount(ctx, config, options = {}) {
       return { ok: true }
     },
     handoffs: () => handoffView(),
+    updateCheck: options => updateView(options),
   })
 
   if (typeof ctx.inject === 'function') {

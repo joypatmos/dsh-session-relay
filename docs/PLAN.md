@@ -18,9 +18,9 @@
 
 ## 1. 背景与现状
 
-现有插件（v0.1.0）随项目 `the-problem-of-pain-v2-ds` 的 `tools/dsh-session-relay/` 维护，已通过 profile `link:` 安装生效（本会话的 `relay_status` / `relay_route` 工具即来自它）：
+现有插件（v0.1.0）随项目 `legacy-project-ds` 的 `tools/dsh-session-relay/` 维护，已通过 profile `link:` 安装生效（本会话的 `relay_status` / `relay_route` 工具即来自它）：
 
-1. `agent/pre-step` 守卫：cwd 命中 `project.yaml` 的 `project.id: the-problem-of-pain-v2` 且上下文压力 ≥ 450k 时，向进入 step 的消息批注入 `[SESSION-RELAY]` 指令；
+1. `agent/pre-step` 守卫：cwd 命中 `project.yaml` 的 `project.id: demo-project` 且上下文压力 ≥ 450k 时，向进入 step 的消息批注入 `[SESSION-RELAY]` 指令；
 2. bootstrap 会话校验（handoff sha256 + `.approval.json`）后自动授予 `danger-full-access`；
 3. `agent/request-error` 上 A→B→C 路由 failover（最多 2 次）；
 4. `relay_status` / `relay_route` 两个工具。
@@ -40,7 +40,7 @@
 ### 2.1 P0 目标（v0.2.0 必须交付、验收阻断）
 
 - **G1 GUI 主入口**：侧边栏「会话接力」图标 + 独立主面板（`main` slot，key `session-relay`），首屏为概览；页面含 设置 页签（工作区 / 阈值 / 复核方）与 统计 页签（基础统计）。
-- **G2 工作区选择**：两条规则：①绝对路径前缀；②项目标记（向上查找 `project.yaml` 的 `project.id`）。默认只有一条项目标记规则 `the-problem-of-pain-v2`，保证旧项目开箱即用且仓库无绝对路径。可增删改，保存后立即生效。
+- **G2 工作区选择**：两条规则：①绝对路径前缀；②项目标记（向上查找 `project.yaml` 的 `project.id`）。默认只有一条项目标记示例规则（0.3.1 起默认规则已移除，仓库保持无绝对路径）。可增删改，保存后立即生效。
 - **G3 阈值可调**：硬线 / 软线 / 紧急线三条阈值可调（默认 450k / 430k / 480k），前后端双重校验；保存后热生效（volatile 配置，不重启插件）。
 - **G4 复核方多选**：候选可多选/启用/禁用（默认 kimi-a / kimi-b / kimi-c 的 `k3.1-pro`），策略「任意已注册（自动探测）/ 固定优先级」；`relay_reviewers` 工具供 lead 探测并选定；注入文本必须列出当前生效复核方链。**语义严格区分「目录已注册」与「额度/凭据已验证」**。
 - **G5 基础统计**：按日、按会话（运行时长/触发次数/峰值压力）、按工作区、按复核方（picks/handoffs）聚合；KPI 汇总；历史回填（支持多帧 zstd 会话日志）；**P0 最小 handoff 扫描与聚合**（KPI「累计交接」的数据来源）；`relay_stats` 工具。
@@ -177,7 +177,7 @@ Config = z.object({
 ```json
 {
   "enabled": true,
-  "workspaces": [ { "id": "legacy-project", "match": "project-id", "projectId": "the-problem-of-pain-v2", "label": "the-problem-of-pain-v2" } ],
+  "workspaces": [ { "id": "legacy-project", "match": "project-id", "projectId": "demo-project", "label": "demo-project" } ],
   "thresholdTokens": 450000, "softThresholdTokens": 430000, "emergencyThresholdTokens": 480000,
   "injectOnThreshold": true, "autoFullAccess": true, "autoFailover": true, "maxFailovers": 2,
   "excludeSubagents": true,

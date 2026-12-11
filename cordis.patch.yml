@@ -16,9 +16,9 @@
 #       softThresholdTokens: 430000
 #       emergencyThresholdTokens: 480000
 #
-# The workspace rule defaults to the project marker
-# `project.yaml: project.id: the-problem-of-pain-v2`, so the row contains no
-# absolute path. See README.md and docs/DETAIL.md for the full field list.
+# There is no default workspace rule: add a path-prefix or project-marker rule
+# in the panel (or a same-id override as above) before any session is monitored.
+# See README.md and docs/DETAIL.md for the full field list.
 - insert:
     - id: session-relay
       name: dsh-session-relay

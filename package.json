@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-relay",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": false,
   "type": "module",
   "description": "Configurable context-window relay guard for DeepSeek Harness: workspace rules, adjustable thresholds, reviewer catalog, session-relay statistics with multi-frame zstd backfill, bootstrap full-access grant and bounded route failover — with a sidebar GUI.",

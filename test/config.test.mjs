@@ -20,7 +20,7 @@ const codes = result => result.errors.map(issue => `${issue.field}:${issue.code}
 test('defaults match the documented v0.2.0 values', () => {
   const config = defaultConfig()
   assert.equal(config.enabled, true)
-  assert.deepEqual(config.workspaces, [{ id: 'legacy-project', match: 'project-id', projectId: 'the-problem-of-pain-v2', label: 'the-problem-of-pain-v2' }])
+  assert.deepEqual(config.workspaces, [], 'no workspace is monitored until the user adds a rule')
   assert.equal(config.thresholdTokens, 450_000)
   assert.equal(config.softThresholdTokens, 430_000)
   assert.equal(config.emergencyThresholdTokens, 480_000)

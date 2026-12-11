@@ -12,6 +12,31 @@
 - 非 loopback 部署下的鉴权与显式放行。
 - 可配置的路由链。
 
+## [0.3.1] - 2026-12-11
+
+### 新增
+
+- **检查更新**：设置页新增只读按钮。宿主按需请求 GitHub `releases/latest`，比较版本后只展示新版本与
+  Release 链接，不下载、不安装、不修改任何文件。结果缓存 10 分钟；失败按分类码返回 502
+  （`update_check_rate_limited` / `update_check_timeout` / `update_check_network` / `update_check_no_release` 等）。
+  新增 `src/update-check.js` 与 `GET /api/dsh-session-relay/update-check`（`force=1` 跳过缓存）。
+  这是插件唯一的联网功能：请求不带凭据、Cookie 或会话数据，只有点击按钮才会发出；README 的隐私口径已同步。
+
+### 变更
+
+- **默认工作区规则移除**：`defaultConfig().workspaces` 现在是空数组，仓库不再包含内部项目代号；
+  默认的项目标记示例、文档、fixtures 全部改用中性 `demo-project`。0.2.x / 0.3.0 升级且依赖旧默认规则的
+  用户，需要在「设置 → 工作区规则」补一条路径或项目标记规则并保存；已保存显式规则的配置不受影响
+  （README 新增「从 0.3.0 升级」一节）。
+
+### 测试
+
+- 新增 `test/update-check.test.mjs` 12 例：semver 优先级、响应解析、10 分钟缓存与 `force`、失败分类
+  （404 / 403 限流 / 429 / 5xx / 坏 JSON / 坏 tag / 超时 / 断网）、非本仓库 URL 回退，
+  以及路由的 200 / 502 / 405 映射。
+- 默认配置测试改为空规则；项目标记相关用例显式传入规则，不再依赖内置示例。
+- 全量 `npm run check`：tests 通过、package 0 problems、hygiene 0 findings。
+
 ## [0.3.0] - 2026-12-11
 
 ### 新增

@@ -30,6 +30,7 @@ configurable, with a sidebar panel that keeps the statistics and ledgers.
 - [Statistics](#statistics)
 - [Security and privacy](#security-and-privacy)
 - [Known limitations and backlog](#known-limitations-and-backlog)
+- [Upgrading from 0.3.0](#upgrading-from-030)
 - [Migrating from 0.1.0](#migrating-from-010)
 - [Development](#development)
 - [License](#license)
@@ -42,6 +43,7 @@ configurable, with a sidebar panel that keeps the statistics and ledgers.
 | Three lines | Soft / hard / emergency, all adjustable (default 430k / 450k / 480k), validated on both the client and the host |
 | Reviewer candidates | Enable, reorder and add your own provider/model entries; strategy "first available (probed)" or "fixed priority" |
 | Panel | Sidebar entry "Session Relay" with four tabs: Overview / Statistics / Settings / Ledger, in Chinese and English, following the light/dark theme |
+| Update check | A read-only Settings button that asks GitHub for the latest release; it only displays, never downloads. The only on-demand network feature |
 | Statistics | By day, session, workspace and reviewer; CSV / JSON export |
 | History backfill | Reads the DSH session logs, multi-frame zstd included; automatic after start, or on demand |
 | Agent tools | `relay_status`, `relay_route`, `relay_stats`, `relay_reviewers` |
@@ -56,8 +58,9 @@ Whether a session takes part in the relay is decided by its working directory (c
   a line of the form `id: <project-id>`; the directory that holds it becomes the project root. The project can live
   anywhere, so the configuration needs no absolute path.
 
-The default is a single project-marker rule with the id `the-problem-of-pain-v2` — kept for users migrating from the
-previous project. Add your own rules under Settings → Workspace rules; otherwise no session is monitored.
+**0.3.1 ships no workspace rule by default**: add a path or project-marker rule under Settings → Workspace rules
+first, otherwise no session is monitored. 0.2.x shipped one project-marker example rule; users who relied on it must
+add their own after upgrading (see [Upgrading from 0.3.0](#upgrading-from-030)).
 
 ```yaml
 # <workspace-root>/project.yaml
@@ -297,9 +300,7 @@ Every field has a built-in default; day to day you change them on the Settings t
 ```json
 {
   "enabled": true,
-  "workspaces": [
-    { "id": "legacy-project", "match": "project-id", "projectId": "the-problem-of-pain-v2", "label": "the-problem-of-pain-v2" }
-  ],
+  "workspaces": [],
   "thresholdTokens": 450000,
   "softThresholdTokens": 430000,
   "emergencyThresholdTokens": 480000,
@@ -332,7 +333,7 @@ Every field has a built-in default; day to day you change them on the Settings t
 | Field | Default | Range | Meaning |
 | --- | --- | --- | --- |
 | `enabled` | `true` | boolean | Master switch. `false` injects nothing, grants nothing, fails over nothing and records no live activity; the panel and the tools stay usable |
-| `workspaces` | 1 project-marker rule | 0–20 rules | The workspace rules, matched in order. May be empty (no session is monitored then) |
+| `workspaces` | `[]` (none) | 0–20 rules | The workspace rules, matched in order; with none, no session is monitored |
 | `workspaces[].match` | `path` | `path` \| `project-id` | How the rule matches |
 | `workspaces[].path` | — | absolute path, ≤ 4096 characters, unique | The path prefix when `match` is `path` |
 | `workspaces[].projectId` | — | `^[A-Za-z0-9._-]{1,64}$`, unique | The project marker when `match` is `project-id` |
@@ -423,6 +424,7 @@ Every response is JSON with `Cache-Control: no-store`.
 | `GET` | `/stats` | Aggregate statistics | `range=24h\|7d\|30d\|all` (default `7d`), `limitSessions` (1–200) |
 | `GET` | `/ledger` | Event ledger, newest first | `limit` (0–500, default 100), `kind` (comma-separated), `sessionId` |
 | `GET` | `/handoffs` | Handoff document ledger, ≤ 200 rows | — |
+| `GET` | `/update-check` | Read-only latest-release check (panel button only) | `force=1` bypasses the 10-minute cache; failures are 502 with a classed code |
 | `GET` | `/config` | Current configuration | Also `warnings` and `persistence` |
 | `POST` | `/config` | Save the configuration | A complete or **partial** configuration object; merged onto the stored one, then validated, persisted and applied. Returns `{ok, config, warnings, persistence}` |
 | `POST` | `/config/reset` | Back to the defaults | Requires `{"confirm": true}` |
@@ -550,9 +552,12 @@ at most 200 rows are kept; the result is cached for 60 seconds.
   check and may not be a symbolic link; all three files have a size cap and the read verifies that size / mtime did not
   change. **The gate denies the auto-grant, never the execution**: the session keeps its default preset and only gains a
   notice explaining why, while the ledger records `handoff_seen`.
-- **Network**: the plugin makes no network request of its own. "Probe" calls `llm.listModels()` / `llm.listProviders()`
-  of the host; whether that reaches the network depends on the provider's adapter. The plugin never makes a model
-  inference call.
+- **Network**: the plugin makes no network request by default. Its only network feature is **Check for updates** on
+the Settings tab: pressing it asks `api.github.com` for this repository's latest release (no credentials, cookies or
+session data; no automatic retry; the answer is cached for 10 minutes; GitHub's anonymous limit of 60 requests per
+hour applies). Nothing is sent unless the button is pressed. The other case is "Probe", which calls the host's
+`llm.listModels()` / `llm.listProviders()`; whether that reaches the network depends on the provider's adapter. The
+plugin never makes a model inference call.
 - **What it adds to a session**: at the hard line the plugin appends one notice to the current step; after a failover
   it appends one follow-up message. With `enabled` off, or the plugin uninstalled, neither message is added.
 
@@ -592,6 +597,14 @@ at most 200 rows are kept; the result is cached for 60 seconds.
 
 Not planned (non-goals): replacing the project script `session_relay.py`, creating review subagents automatically,
 a file-system browser, multi-user / remote authentication, self-update.
+
+## Upgrading from 0.3.0
+
+- **The default workspace rule is gone**: 0.3.0 and earlier shipped one project-marker example rule (its internal
+  project id has been removed from the repository); from 0.3.1 on, `workspaces` defaults to empty. After upgrading,
+  add a path-prefix or project-marker rule under Settings → Workspace rules and save if you relied on the default.
+  Configurations that already saved explicit rules are unaffected.
+- **New "Check for updates"**: a read-only button at the bottom of the Settings tab; see [Security and privacy](#security-and-privacy).
 
 ## Migrating from 0.1.0
 

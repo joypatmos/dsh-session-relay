@@ -11,7 +11,7 @@ import { test } from 'node:test'
 
 import { RELAY_DUE_MARKER, parseMeta } from '../src/protocol.js'
 import {
-  clock, demoConfig, logEventOf, makeAgent, makeCtx, message, mountPlugin, preStep, PROJECT_ID, tempHome,
+  clock, demoConfig, logEventOf, makeAgent, makeCtx, message, mountPlugin, preStep, PROJECT_ID, projectIdRule, tempHome,
 } from './helpers.mjs'
 
 const T0 = 1_766_000_000_000
@@ -331,7 +331,7 @@ test('a project-id rule matches the guard through the marker file, not a configu
   mkdirSync(join(root, 'a', 'b'), { recursive: true })
   writeFileSync(join(root, 'project.yaml'), `project:\n  id: ${PROJECT_ID}\n`)
   const made = makeCtx({ pressure: 460_000 })
-  const plugin = mountPlugin(made.ctx) // the default configuration: one project-id rule
+  const plugin = mountPlugin(made.ctx, { ...demoConfig(root), workspaces: [projectIdRule()] })
   const decision = await preStep(made, { agent: makeAgent({ cwd: join(root, 'a', 'b') }) })
   assert.equal(decision.messages.length, 1)
   const event = relayEvents(plugin)[0]

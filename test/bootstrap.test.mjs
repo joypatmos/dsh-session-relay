@@ -14,7 +14,7 @@ import { verifyBootstrap } from '../index.js'
 import { evaluateBootstrap } from '../src/handoff-gate.js'
 import {
   boundApproval, bootstrapText, demoConfig, makeAgent, makeCtx, message, mountPlugin, preStep, prepareProject,
-  requestError, scheduleMessage, sha256, tempHome, writeApproval, writeReviewFile,
+  projectIdRule, requestError, scheduleMessage, sha256, tempHome, writeApproval, writeReviewFile,
 } from './helpers.mjs'
 
 const HANDOFF = 'docs/relay/HANDOFF.md'
@@ -409,7 +409,7 @@ test('the default project marker rule works the same way', async () => {
   mkdirSync(clone, { recursive: true })
   const digest = prepareProject(clone)
   const made = makeCtx()
-  const plugin = mountPlugin(made.ctx) // defaults: one project-id rule
+  const plugin = mountPlugin(made.ctx, { ...demoConfig(clone), workspaces: [projectIdRule()] })
   const agent = makeAgent({ cwd: join(clone, 'work'), id: 'session-fixture-marker' })
   await preStep(made, { agent, messages: [scheduleMessage(bootstrapText(digest))] })
   assert.equal(made.calls.fullAccess, 1)

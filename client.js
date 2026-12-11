@@ -106,7 +106,7 @@ window.__ModuleLoader__.load({
      */
     const DEFAULTS = Object.freeze({
       enabled: true,
-      workspaces: [{ id: 'legacy-project', match: 'project-id', projectId: 'the-problem-of-pain-v2', label: 'the-problem-of-pain-v2' }],
+      workspaces: [],
       thresholdTokens: 450_000,
       softThresholdTokens: 430_000,
       emergencyThresholdTokens: 480_000,
@@ -919,6 +919,22 @@ window.__ModuleLoader__.load({
       'settings.maxSessions': '会话索引上限',
       'settings.maxSessionsHint': '超出后按最近活跃时间淘汰',
 
+      'update.title': '版本与更新',
+      'update.hint': '只读检查：仅在点击按钮时向 api.github.com 请求本仓库的最新 Release；不会下载、安装或修改任何内容。',
+      'update.current': '当前版本',
+      'update.check': '检查更新',
+      'update.checkAgain': '再次检查',
+      'update.checking': '检查中…',
+      'update.latest': '已是最新版本 v{version}',
+      'update.available': '发现新版本 v{latest}（当前 v{current}）',
+      'update.open': '打开 Release',
+      'update.checkedAt': '检查于 {time}',
+      'update.cached': '缓存结果',
+      'update.rateLimited': 'GitHub 的匿名限额已用尽（每小时 60 次），请稍后再试',
+      'update.noRelease': '仓库还没有已发布的版本',
+      'update.failed': '检查失败：{message}',
+      'update.privacy': '这是插件唯一的联网功能：请求不带凭据、Cookie 或会话数据，也不会自动重试。',
+
       'save.barLabel': '配置保存',
       'save.dirty': '有未保存的更改',
       'save.pristine': '与已保存的配置一致',
@@ -1234,6 +1250,22 @@ window.__ModuleLoader__.load({
       'settings.retentionHint': 'Retention of the event ledger and the session index',
       'settings.maxSessions': 'Session index limit',
       'settings.maxSessionsHint': 'Least recently active sessions are evicted first',
+
+      'update.title': 'Version and updates',
+      'update.hint': 'A read-only check: only pressing the button asks api.github.com for this repository\'s latest release; nothing is downloaded, installed or modified.',
+      'update.current': 'Current version',
+      'update.check': 'Check for updates',
+      'update.checkAgain': 'Check again',
+      'update.checking': 'Checking…',
+      'update.latest': 'Up to date: v{version}',
+      'update.available': 'New release v{latest} (current v{current})',
+      'update.open': 'Open release',
+      'update.checkedAt': 'Checked {time}',
+      'update.cached': 'cached result',
+      'update.rateLimited': 'GitHub\'s anonymous rate limit is exhausted (60 per hour); try again later',
+      'update.noRelease': 'This repository has no published release yet',
+      'update.failed': 'Check failed: {message}',
+      'update.privacy': 'This is the plugin\'s only network feature: the request carries no credentials, cookies or session data, and it never retries on its own.',
 
       'save.barLabel': 'Configuration save',
       'save.dirty': 'Unsaved changes',
@@ -1997,6 +2029,34 @@ window.__ModuleLoader__.load({
   line-height: 1.6;
   color: var(--dsw-alias-label-secondary);
 }
+
+/* 版本与更新 */
+.sr-update-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.sr-update-current {
+  font-size: 12.5px;
+  color: var(--dsw-alias-label-secondary);
+}
+.sr-update-result {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 2px 0 8px;
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+.sr-update-result[data-tone='available'] .sr-update-line {
+  color: var(--dsw-alias-state-success-primary);
+  font-weight: 600;
+}
+.sr-update-line { color: var(--dsw-alias-label-primary); }
+.sr-update-result a.sr-button { text-decoration: none; }
 
 .sr-presets {
   display: flex;
@@ -3284,6 +3344,46 @@ window.__ModuleLoader__.load({
           h(NumberRow, { name: 'stats.maxSessions', label: t('settings.maxSessions'), value: draft.stats.maxSessions, min: LIMITS.minMaxSessions, max: LIMITS.maxMaxSessions, error: issues.fields['stats.maxSessions'], hint: t('settings.maxSessionsHint'), onChange: value => onGroup('stats', 'maxSessions', value), t, locale })))
     }
 
+    function UpdateCard({ current, view, t, locale, onCheck }) {
+      const status = view?.status ?? 'idle'
+      const checking = status === 'checking'
+      const data = view?.data ?? null
+      const error = view?.error ?? null
+      let result = null
+      if (status === 'ready' && data !== null) {
+        const available = data.updateAvailable === true
+        const checkedAt = typeof data.checkedAt === 'number' && Number.isFinite(data.checkedAt)
+          ? t('update.checkedAt', { time: formatDateTime(data.checkedAt, locale, { withSeconds: false }) })
+          : ''
+        const suffix = [checkedAt, data.cached === true ? t('update.cached') : ''].filter(part => part !== '').join(' · ')
+        result = h('div', { className: 'sr-update-result', 'data-tone': available ? 'available' : 'current', role: 'status' },
+          h('span', { className: 'sr-update-line' }, available
+            ? t('update.available', { latest: data.latest, current: data.current })
+            : t('update.latest', { version: data.latest })),
+          available
+            ? h('a', { className: 'sr-button sr-button-primary', href: data.url, target: '_blank', rel: 'noreferrer noopener' }, t('update.open'))
+            : null,
+          suffix === '' ? null : h('span', { className: 'sr-hint' }, suffix))
+      } else if (status === 'error' && error !== null) {
+        let message
+        if (error.code === 'update_check_rate_limited') message = t('update.rateLimited')
+        else if (error.code === 'update_check_no_release') message = t('update.noRelease')
+        else if (error.code === 'update_check_network') message = t('error.network')
+        else message = t('update.failed', { message: typeof error.message === 'string' && error.message !== '' ? error.message : t('error.unknown') })
+        result = h('p', { className: 'sr-error', role: 'alert' }, message)
+      }
+      return h('section', { className: 'sr-card', 'aria-labelledby': 'sr-update-title' },
+        h('h3', { className: 'sr-card-title', id: 'sr-update-title' }, t('update.title')),
+        h('p', { className: 'sr-card-hint' }, t('update.hint')),
+        h('div', { className: 'sr-update-row' },
+          h('span', { className: 'sr-update-current' }, `${t('update.current')}: v${typeof current === 'string' && current !== '' ? current : '—'}`),
+          h(Btn, { onClick: onCheck, disabled: checking },
+            checking ? h(Spinner) : null,
+            checking ? t('update.checking') : (status === 'idle' ? t('update.check') : t('update.checkAgain')))),
+        result,
+        h('p', { className: 'sr-hint' }, t('update.privacy')))
+    }
+
     function SaveBar({ dirty, saving, result, extra, hasDraft, onSave, onReset, onDiscard, t }) {
       return h('div', { className: 'sr-savebar', role: 'region', 'aria-label': t('save.barLabel') },
         h('div', { className: 'sr-savebar-inner' },
@@ -3687,6 +3787,7 @@ window.__ModuleLoader__.load({
       const [togglePending, setTogglePending] = useState(false)
       const [backfillPending, setBackfillPending] = useState(false)
       const [backfillNotice, setBackfillNotice] = useState(null)
+      const [updateView, setUpdateView] = useState({ status: 'idle', data: null, error: null })
       const [actionNotice, setActionNotice] = useState(null)
       const [copiedKey, setCopiedKey] = useState('')
 
@@ -3696,7 +3797,7 @@ window.__ModuleLoader__.load({
       const dialogRef = useRef(null)
       const tabRefs = useRef([])
       const copyTimer = useRef(null)
-      const inFlight = useRef({ state: false, stats: false, ledger: false, handoffs: false, config: false, save: false, toggle: false, refresh: false, probe: false, backfill: false, reset: false })
+      const inFlight = useRef({ state: false, stats: false, ledger: false, handoffs: false, config: false, save: false, toggle: false, refresh: false, probe: false, backfill: false, reset: false, update: false })
       const latest = useRef({})
       const viewRef = useRef(configView)
       const formRef = useRef(reviewerForm)
@@ -4131,6 +4232,23 @@ window.__ModuleLoader__.load({
         }
       }, [])
 
+      /** One on-demand, read-only release check; the host caches the answer. */
+      const checkUpdate = useCallback(async () => {
+        if (inFlight.current.update) return
+        inFlight.current.update = true
+        setUpdateView({ status: 'checking', data: null, error: null })
+        try {
+          const data = await request('/update-check')
+          if (mountedRef.current !== true) return
+          setUpdateView({ status: 'ready', data, error: null })
+        } catch (error) {
+          if (mountedRef.current !== true) return
+          setUpdateView({ status: 'error', data: null, error: errorInfo(error) })
+        } finally {
+          inFlight.current.update = false
+        }
+      }, [])
+
       const runBackfill = useCallback(async () => {
         if (inFlight.current.backfill) return
         inFlight.current.backfill = true
@@ -4384,6 +4502,7 @@ window.__ModuleLoader__.load({
               onAdd: addCandidate,
             }),
             h(AdvancedCard, { draft, issues, t, locale, onField: setField, onGroup: setGroupField }),
+            h(UpdateCard, { current: version, view: updateView, t, locale, onCheck: () => { void checkUpdate() } }),
             h(SaveBar, {
               dirty,
               saving: saveStatus === 'saving',

@@ -37,7 +37,6 @@ export const MATCH_KINDS = Object.freeze(['path', 'project-id'])
 export const ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/
 export const PROJECT_ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/
 export const PROVIDER_MODEL_PATTERN = /^[A-Za-z0-9._:/@+-]{1,80}$/
-export const DEFAULT_PROJECT_ID = 'the-problem-of-pain-v2'
 export const DEFAULT_POLICY_PATH = 'docs/SESSION_RELAY_POLICY_2b9998bd.md'
 export const DEFAULT_BOOTSTRAP_MARKER = '[DSH-RELAY-BOOTSTRAP]'
 export const DEFAULT_APPROVAL_SUFFIX = '.approval.json'
@@ -77,9 +76,7 @@ function clone(value) {
 export function defaultConfig() {
   return {
     enabled: true,
-    workspaces: [
-      { id: 'legacy-project', match: 'project-id', projectId: DEFAULT_PROJECT_ID, label: DEFAULT_PROJECT_ID },
-    ],
+    workspaces: [],
     thresholdTokens: 450_000,
     softThresholdTokens: 430_000,
     emergencyThresholdTokens: 480_000,

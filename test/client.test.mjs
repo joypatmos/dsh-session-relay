@@ -530,6 +530,7 @@ function createBackend({ transport = 'browser' } = {}) {
     empty: false,
     saveMode: 'ok',
     backfillMode: 'ok',
+    updateMode: 'ok',
     log: [],
     // `browser` is the panel loaded from the web GUI; `desktop` is the
     // Electron shell, whose `forwardWebRequest` strips Origin and
@@ -625,6 +626,16 @@ function createBackend({ transport = 'browser' } = {}) {
       ok: true, generatedAt: NOW, scannedAt: NOW - MINUTE, truncated: false, warnings: 0,
       scanned: { roots: 1, dirs: 2, entries: 3 }, rows: clone(handoffRows),
     }),
+    updateCheck: async () => {
+      if (state.updateMode === 'rate-limited') {
+        throw new HttpError(502, 'update_check_rate_limited', "GitHub's anonymous rate limit is exhausted (60 requests per hour); try again later")
+      }
+      return {
+        ok: true, current: VERSION, latest: '9.9.9', updateAvailable: true, tag: 'v9.9.9',
+        name: 'Demo release', url: 'https://github.com/example/dsh-session-relay/releases/tag/v9.9.9',
+        publishedAt: new Date(NOW).toISOString(), checkedAt: NOW,
+      }
+    },
   }
   const handle = createRouter(deps)
 
@@ -1678,6 +1689,39 @@ describe('client.js: settings form and writes', () => {
     assert.match(statusText(tree), /所有更改均已保存/)
     assert.match(flatText(tree), /已恢复默认配置/)
   })
+
+  it('the update card checks only on click and links to the newer release', async () => {
+    let tree = await openSettings(world)
+    assert.equal(gets(world, '/update-check').length, 0, 'opening the settings tab checks nothing')
+    assert.ok(button(tree, '检查更新'), 'the read-only button is rendered')
+    click(button(tree, '检查更新'))
+    for (let attempt = 0; attempt < 50 && gets(world, '/update-check').length === 0; attempt += 1) await immediate()
+    tree = await world.settle()
+    assert.equal(gets(world, '/update-check').length, 1)
+    assert.match(flatText(tree), /发现新版本 v9\.9\.9/)
+    const links = findAll(tree, node => node.type === 'a' && String(node.props.href ?? '').includes('/releases/tag/v9.9.9'))
+    assert.equal(links.length, 1)
+    assert.equal(links[0].props.target, '_blank')
+    assert.equal(links[0].props.rel, 'noreferrer noopener')
+  })
+
+  it('a rate-limited answer is a classified error, and checking again recovers', async () => {
+    const limited = createWorld()
+    limited.backend.state.updateMode = 'rate-limited'
+    let tree = await openSettings(limited)
+    click(button(tree, '检查更新'))
+    for (let attempt = 0; attempt < 50 && gets(limited, '/update-check').length === 0; attempt += 1) await immediate()
+    tree = await limited.settle()
+    assert.equal(gets(limited, '/update-check').at(-1).status, 502)
+    assert.match(flatText(tree), /匿名限额已用尽/)
+    limited.backend.state.updateMode = 'ok'
+    click(button(tree, '再次检查'))
+    for (let attempt = 0; attempt < 50 && gets(limited, '/update-check').length < 2; attempt += 1) await immediate()
+    tree = await limited.settle()
+    assert.match(flatText(tree), /发现新版本 v9\.9\.9/)
+    limited.renderer.unmount()
+    limited.host.disposeAll()
+  })
 })
 
 // ---------------------------------------------------------------------------
@@ -1854,7 +1898,7 @@ describe('client.js: resources are owned by ctx.effect and released', () => {
 
   it('every call of the whole suite went to a route of src/http.js with JSON headers, never 404/405', () => {
     const allowed = new Set([
-      'GET /state', 'GET /stats', 'GET /ledger', 'GET /config', 'GET /handoffs',
+      'GET /state', 'GET /stats', 'GET /ledger', 'GET /config', 'GET /handoffs', 'GET /update-check',
       'POST /config', 'POST /config/reset', 'POST /probe', 'POST /backfill',
     ])
     const seen = new Set()
@@ -1867,13 +1911,13 @@ describe('client.js: resources are owned by ctx.effect and released', () => {
       // Status 0 is the simulated network failure; everything else went through the real router.
       assert.notEqual(call.status, 404, `${call.method} ${call.path}`)
       assert.notEqual(call.status, 405, `${call.method} ${call.path}`)
-      assert.ok(call.status < 500, `${call.method} ${call.path} → ${call.status}`)
       const route = `${call.method} ${call.path.slice(PREFIX.length)}`
+      assert.ok(call.status < 500 || (route === 'GET /update-check' && call.status === 502), `${call.method} ${call.path} → ${call.status}`)
       assert.ok(allowed.has(route), `${route} is a route of src/http.js`)
       seen.add(route)
     }
     assert.deepEqual([...seen].sort(), [...allowed].sort())
-    assert.deepEqual(ALL.hostLog, [], 'no request reached the host error log')
+    assert.deepEqual(ALL.hostLog.filter(error => !String(error?.code ?? '').startsWith('update_check_')), [], 'only classified update-check failures may reach the host log')
     assert.deepEqual(ALL.consoleErrors, [], 'the client never logged an error')
   })
 })

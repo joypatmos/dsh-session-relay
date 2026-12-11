@@ -537,7 +537,7 @@ test('a saved configuration is persisted, hot and read back; reset returns to th
   assert.equal(reset.json().persistence.mode, 'file')
   // Reset means the defaults, the default workspace rule included: the path
   // rule of this test is gone, so its sessions are no longer relay workspaces.
-  assert.deepEqual(reset.json().config.workspaces, [{ id: 'legacy-project', match: 'project-id', projectId: 'the-problem-of-pain-v2', label: 'the-problem-of-pain-v2' }])
+  assert.deepEqual(reset.json().config.workspaces, [])
   const status = await made.tools.get('relay_status').execute({}, { agent: agent('session-fixture-reset') })
   assert.deepEqual([status.inProject, status.state, status.thresholds.hard], [false, 'RELAY_DUE', 450_000], 'the default thresholds are live again')
   assert.equal((await preStep(made, { agent: agent('session-fixture-reset') })).messages.length, 0)

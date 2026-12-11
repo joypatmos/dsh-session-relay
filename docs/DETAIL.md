@@ -6,7 +6,7 @@ A DeepSeek Harness plugin that tells the model to hand a session over to a fresh
 ## 功能
 
 - **守卫**：会话的工作目录命中工作区规则、且上下文压力达到硬线时，向当前步骤注入一条接力提醒；每个会话通常只注入一次。
-- **工作区规则**：绝对路径前缀，或 `project.yaml` 里的项目标记。默认只有一条为旧项目保留的规则，需要添加自己的规则后才会有会话被监控。
+- **工作区规则**：绝对路径前缀，或 `project.yaml` 里的项目标记。0.3.1 起默认没有规则，需要自己添加一条后才会有会话被监控。
 - **三条阈值**：软线 / 硬线 / 紧急线均可调，保存后热生效。
 - **复核方候选**：可选、可排序、可自定义 provider / model；支持「任意已注册（自动探测）」与「固定优先级」两种策略。
 - **bootstrap 提权**：由 schedule 投递、且 handoff 文件、审批记录与复核回执按 sha256 完整绑定的会话，才会自动授予完全访问。
@@ -14,6 +14,7 @@ A DeepSeek Harness plugin that tells the model to hand a session over to a fresh
   判定逻辑集中在 `src/handoff-gate.js`。
 - **路由故障转移**：路由失败时按 A → B → C 有界切换（仅对已校验的 bootstrap 会话）。
 - **统计与台账**：按日 / 会话 / 工作区 / 复核方的统计，事件台账与 HANDOFF 文件台账，可回填已有会话日志。
+- **检查更新**：设置页的只读按钮，按需请求 GitHub 最新 Release 并与当前版本比较；只展示、不下载，结果缓存 10 分钟。
 - **Agent 工具**：`relay_status`、`relay_route`、`relay_stats`、`relay_reviewers`。
 
 ## 用法
