@@ -8,8 +8,16 @@
  * - A request that carries `Origin` must match the server origin exactly
  *   (scheme + host + port, from `webServer.getOrigin()`, or derived from the
  *   loopback `Host` header when that is unavailable) → otherwise 403.
- * - Writes (POST) require `Origin`: browsers always send it on a same-origin
- *   fetch; a request without one is only read access for CLI/tests (GET).
+ * - Writes (POST) need either `Origin`, or a `Host` that names this server's own
+ *   loopback authority. The Desktop shell is the reason for the second form: it
+ *   serves the panel from `dsh-app://app` and reverse-proxies every other
+ *   request to this server after deleting `Origin` and `Sec-Fetch-Site`
+ *   (`forwardWebRequest` in the DeepSeek Harness desktop main process). DSH's
+ *   own `/api` fence trusts that shape because the `Host` fence already bound
+ *   the request; a browser write always carries `Origin`, and a cross-site JSON
+ *   write needs a preflight this server never grants. A write without either is
+ *   refused; a loopback curl usually passes through its `Host`, and any other
+ *   client sends `-H "Origin: <server-origin>"`.
  * - When the web server is bound to a non-loopback address every write is
  *   refused: this version has no authentication of its own.
  * - POST bodies must be `application/json` (415), at most 64 KB (413) and
@@ -39,12 +47,45 @@ export class HttpError extends Error {
 export function isLoopbackHost(hostname) {
   const host = String(hostname ?? '').toLowerCase().replace(/^\[|\]$/g, '')
   if (host === 'localhost' || host.endsWith('.localhost')) return true
-  if (host === '::1' || host === '::') return true
+  // `::` is the unspecified address, not loopback: a listener bound to it is
+  // reachable from every interface, so it must not unlock writes.
+  if (host === '::1') return true
   const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host)
-  if (v4 !== null) return Number(v4[1]) === 127
+  if (v4 !== null) return v4.slice(1).every(octet => Number(octet) <= 255) && Number(v4[1]) === 127
   const mapped = /^::ffff:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host)
-  if (mapped !== null) return Number(mapped[1]) === 127
+  if (mapped !== null) return mapped.slice(1).every(octet => Number(octet) <= 255) && Number(mapped[1]) === 127
   return false
+}
+
+/**
+ * Origin derived from the request's own `Host` header, and only for a loopback
+ * authority: an arbitrary Host must never become the trusted origin.
+ *
+ * The header is parsed as a WHATWG `http(s)` URL rather than sliced by hand, so
+ * a malformed authority (`[::1]evil.example`, `127.999.999.999`, userinfo, a
+ * path, a query) yields null instead of a loopback hostname. IPv6 keeps its
+ * brackets in {@link isLoopbackHost}'s input and the normalized `origin` is what
+ * the caller compares with the server's own origin.
+ */
+export function originOfHost(req) {
+  const raw = String(req?.headers?.host ?? '').trim()
+  if (raw === '') return null
+  // `new URL()` happily normalizes a path, a trailing dot segment or an empty
+  // port onto the same origin, so reject the raw shapes first: a bare authority
+  // carries no `/ \ ? #` and no dangling colon, and normalization must not be
+  // the only thing standing between a malformed Host and a trusted origin.
+  const hostPart = raw.startsWith('[') ? raw.slice(0, raw.indexOf(']') + 1) : raw.split(':')[0]
+  if (/[/\\?#]/.test(raw) || raw.endsWith(':') || hostPart.endsWith('.')) return null
+  const protocol = req?.socket?.encrypted ? 'https:' : 'http:'
+  let url
+  try {
+    url = new URL(`${protocol}//${raw}`)
+  } catch {
+    return null
+  }
+  if (url.username !== '' || url.password !== '' || url.pathname !== '/' || url.search !== '' || url.hash !== '') return null
+  if (!isLoopbackHost(url.hostname)) return null
+  return url.origin
 }
 
 /**
@@ -62,10 +103,7 @@ export function resolveOrigin(getOrigin, req) {
       /* not bound yet */
     }
   }
-  const host = String(req?.headers?.host ?? '').toLowerCase()
-  if (host === '' || !isLoopbackHost(hostnameOfHostHeader(host))) return null
-  const protocol = req?.socket?.encrypted ? 'https:' : 'http:'
-  return `${protocol}//${host}`
+  return originOfHost(req)
 }
 
 /** Hostname of a `Host` header (`127.0.0.1:54216`, `[::1]:3000`, `localhost`). */
@@ -91,7 +129,16 @@ export function checkRequestGuard(req, { origin = null } = {}) {
   const raw = headers.origin
   if (raw === undefined || raw === null || raw === '') {
     if (method === 'GET' || method === 'HEAD') return { ok: true }
-    return { ok: false, status: 403, code: 'origin_required', message: 'Write requests must carry an Origin header' }
+    // No Origin is acceptable only when the request reached this server through
+    // its own loopback Host: that is the Desktop shell's reverse proxy (it
+    // strips Origin and Sec-Fetch-Site before forwarding) and a local client,
+    // while a cross-site browser write carries Origin and a JSON cross-site
+    // write would need a preflight this server never answers. DSH's own /api
+    // fence applies the same rule for a missing Origin (it then still checks its
+    // signed cookie; this plugin has no authentication of its own).
+    const own = originOfHost(req)
+    if (own !== null && (origin === null || sameOrigin(own, origin))) return { ok: true }
+    return { ok: false, status: 403, code: 'origin_required', message: 'Write requests must carry an Origin header or arrive on the server\'s own loopback address' }
   }
   if (origin === null) {
     return { ok: false, status: 403, code: 'origin_unavailable', message: 'The server origin could not be determined' }

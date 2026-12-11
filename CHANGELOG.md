@@ -5,6 +5,15 @@
 
 ## [Unreleased]
 
+### 修复
+
+- **Desktop 应用里保存失败（403 `origin_required`）**：面板从 `dsh-app://app` 渲染，Electron 外壳
+  （`forwardWebRequest`）把请求转发给本机 Web 服务时会删掉 `Origin` 与 `Sec-Fetch-Site`。
+  同源门卫现在也接受「无 `Origin`、但 `Host` 是服务端自己的回环地址」的写请求（与 DSH 自带 `/api`
+  门卫对「缺失 Origin」的处理一致）；外部 `Host` 或无 `Host` 的写请求仍然拒绝。
+- **回环判断收紧**：`Host` 改为按 WHATWG `http(s)` authority 解析（拒绝 `[::1]evil.example`、
+  `127.999.999.999`、userinfo、路径、非法端口），`::` 不再算 loopback（它是未指定地址，绑定即对所有网卡开放）。
+
 ### Backlog
 
 - 复核方的真实额度 / 凭据探测（需要发起真实调用）。

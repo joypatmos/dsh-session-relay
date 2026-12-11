@@ -9,6 +9,7 @@
 
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync, statSync } from 'node:fs'
+import { createServer, request } from 'node:http'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
@@ -16,7 +17,7 @@ import { test } from 'node:test'
 
 import { ConfigError } from '../src/config.js'
 import {
-  BODY_LIMIT, HttpError, PREFIX, checkRequestGuard, createRouter, hostnameOfHostHeader, isLoopbackHost, resolveOrigin,
+  BODY_LIMIT, HttpError, PREFIX, checkRequestGuard, createRouter, hostnameOfHostHeader, isLoopbackHost, originOfHost, resolveOrigin,
   sameOrigin, sanitizeError, sanitizeMessage,
 } from '../src/http.js'
 import { demoConfig, fakeWebServer, makeAgent, makeCtx, mountPlugin, preStep, tempHome } from './helpers.mjs'
@@ -259,19 +260,48 @@ test('cross-site and foreign origins are refused with 403, before any handler ru
   plugin.dispose()
 })
 
-test('writes require an Origin; reads without one are plain read access', async () => {
+test('a write without an Origin is accepted only through the server\'s own loopback address', async () => {
   const env = setup()
   const { plugin } = env
-  for (const path of ['/config', '/config/reset', '/probe', '/backfill', '/stats/reset']) {
-    const response = await env.post(path, path === '/config/reset' || path === '/stats/reset' ? '{"confirm":true}' : '{}', { 'content-type': 'application/json' })
-    assert.equal(response.status, 403, path)
-    assert.equal(response.json().error.code, 'origin_required', path)
+
+  // The Desktop shell serves the panel from dsh-app://app and forwards every
+  // other request to this server after deleting Origin and Sec-Fetch-Site. That
+  // shape must write on every write route: without it the panel's Save button
+  // (and reset / probe / backfill) fails in the Desktop app.
+  const shell = { 'content-type': 'application/json' }
+  assert.equal((await env.post('/probe', '{}', shell)).status, 200)
+  assert.equal((await env.post('/config', JSON.stringify({ thresholdTokens: 460_000, softThresholdTokens: 440_000, emergencyThresholdTokens: 490_000 }), shell)).status, 200)
+  assert.equal(plugin.get().thresholdTokens, 460_000, 'the save went through')
+
+  // A destructive route reached through a foreign Host is refused before it runs.
+  const refused = await env.post('/config/reset', '{"confirm":true}', { ...shell, host: 'evil.example' })
+  assert.equal(refused.status, 403)
+  assert.equal(refused.json().error.code, 'origin_required')
+  assert.equal(plugin.get().thresholdTokens, 460_000, 'the refused reset changed nothing')
+
+  assert.equal((await env.post('/backfill', '{}', shell)).status, 200)
+  assert.equal((await env.post('/config/reset', '{"confirm":true}', shell)).status, 200)
+  assert.equal(plugin.get().thresholdTokens, 450_000, 'the reset went through')
+  assert.equal((await env.post('/stats/reset', '{"confirm":true}', shell)).status, 200)
+
+  // A write whose Host is not our own loopback authority still needs an Origin.
+  const anonymous = [
+    { 'content-type': 'application/json', host: '' },
+    { 'content-type': 'application/json', host: 'evil.example' },
+    { 'content-type': 'application/json', host: '192.168.1.10:3000' },
+    { 'content-type': 'application/json', host: '127.999.999.999' },
+    { 'content-type': 'application/json', host: '[::1]evil.example' },
+  ]
+  for (const headers of anonymous) {
+    const response = await env.post('/probe', '{}', headers)
+    assert.equal(response.status, 403, JSON.stringify(headers))
+    assert.equal(response.json().error.code, 'origin_required', JSON.stringify(headers))
   }
+
+  // Reads never need an Origin.
   for (const path of ['/health', '/version', '/state', '/stats', '/ledger', '/config', '/handoffs']) {
     assert.equal((await env.get(path)).status, 200, path)
   }
-  assert.deepEqual(plugin.stats.recent({ limit: 100 }), [], 'the unconfirmed resets never ran')
-  assert.equal(plugin.get().enabled, true)
 
   // Without the web server's own answer the origin is derived from a loopback Host header only.
   const derived = setup({ origin: null })
@@ -282,6 +312,39 @@ test('writes require an Origin; reads without one are plain read access', async 
   assert.equal((await derived.get('/health')).status, 200)
   derived.plugin.dispose()
   plugin.dispose()
+})
+
+test('a real HTTP request without an Origin passes only with the listener\'s own Host', async () => {
+  const env = setup({ origin: null })
+  const server = createServer(env.plugin.router)
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const port = server.address().port
+  /** A raw request: Node fills Host from the connection target unless one is given. */
+  const send = (method, path, headers, body) => new Promise((resolve, reject) => {
+    const req = request({ host: '127.0.0.1', port, method, path, headers }, res => {
+      let text = ''
+      res.on('data', chunk => { text += chunk })
+      res.on('end', () => resolve({ status: res.statusCode, text }))
+    })
+    req.on('error', reject)
+    if (body !== undefined) req.write(body)
+    req.end()
+  })
+  try {
+    // The shell shape: no Origin, no Sec-Fetch-Site, the Host Node derives from
+    // the target (127.0.0.1:<port>) — the write must land.
+    const shell = await send('POST', `${PREFIX}/probe`, { 'content-type': 'application/json' }, '{}')
+    assert.equal(shell.status, 200)
+    // The Host header itself is the fence: a forged authority is refused.
+    const forged = await send('POST', `${PREFIX}/probe`, { host: 'evil.example', 'content-type': 'application/json' }, '{}')
+    assert.equal(forged.status, 403)
+    assert.equal(JSON.parse(forged.text).error.code, 'origin_required')
+    const read = await send('GET', `${PREFIX}/health`)
+    assert.equal(read.status, 200)
+  } finally {
+    await new Promise(resolve => server.close(resolve))
+    env.plugin.dispose()
+  }
 })
 
 test('POST bodies must be JSON of at most 64 KB (415, 413) — checked in that order', async () => {
@@ -346,8 +409,8 @@ test('unknown routes are 404 and unsupported methods 405 with an Allow header', 
     assert.equal(response.json().error.code, 'method_not_allowed', `${method} ${path}`)
     assert.equal(response.headers.allow, allow, `${method} ${path}`)
   }
-  // The origin guard comes first: a write-shaped method without an Origin is refused as such.
-  const anonymous = await call(env.plugin.router, 'POST', `${PREFIX}/health`, { headers: { 'content-type': 'application/json' } })
+  // The origin guard comes first: a write-shaped method without an Origin and without our own Host is refused as such.
+  const anonymous = await call(env.plugin.router, 'POST', `${PREFIX}/health`, { headers: { 'content-type': 'application/json', host: 'evil.example' } })
   assert.equal(anonymous.status, 403)
   assert.equal(anonymous.json().error.code, 'origin_required')
   env.plugin.dispose()
@@ -375,7 +438,15 @@ test('a web server bound to a non-loopback address serves reads but refuses ever
   assert.equal(isLoopbackHost('app.localhost'), true)
   assert.equal(isLoopbackHost('[::1]'), true)
   assert.equal(isLoopbackHost('::ffff:127.0.0.1'), true)
-  for (const host of ['0.0.0.0', '192.168.1.1', '127.0.0.1.evil.example', 'example.com', '']) assert.equal(isLoopbackHost(host), false, host)
+  for (const host of ['0.0.0.0', '192.168.1.1', '127.0.0.1.evil.example', 'example.com', '', '::', '[::]', '127.999.999.999', '127.0.0.1.']) assert.equal(isLoopbackHost(host), false, host)
+  // The Host header is parsed as a WHATWG authority, not sliced by hand.
+  const hostOrigin = (host, encrypted = false) => originOfHost({ headers: { host }, socket: { encrypted } })
+  assert.equal(hostOrigin('127.0.0.1:54216'), ORIGIN)
+  assert.equal(hostOrigin('127.0.0.1'), 'http://127.0.0.1')
+  assert.equal(hostOrigin('[::1]:3000', true), 'https://[::1]:3000')
+  for (const host of ['127.999.999.999', '[::1]evil.example', '[::]', 'evil.example', 'evil.example:80@127.0.0.1', '127.0.0.1:54216/path', '127.0.0.1:54216?x=1', '127.0.0.1:99999', '']) assert.equal(hostOrigin(host), null, host)
+  // Raw shapes URL normalization would fold onto the same origin are rejected too.
+  for (const host of ['127.0.0.1:54216/', '127.0.0.1:54216/.', '127.0.0.1:54216/..', '127.0.0.1:54216?', '127.0.0.1:54216#', '127.0.0.1:54216\\x', '127.0.0.1:', '[::1]:', '127.0.0.1.:54216']) assert.equal(hostOrigin(host), null, host)
   assert.equal(hostnameOfHostHeader('127.0.0.1:54216'), '127.0.0.1')
   assert.equal(hostnameOfHostHeader('[::1]:3000'), '::1')
   assert.equal(hostnameOfHostHeader('localhost'), 'localhost')
@@ -390,7 +461,11 @@ test('a web server bound to a non-loopback address serves reads but refuses ever
   assert.equal(resolveOrigin(undefined, { headers: { host: 'example.com' } }), null)
   assert.equal(resolveOrigin(undefined, { headers: { host: '[::1]:3000' }, socket: { encrypted: true } }), 'https://[::1]:3000')
   assert.deepEqual(checkRequestGuard({ method: 'GET', headers: {} }), { ok: true })
-  assert.deepEqual(checkRequestGuard({ method: 'POST', headers: {} }), { ok: false, status: 403, code: 'origin_required', message: 'Write requests must carry an Origin header' })
+  assert.deepEqual(checkRequestGuard({ method: 'POST', headers: {} }), { ok: false, status: 403, code: 'origin_required', message: 'Write requests must carry an Origin header or arrive on the server\'s own loopback address' })
+  // The Desktop shell shape: no Origin, no Sec-Fetch-Site, our own loopback Host.
+  assert.deepEqual(checkRequestGuard({ method: 'POST', headers: { host: '127.0.0.1:54216' } }, { origin: ORIGIN }), { ok: true })
+  assert.deepEqual(checkRequestGuard({ method: 'POST', headers: { host: '127.0.0.1:54217' } }, { origin: ORIGIN }), { ok: false, status: 403, code: 'origin_required', message: 'Write requests must carry an Origin header or arrive on the server\'s own loopback address' })
+  assert.deepEqual(checkRequestGuard({ method: 'POST', headers: { host: 'evil.example' } }, { origin: ORIGIN }), { ok: false, status: 403, code: 'origin_required', message: 'Write requests must carry an Origin header or arrive on the server\'s own loopback address' })
   assert.deepEqual(checkRequestGuard({ method: 'POST', headers: { origin: ORIGIN } }, { origin: null }), { ok: false, status: 403, code: 'origin_unavailable', message: 'The server origin could not be determined' })
 })
 
@@ -479,6 +554,6 @@ test('the router alone: a missing dependency is a 500, the guard runs before the
   assert.deepEqual(logged, ['/Users/someone/private'], 'only the host log sees the raw message')
   assert.equal((await call(router, 'GET', `${PREFIX}/health`)).json().ok, true)
   assert.equal((await call(router, 'GET', `${PREFIX}/nope`)).status, 404)
-  assert.equal((await call(router, 'POST', `${PREFIX}/state`, { body: '{}' })).status, 403, 'no Origin: refused before the dependency is touched')
+  assert.equal((await call(router, 'POST', `${PREFIX}/state`, { body: '{}', headers: { host: 'evil.example' } })).status, 403, 'no Origin and a foreign Host: refused before the dependency is touched')
   assert.equal((await call(router, 'POST', `${PREFIX}/health`, { body: '{}', headers: JSON_HEADERS })).status, 405)
 })

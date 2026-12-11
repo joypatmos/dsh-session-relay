@@ -350,15 +350,18 @@ curl -s "<gui-url>/api/dsh-session-relay/health"
 | `POST` | `/backfill` | 立即回填 | `{"force": true}` 忽略水位（仍按 key 去重）。正在运行时返回 `started: false`、`reason: "already-running"` |
 | `POST` | `/stats/reset` | 清空事件、会话索引与回填水位（配置不动） | 必须 `{"confirm": true}`。下一次回填会重新导入日志 |
 
-请求规则：`sec-fetch-site: cross-site` 一律拒绝；带 `Origin` 的请求必须与服务端 origin 完全一致；
-**写请求（POST）必须带 `Origin`**，且 `Content-Type: application/json`、请求体 ≤ 64 KB。
-GET 不要求 `Origin`，方便 curl 与脚本。
+请求规则：`sec-fetch-site: cross-site` 一律拒绝；带 `Origin` 的请求必须与服务端 origin 完全一致。
+写请求（POST）必须二选一：带与服务端一致的 `Origin`，或经服务端自己的回环地址（`Host` 为
+`127.0.0.1:<端口>` / `localhost` / `[::1]:<端口>`）到达 —— Desktop 应用的面板走 `dsh-app://app`，
+Electron 外壳转发时会删掉 `Origin` 与 `Sec-Fetch-Site`，只保留回环 `Host`。
+另外 `Content-Type: application/json`、请求体 ≤ 64 KB。GET 不要求 `Origin`，方便 curl 与脚本。
+无 `Origin` 时 `Host` 必须与服务端 origin 精确同源：`localhost` / `127.0.0.1` / `[::1]` 不是可互换别名。
 
 ```bash
 # 读：不需要 Origin
 curl -s "<gui-url>/api/dsh-session-relay/state"
 
-# 写：Origin 必须与 DSH Web GUI 的地址一致
+# 写：本机回环 curl 的 Host 已满足门卫；带 Origin 时必须与 GUI 地址一致
 curl -s -X POST -H 'content-type: application/json' -H "Origin: <gui-url>" \
   -d '{"force": false}' "<gui-url>/api/dsh-session-relay/backfill"
 ```
@@ -371,7 +374,7 @@ curl -s -X POST -H 'content-type: application/json' -H "Origin: <gui-url>" \
 | --- | --- | --- |
 | 404 | `not_found` | 未知路由 |
 | 403 | `cross_site` | `sec-fetch-site: cross-site` |
-| 403 | `origin_required` | 写请求缺少 `Origin` |
+| 403 | `origin_required` | 写请求既没有 `Origin`，也不是经服务端自己的回环地址到达（例如外部 `Host` 或没有 `Host`） |
 | 403 | `origin_unavailable` | 请求带了 `Origin`，但服务端 origin 无法确定 |
 | 403 | `origin_mismatch` | `Origin` 与服务端不一致 |
 | 405 | `method_not_allowed` | 该路由不支持此方法（响应带 `Allow` 头） |
@@ -435,7 +438,8 @@ sha256 只覆盖前 512 KB（超出时标为「部分哈希」）。同目录的
 
 ## 安全与隐私
 
-- **同源与回环**：HTTP 接口挂在 DSH 自带的 Web 服务上，跨站与异源请求一律 403，POST 强制要求 `Origin`。
+- **同源与回环**：HTTP 接口挂在 DSH 自带的 Web 服务上，跨站与异源请求一律 403；写请求要求同源 `Origin`，
+  或必须经服务端自己的回环地址到达（Desktop 外壳转发面板请求时会删掉 `Origin`）。
   如果 Web 服务绑定在非 loopback 地址，所有写请求都会被拒绝——本版本没有自己的鉴权。
   请让 DSH 的 Web 服务保持监听回环地址。
 - **读接口没有鉴权**：GET 不要求 `Origin`，凡能连上该端口的进程都能读。`/state`、`/stats`、`/ledger`、`/handoffs`

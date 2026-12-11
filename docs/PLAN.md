@@ -342,7 +342,10 @@ Config = z.object({
 
 安全（本机 loopback 部署）：
 
-- 门卫：`sec-fetch-site: cross-site` → 403；`Origin` 存在时与 `ctx.webServer.getOrigin()`（不可用时按协议+Host 推导 loopback）**完整比对 origin**，不匹配 403；**POST 必须有 Origin**（浏览器同源 fetch 会带）；无 Origin 只放行 GET（CLI/测试）。
+- 门卫：`sec-fetch-site: cross-site` → 403；`Origin` 存在时与 `ctx.webServer.getOrigin()`（不可用时按协议+Host 推导 loopback）**完整比对 origin**，不匹配 403；
+  写请求（POST）需要同源 `Origin`，**或**经本服务自己的回环 authority 到达（`Host` 解析为 WHATWG `http(s)` authority、hostname 为 loopback、且与 `getOrigin()` 完全同源）——
+  Desktop 外壳把 `dsh-app://app` 的请求转发到本机服务时会删掉 `Origin` 与 `Sec-Fetch-Site`（与 DSH 自带 `/api` 门卫对「缺失 Origin」的处理一致）；
+  两者都不满足则 403 `origin_required`；无 Origin 的 GET 仍放行（CLI/测试）。
 - POST：`content-type: application/json` 否则 415；body ≤64KB 否则 413；JSON 解析失败 400。
 - 错误统一 sanitized：返回 code + 人话 message；fs/llm 原始错误只写本地日志；不回显 `$DSH_HOME`、数据目录、宿主绝对路径。
 - 写只发生在 `$DSH_HOME/session-relay/` 内；路径 `resolve` + 前缀校验。
@@ -446,7 +449,7 @@ Host 只 import Node 内置与 `./src/*.js`（`@deepseek-ai/schemastery` 为可�
 
 - 只处理本机会话元数据（cwd、时间、token 数、模型名），不记录对话正文与密钥；事件字段禁用 `apiKey/token/secret/password` 样式。
 - 复核方只记 provider/model 名。
-- HTTP 仅本机 loopback + 同源；POST 强制 Origin；错误脱敏。
+- HTTP 仅本机 loopback + 同源；写请求需同源 `Origin` 或经本服务自己的回环 authority 到达（Desktop 外壳转发会删 `Origin`）；错误脱敏。
 - 数据目录 0700/文件 0600；写只在 `$DSH_HOME/session-relay/`。
 - 不修改 workspace 内文件；handoff 只读扫描；不跟随工作区外符号链接。
 - 公开仓库零本机路径/密钥/真实会话标识（CI 增加敏感样式扫描脚本）。
@@ -466,7 +469,7 @@ Host 只 import Node 内置与 `./src/*.js`（`@deepseek-ai/schemastery` 为可�
 | `zstd-frames.test.mjs` | 单帧/双帧/三帧/截断尾帧/伪 magic |
 | `backfill.test.mjs` | 多帧 fixture 解析、水位去重、重复回填、cwd 归属、`bootstrap_seen` 命名、真实日志抽样（存在则跑，不存在则 skip 并打印原因） |
 | `reviewers.test.mjs` | 策略、目录探测缓存、全不可用、effort 枚举与目录校验、catalogAvailable/probed 语义、**不出现「已验证可用」字样** |
-| `api.test.mjs` | 每路由 200/400/403/405/413/415、GET 无 Origin 放行、POST 无 Origin 拒绝、错误脱敏 |
+| `api.test.mjs` | 每路由 200/400/403/405/413/415、GET 无 Origin 放行、写请求无 Origin 仅回环 Host 放行（外部/畸形 Host 仍拒绝）、桌面形态 5 写路由 + 真实 socket、错误脱敏 |
 | `host-wiring.test.mjs` | `ctx.inject(['webServer'])` 注册 prefix/路由；effect cleanup 后路由注销；configEditor 接线（fake entry/editor）；Config 存在时 volatile 路径与不存在时 file 路径都能装配 |
 | `handoffs.test.mjs`（**P0**） | 目录扫描、approval 解析（缺 approval 时 reviewer/verdict=null）、sha、去重、范围、fixture 工作区边界 |
 | `native-schema.test.mjs` | 能加载真实 `@deepseek-ai/schemastery` 时：Config 默认值可解析、每个可编辑字段带 volatile 元数据、min/max 拒绝非法值、跨字段校验；加载不到时 **skip 并打印原因**（CI 仍跑 stub 方案） |

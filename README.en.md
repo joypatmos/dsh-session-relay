@@ -380,14 +380,18 @@ Every response is JSON with `Cache-Control: no-store`.
 | `POST` | `/stats/reset` | Clears events, the session index and the backfill watermark (the configuration is untouched) | Requires `{"confirm": true}`. The next backfill imports the logs afresh |
 
 Request rules: `sec-fetch-site: cross-site` is always refused; a request that carries `Origin` must match the server
-origin exactly; **write requests (POST) must carry `Origin`**, use `Content-Type: application/json` and stay within
-a 64 KB body. GET does not require `Origin`, which keeps curl and scripts simple.
+origin exactly. A write (POST) needs one of two shapes: an `Origin` matching the server, or an arrival through the
+server's own loopback address (`Host` = `127.0.0.1:<port>`, `localhost` or `[::1]:<port>`) — the Desktop app renders the panel
+from `dsh-app://app` and its Electron shell deletes `Origin` and `Sec-Fetch-Site` when it forwards requests, keeping
+only the loopback `Host`. Writes also use `Content-Type: application/json` and stay within a 64 KB body. Without an `Origin`, `Host` must be
+exactly the server origin: `localhost`, `127.0.0.1` and `[::1]` are not interchangeable aliases. GET does not require
+`Origin`, which keeps curl and scripts simple.
 
 ```bash
 # read: no Origin needed
 curl -s "<gui-url>/api/dsh-session-relay/state"
 
-# write: Origin must equal the address of the DSH web GUI
+# write: a loopback curl already satisfies the guard through Host; with Origin it must equal the GUI address
 curl -s -X POST -H 'content-type: application/json' -H "Origin: <gui-url>" \
   -d '{"force": false}' "<gui-url>/api/dsh-session-relay/backfill"
 ```
@@ -400,7 +404,7 @@ An error returns `{"error": {"code": "...", "message": "...", "details": {}}}`.
 | --- | --- | --- |
 | 404 | `not_found` | Unknown route |
 | 403 | `cross_site` | `sec-fetch-site: cross-site` |
-| 403 | `origin_required` | A write request without `Origin` |
+| 403 | `origin_required` | A write with no `Origin` that did not arrive through the server's own loopback address (a foreign or missing `Host`) |
 | 403 | `origin_unavailable` | The request carries `Origin` but the server origin cannot be determined |
 | 403 | `origin_mismatch` | `Origin` differs from the server origin |
 | 405 | `method_not_allowed` | The route does not support the method (the response carries an `Allow` header) |
@@ -472,8 +476,10 @@ at most 200 rows are kept; the result is cached for 60 seconds.
 ## Security and privacy
 
 - **Same origin, loopback**: the HTTP API sits on the web server that ships with DSH. Cross-site and foreign-origin
-  requests get a 403, and POST requires `Origin`. When the web server is bound to a non-loopback address every write
-  is refused — this version has no authentication of its own. Keep the DSH web server on a loopback address.
+  requests get a 403, and a POST needs a same-origin `Origin` or must arrive through the server's own loopback address
+  (the Desktop shell deletes `Origin` when it forwards the panel's requests). When the web server is bound to a
+  non-loopback address every write is refused — this version has no authentication of its own. Keep the DSH web
+  server on a loopback address.
 - **The read API has no authentication**: GET does not require `Origin`, so any process that can reach the port can
   read. Successful responses of `/state`, `/stats`, `/ledger` and `/handoffs` contain the absolute working-directory
   paths of sessions, session ids, provider / model names, and the relative path and sha256 of handoff documents
