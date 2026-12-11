@@ -298,8 +298,11 @@ test('native wiring: the config editor saves a complete validated config that st
   assert.equal((await preStep(made, { agent: agent('session-fixture-reset') })).messages.length, 0)
 })
 
-test('a refused edit is reported to the GUI in the editor own words, sanitized', async () => {
-  const first = nativeWorld(undefined, { reject: Object.assign(new Error('Configuration for "session-relay" is overridden by a home patch or command-line overlay'), { code: 'override' }) })
+test('a refused edit is reported to the GUI in the editor own words, sanitized', async (t) => {
+  // The test context feeds `nativeWorld`'s diagnostic: without the real
+  // schemastery the helper says so and this test runs on the look-alike
+  // references — the very path CI takes, where no peer is installed.
+  const first = nativeWorld(t, { reject: Object.assign(new Error('Configuration for "session-relay" is overridden by a home patch or command-line overlay'), { code: 'override' }) })
   const response = await first.post('/config', JSON.stringify({ thresholdTokens: 300_000, softThresholdTokens: 290_000 }))
   assert.equal(response.status, 409)
   assert.deepEqual(response.json(), { error: { code: 'config_edit_failed', message: 'Configuration for "session-relay" is overridden by a home patch or command-line overlay', details: {} } })
@@ -310,7 +313,7 @@ test('a refused edit is reported to the GUI in the editor own words, sanitized',
   assert.equal(reset.json().error.code, 'config_edit_failed')
 
   // An editor error that names a profile file loses the path on the way out.
-  const second = nativeWorld(undefined, { reject: home => new Error(`EACCES: permission denied, open '${join(home, 'profiles', 'desktop', 'cordis.patch.yml')}'`) })
+  const second = nativeWorld(t, { reject: home => new Error(`EACCES: permission denied, open '${join(home, 'profiles', 'desktop', 'cordis.patch.yml')}'`) })
   const sanitized = await second.post('/config', '{}')
   assert.equal(sanitized.status, 409)
   assert.equal(sanitized.json().error.code, 'config_edit_failed')
