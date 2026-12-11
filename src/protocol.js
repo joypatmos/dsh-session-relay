@@ -13,8 +13,11 @@ import { randomUUID } from 'node:crypto'
 
 /** `source.kind` of every message this plugin folds into a step. */
 export const RELAY_SOURCE = 'session-relay'
+/** Distinct source kind of the bootstrap gate notice: it must not suppress `relay_due`. */
+export const GATE_SOURCE = 'session-relay-gate'
 export const RELAY_DUE_MARKER = '[SESSION-RELAY]'
 export const FAILOVER_MARKER = '[DSH-RELAY-FAILOVER]'
+export const HANDOFF_GATE_MARKER = '[DSH-RELAY-GATE]'
 export const DEFAULT_BOOTSTRAP_MARKER = '[DSH-RELAY-BOOTSTRAP]'
 export const META_PREFIX = '[relay-meta '
 
@@ -104,7 +107,9 @@ export function parseMeta(text) {
 
 /** Extract `handoff sha256` and the handoff path from a bootstrap prompt. */
 export function bootstrapInfo(text) {
-  const sha = /handoff sha256[：:]\s*([0-9a-f]{64})/i.exec(text)
+  // The digest must be exactly 64 hex digits: a 65th hex digit makes the prompt
+  // invalid instead of silently binding the first 64.
+  const sha = /handoff sha256[：:]\s*([0-9a-f]{64})(?![0-9a-f])/i.exec(text)
   const rel = /交接文件[：:]\s*(.+)/.exec(text)
   if (!sha || !rel) return null
   return { sha: sha[1].toLowerCase(), handoff: rel[1].trim() }
@@ -190,6 +195,8 @@ export function buildRelayDueMessage({ pressure, thresholds, policyPath, reviewe
     + validate
     + '4) approve + bootstrap，用 schedule_create(target=new_once, +1min) 开启下一会话；\n'
     + '5) 交接完成后本会话转只读并报告 RELAY-APPROVED（旧会话只读，不再续写）。\n'
+    + '复核回执末尾必须有 ```yaml 代码块（verdict: READY / p0: 0），审批记录必须带 review_file 与完整 review_sha256；'
+    + '否则下一会话不会自动提权（bootstrap 审批门禁会拒绝并说明原因）。\n'
     + '复核方（当前生效链，按策略排序；「目录可见」仅表示模型目录已登记，未验证额度/凭据）：\n'
     + (reviewers || '  （无已启用的复核方候选）')
     + '\n先调用 relay_reviewers(action=pick) 选定本次复核方，再用该 provider/model 创建只读复核子代理；在 handoff/台账登记实际复核方。'
@@ -205,4 +212,38 @@ export function buildFailoverMessage({ from, to, code, id }) {
     + '不要重做已完成项；在回复中登记实际路由与切换原因。'
     + `\n${formatMeta({ kind: 'failover', from, to: `${to.provider}/${to.model}`, code })}`
   return notice(id, text, 'Route failover')
+}
+
+/** Show only the last path segment: a gate notice must not echo a host path. */
+function labelOf(path) {
+  const value = typeof path === 'string' ? path.trim() : ''
+  if (value === '') return '(未命名)'
+  const parts = value.split(/[\\/]/).filter(Boolean)
+  return parts[parts.length - 1] ?? value
+}
+
+/**
+ * The notice folded into a bootstrap step whose approval gate denied the
+ * automatic grant. It is a distinct source kind on purpose: `alreadyInjected`
+ * only counts `RELAY_SOURCE`, so this notice never suppresses a later
+ * `relay_due`. "Denied auto-grant" is not "denied execution": the session keeps
+ * its default preset and the notice says so.
+ *
+ * @param {{ handoff?: string, sha?: string, reasons?: Array<{code: string, message: string}> }} options
+ */
+export function buildHandoffGateMessage({ handoff, sha, reasons }) {
+  const list = (Array.isArray(reasons) ? reasons : []).slice(0, 3).map(item => `  - ${item.message}`)
+  const more = Array.isArray(reasons) && reasons.length > 3 ? `\n  （另有 ${reasons.length - 3} 项）` : ''
+  const text = `${HANDOFF_GATE_MARKER} bootstrap 审批门禁未通过：自动提权已拒绝（deny auto-grant；这不代表禁止执行，本会话仍按默认权限运行）。\n`
+    + `交接文件：${labelOf(handoff)}（sha256 ${String(sha ?? '').slice(0, 12)}…）\n`
+    + `原因：\n${list.join('\n')}${more}\n`
+    + '下一步：不要继续原任务；修复 handoff / 复核回执 / 审批记录后重新排程，或请用户手工授权。\n'
+    + '硬性要求：审批记录含 review_file 与完整 review_sha256；复核回执含被审 handoff 的完整 sha256，'
+    + '且最后一个 ```yaml 代码块为 verdict: READY、p0: 0。'
+  return {
+    id: randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: { kind: GATE_SOURCE, form: 'gate', summary: 'Bootstrap auto-grant denied by the handoff gate' },
+  }
 }

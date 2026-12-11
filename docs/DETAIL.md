@@ -9,7 +9,9 @@ A DeepSeek Harness plugin that tells the model to hand a session over to a fresh
 - **工作区规则**：绝对路径前缀，或 `project.yaml` 里的项目标记。默认只有一条为旧项目保留的规则，需要添加自己的规则后才会有会话被监控。
 - **三条阈值**：软线 / 硬线 / 紧急线均可调，保存后热生效。
 - **复核方候选**：可选、可排序、可自定义 provider / model；支持「任意已注册（自动探测）」与「固定优先级」两种策略。
-- **bootstrap 提权**：由 schedule 投递、且 handoff 文件与审批记录的 sha256 都校验通过的会话，自动授予完全访问。
+- **bootstrap 提权**：由 schedule 投递、且 handoff 文件、审批记录与复核回执按 sha256 完整绑定的会话，才会自动授予完全访问。
+  路径做词法 + 实路径双重 containment 并拒绝符号链接；三类文件都有大小上限，打开时核对 `dev` / `ino`、读取时校验未变化。拒绝的只是自动提权。
+  判定逻辑集中在 `src/handoff-gate.js`。
 - **路由故障转移**：路由失败时按 A → B → C 有界切换（仅对已校验的 bootstrap 会话）。
 - **统计与台账**：按日 / 会话 / 工作区 / 复核方的统计，事件台账与 HANDOFF 文件台账，可回填已有会话日志。
 - **Agent 工具**：`relay_status`、`relay_route`、`relay_stats`、`relay_reviewers`。
@@ -29,6 +31,7 @@ A DeepSeek Harness plugin that tells the model to hand a session over to a fresh
 ## 限制
 
 - 复核方的「探测」只表示模型目录里登记了该模型，**不代表额度或凭据可用**；插件从不发起真实调用来验证。
+- 0.2.x 的旧审批没有回执绑定，不再自动提权（`approval-review-unbound`）：重新复核并写入带绑定的审批，或由用户手工授权。
 - 路由链 A / B / C 是内置常量，不能修改。软线只用于状态展示。故障转移只对已校验的 bootstrap 会话生效。
 - 「累计交接」来自工作区里 `docs` 下的 `HANDOFF_*.md` 文件扫描，没有这些文件时为 0。
 - 接口没有鉴权，只适用于本机回环地址的部署；写请求需带同源 `Origin` 或经服务端自己的回环地址到达
@@ -42,7 +45,10 @@ A DeepSeek Harness plugin that tells the model to hand a session over to a fresh
 - **Workspace rules**: an absolute path prefix or the `project.yaml` project marker. The single default rule is kept for the previous project; add your own rules or no session is monitored.
 - **Three lines**: soft / hard / emergency, adjustable, applied without a restart.
 - **Reviewer candidates**: enable, reorder, add your own provider / model; strategies "first available (probed)" and "fixed priority".
-- **Bootstrap grant**: a scheduled bootstrap whose handoff and approval record verify by sha256 is granted full access.
+- **Bootstrap grant**: a scheduled bootstrap whose handoff, approval record and reviewer receipt bind completely by
+  sha256 is granted full access. Paths pass lexical and realpath containment and may not be a symlink; all three
+  files have a size cap and the read verifies they did not change. Only the auto-grant is denied, never execution.
+  The decision lives in `src/handoff-gate.js`.
 - **Route failover**: bounded A → B → C on a route failure, for verified bootstrap sessions only.
 - **Statistics and ledgers**: by day / session / workspace / reviewer, an event ledger, a handoff document ledger, and a backfill of the existing session logs.
 - **Agent tools**: `relay_status`, `relay_route`, `relay_stats`, `relay_reviewers`.
@@ -57,6 +63,8 @@ A DeepSeek Harness plugin that tells the model to hand a session over to a fresh
 ## Limitations (English)
 
 - "Probe" only shows that the model is listed in the provider catalog; quota and credentials are **not** verified.
+- A legacy 0.2.x approval carries no receipt binding and no longer auto-grants (`approval-review-unbound`): re-run the
+  review with a bound approval, or let the user grant access by hand.
 - The route chain A / B / C is a built-in constant. The soft line is display only. The failover applies to verified bootstrap sessions only.
 - "Handoffs" comes from a scan of `HANDOFF_*.md` files under `docs` in the workspace; without them it is 0.
 - The API has no authentication and is meant for a loopback deployment; writes are refused on a non-loopback address.

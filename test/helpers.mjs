@@ -52,23 +52,88 @@ export function sha256(text) {
 
 /**
  * Lay out a fictional relay project: `project.yaml` with the marker id and a
- * handoff plus its approval record.
+ * handoff plus a bound approval record (and, by default, the reviewer receipt
+ * that record binds).
+ *
+ * `bound: false` writes the legacy unbound record (sha + reviewer + verdict
+ * only) that 0.3.0 no longer auto-grants.
+ *
  * @returns {string} sha256 of the handoff document.
  */
-export function prepareProject(root, { projectId = PROJECT_ID, file = 'docs/relay/HANDOFF.md', approve = true, reviewer = 'kimi-a/k3.1-pro' } = {}) {
+export function prepareProject(root, {
+  projectId = PROJECT_ID,
+  file = 'docs/relay/HANDOFF.md',
+  approve = true,
+  reviewer = 'kimi-a/k3.1-pro',
+  bound = true,
+} = {}) {
   mkdirSync(join(root, dirname(file)), { recursive: true })
   writeFileSync(join(root, 'project.yaml'), `project:\n  id: ${projectId}\n`)
   const handoff = '# handoff (fixture)\n\n> **旧会话**：`session-fixture-old`（lead）\n\n## 11. 复核结果\n\nrelay_status: CONTINUE\n'
   writeFileSync(join(root, file), handoff)
   const digest = sha256(handoff)
   if (approve) {
-    writeApproval(root, file, { handoff_sha256: digest, reviewer, verdict: 'READY' })
+    writeApproval(root, file, bound ? boundApproval(root, file, { handoffSha: digest, reviewer }) : { handoff_sha256: digest, reviewer, verdict: 'READY' })
   }
   return digest
 }
 
 export function writeApproval(root, file, record) {
   writeFileSync(join(root, `${file}.approval.json`), JSON.stringify(record, null, 2))
+}
+
+/** A reviewer receipt; the last fenced block is the machine-readable verdict. */
+export function reviewReceipt({ handoffSha, verdict = 'READY', p0 = 0, rounds = [] } = {}) {
+  const history = rounds.map((round, index) => `- 轮 ${index + 1}：verdict: ${round.verdict}，p0: ${round.p0}`).join('\n')
+  return `# K3.1 Pro review (fixture)\n\n- 被审 handoff sha256：\`${handoffSha}\`\n- 复核方：kimi-a/k3.1-pro（只读）\n`
+    + (history === '' ? '' : `\n## 轮次\n\n${history}\n`)
+    + `\n## 结论\n\n\`\`\`yaml\nverdict: ${verdict}\np0: ${p0}\n\`\`\`\n`
+}
+
+/** Write the receipt beside the handoff; returns its workspace-relative path and sha. */
+export function writeReviewFile(root, file, { handoffSha, verdict = 'READY', p0 = 0, rounds = [], name } = {}) {
+  const reviewFile = name ?? `${file.replace(/\.md$/i, '')}_K3_REVIEW.md`
+  const text = reviewReceipt({ handoffSha, verdict, p0, rounds })
+  mkdirSync(join(root, dirname(reviewFile)), { recursive: true })
+  writeFileSync(join(root, reviewFile), text)
+  return { file: reviewFile, sha256: sha256(text), text }
+}
+
+/**
+ * Build the bound approval record of this version: sha + verdict + reviewer
+ * plus the receipt binding. `reviewFile` / `reviewSha256` bypass the helper
+ * when a test needs a mismatching or foreign receipt.
+ */
+export function boundApproval(root, file, {
+  handoffSha,
+  reviewer = 'kimi-a/k3.1-pro',
+  verdict = 'READY',
+  reviewVerdict = verdict,
+  p0 = 0,
+  rounds = [],
+  reviewFile,
+  reviewSha256,
+  schema = 'session-relay-approval/v2',
+  extra = {},
+} = {}) {
+  const review = reviewFile !== undefined && reviewSha256 !== undefined
+    ? { file: reviewFile, sha256: reviewSha256 }
+    : writeReviewFile(root, file, { handoffSha, verdict: reviewVerdict, p0, rounds })
+  return {
+    schema,
+    policy: 'v1.1.0',
+    relay_id: 'relay-fixture-0001',
+    handoff: file,
+    handoff_sha256: handoffSha,
+    relay_status: 'CONTINUE',
+    reviewer,
+    verdict,
+    review_file: review.file,
+    review_sha256: review.sha256,
+    approved_at: '2026-12-10 08:10:03',
+    approved_by: 'session-fixture-old',
+    ...extra,
+  }
 }
 
 /** A bootstrap prompt as the project's relay tool prints it. */

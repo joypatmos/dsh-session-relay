@@ -19,7 +19,8 @@
 
 | 版本 | 是否接收安全修复 |
 | --- | --- |
-| 0.2.x | 是 |
+| 0.3.x | 是 |
+| 0.2.x | 是（仅安全修复） |
 | < 0.2.0 | 否（随项目仓库维护的旧插件） |
 
 ## 数据与权限边界
@@ -30,7 +31,7 @@
 | --- | --- | --- | --- |
 | 会话的工作目录、时间、token 压力、模型名 | 工作区匹配与统计 | 写入 `$DSH_HOME/session-relay/` | 否 |
 | 会话日志（`$DSH_HOME/sessions`） | 历史回填，只读 | 否 | 否 |
-| 工作区里的 `HANDOFF_*.md` 与审批记录 | 交接台账与 bootstrap 校验，只读 | 否 | 否 |
+| 工作区里的 `HANDOFF_*.md`、审批记录与复核回执 | 交接台账与 bootstrap 门禁校验，只读 | 否 | 否 |
 | provider 的模型目录 | 复核方的「目录可见」 | 否 | 取决于 provider 适配器 |
 | 配置 | 面板设置 | profile 配置或插件数据目录 | 否 |
 
@@ -39,8 +40,13 @@
 - **写入范围只有 `$DSH_HOME/session-relay/`**（目录 `0700`、文件 `0600`、原子替换）。在原生配置模式下，
   配置由 DSH 的 config editor 写入当前 profile。插件不修改工作区里的任何文件。
 - **不发起模型推理调用。** 唯一对外部 provider 的调用是宿主的 `llm.listModels()` / `llm.listProviders()`。
-- **会提权，但有门槛。** 插件会在 bootstrap 会话的 handoff 文件与审批记录经 sha256 双重校验通过后，
-  把该会话的权限预设切到 `danger-full-access`。手贴的标记、被改动的文件、缺失或不匹配的审批记录都不会提权。
+- **会提权，但有门槛。** 只有 schedule 投递的 bootstrap 会话、且 handoff 文件、审批记录与复核回执三者按
+  sha256 完整绑定（审批含 `review_file` 与完整 `review_sha256`；回执含被审 handoff 的完整 sha，终审块为
+  `verdict: READY` / `p0: 0`）时，才会把该会话的权限预设切到 `danger-full-access`。
+  路径做词法 + 实路径双重 containment 并拒绝符号链接；handoff / 审批 / 回执各有大小上限，打开规范路径时带
+  `O_NOFOLLOW` 并核对 `dev` / `ino`，读取期间 size / mtime 变化会拒绝。手贴的标记、被改动的文件、缺失或不匹配的审批与回执都不会提权。
+  **门禁拒绝的是自动提权，不是执行**：会话保持默认权限，只多一条说明原因的通知。
+  门禁证明的是流程一致性，不是复核质量——审批与回执由同一封包会话写入。
 - **HTTP 接口没有鉴权。** 它只适用于 DSH Web 服务监听本机回环地址的部署：跨站与异源请求一律 403；
   写请求要么带同源 `Origin`，要么必须经服务端自己的回环地址到达（Desktop 外壳转发面板请求时会删掉 `Origin`），
   Web 服务绑定非回环地址时所有写请求被拒绝。读接口不要求 `Origin`，
@@ -51,7 +57,7 @@
 
 | 位置 | 关注点 |
 | --- | --- |
-| `index.js` 的 `verifyBootstrap` | bootstrap 提权的 sha256 校验与路径边界 |
+| `src/handoff-gate.js` | bootstrap 门禁：路径三重校验、有界读取、回执绑定与终审块解析（`index.js` 的 `verifyBootstrap` 是其薄封装） |
 | `src/http.js` | 同源门卫、请求体限制、错误脱敏 |
 | `src/zstd-frames.js`、`src/backfill.js` | 对截断 / 损坏日志的解码与只读约束 |
 | `src/handoffs.js` | 交接文件扫描的边界与不跟随符号链接 |

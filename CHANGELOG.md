@@ -12,6 +12,45 @@
 - 非 loopback 部署下的鉴权与显式放行。
 - 可配置的路由链。
 
+## [0.3.0] - 2026-12-11
+
+### 新增
+
+- **bootstrap 审批门禁**：自动提权不再只看「handoff + 审批记录」两个 sha，还要求审批记录绑定
+  **复核回执**（`review_file` + 完整 `review_sha256`），且回执里出现被审 handoff 的完整 sha、
+  最后一个 ```yaml 代码块为 `verdict: READY` / `p0: 0`。新增 `src/handoff-gate.js` 承担全部校验，
+  `index.js` 的 `verifyBootstrap` 变成它的薄封装。
+- **路径三重校验**：词法 containment + realpath containment + 拒绝末段符号链接；handoff / 审批 / 回执
+  各自有大小上限（5 MiB / 256 KiB / 512 KiB）。读取走 `open → fstat → read → fstat`：打开规范路径并带
+  `O_NOFOLLOW | O_NONBLOCK`，`dev` / `ino` 必须与校验时一致，读取期间 size / mtime 变化即拒绝，
+  保证「被哈希的字节」就是「被检查的字节」，也堵住校验与打开之间的替换竞态。
+- **门禁拒绝通知**：拒绝自动提权时额外注入一条 `[DSH-RELAY-GATE]` 通知（`source.kind` 为
+  `session-relay-gate`，不参与「已注入」判定，因此不会抑制同一 step 的 `relay_due`），
+  列出前 3 条原因与恢复路径，只显示 handoff 的 basename。
+
+### 变更
+
+- **旧审批不兼容**：0.2.x 的弱审批（只有 `handoff_sha256` / `reviewer` / `verdict`，没有
+  `review_file` / `review_sha256`）**不再自动提权**，拒绝原因码为 `approval-review-unbound`；
+  重新做一次复核并生成带绑定的审批即可恢复。审批记录支持
+  `session-relay-approval/v1` / `v2` 两种 schema。
+- **回执约定**：多轮复核取**最后一个**带 `verdict:` 的 fenced 代码块作为终审；审批的 `verdict`
+  与回执终审必须一致。fence 按行识别（同一字符、不短于开栏、其后只有空白），行内反引号、未配对开栏与
+  更长的嵌套 fence 都不会冒充分隔符。
+- `relay_due` 文案加了一行硬性要求（回执 yaml 块 + 审批 `review_file` / `review_sha256`）。
+
+### 测试
+
+- `test/bootstrap.test.mjs` 重写为 22 例：绑定提权与事件、多轮 NEEDS_FIX→READY、篡改 / 伪造 sha /
+  审批不符 / 缺失 / 超大、回执各项负例（verdict / p0 / 无块 / 缺 handoff sha / sha 不符 / 短 sha /
+  schema）、legacy 弱审批迁移提示、handoff / review / approval 三类路径的绝对路径 / `..` / symlink、
+  归档回退、grant 失败不写事件不 arm failover、deny 不抑制 `relay_due`。
+- 新增 `test/handoff-gate.test.mjs` 7 例：`parseReceiptVerdict`（多轮 / 末块优先 / 无 fence / 大小写）、
+  fence 欺骗回归（行内反引号、未配对开栏、4 反引号嵌套、CRLF、未闭合块）、`isSha256`、prompt 摘要边界、
+  unbound、字段级多原因、descriptor 身份替换（`dev`/`ino` 不符）与 `O_NOFOLLOW`。
+- 补充审批 / 回执的独立大小上限与「指向工作区内部的 symlink」负例，使末段符号链接检查可被变异验证。
+- 全量 `npm run check`：tests 245/245、package、hygiene 均通过。
+
 ## [0.2.1] - 2026-12-11
 
 ### 修复

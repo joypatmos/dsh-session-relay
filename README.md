@@ -8,8 +8,8 @@
 一个 DeepSeek Harness（DSH）插件：上下文压力达到阈值时，提醒模型把当前会话「接力」到新会话，
 并把生效范围、三条阈值与复核方候选做成可配置项，配一个带统计与台账的侧边栏面板。
 
-- **守卫**：达到硬线时注入一条接力提醒；bootstrap 会话经 handoff 与审批记录的 sha256 校验后自动授予完全访问；
-  路由失败时按 A → B → C 做有界故障转移。
+- **守卫**：达到硬线时注入一条接力提醒；bootstrap 会话经 handoff、审批记录与复核回执的 sha256 绑定校验后
+  自动授予完全访问；路由失败时按 A → B → C 做有界故障转移。
 - **一切可调**：生效工作区（路径前缀 / `project.yaml` 项目标记）、软线 / 硬线 / 紧急线、复核方候选与选择策略。
   保存后热生效，不用重启。
 - **有据可查**：按日 / 会话 / 工作区 / 复核方的统计、事件台账、HANDOFF 文件台账，
@@ -168,26 +168,74 @@ curl -s "<gui-url>/api/dsh-session-relay/health"
 
 1. 记录一次活动（活跃时长、峰值压力、工作目录）。
 2. 若开启了 `autoFullAccess` 且这是第 1 轮的第 1 步：检查本步消息里有没有由 schedule 投递的 bootstrap 提示词；
-   有则校验 handoff 与审批记录，通过后才授予 `danger-full-access` 并记 `bootstrap_grant`。
+   有则交给审批门禁校验 handoff、审批记录与复核回执的绑定，通过后才授予 `danger-full-access` 并记
+   `bootstrap_grant`。门禁拒绝时记一条 `handoff_seen`（`meta.gate=deny`）、追加一条独立通知，
+   **不阻断执行**：会话仍按默认权限运行。
 3. 若开启了 `injectOnThreshold`、会话表面还没有插件注入的消息、且上下文压力 ≥ 硬线：
-   追加一条接力提醒，记 `relay_due`。压力 ≥ 紧急线时用紧急措辞。
+   追加一条接力提醒，记 `relay_due`。压力 ≥ 紧急线时用紧急措辞。门禁通知的 `source.kind` 不同，
+   不参与「已注入」判定，因此同一 step 里即使门禁先拒绝，也不会吞掉 `relay_due`。
 
 接力提醒是一条 `role: user` 的消息，内容包括：实测压力与三条阈值、策略文档路径、当前生效的复核方链、
 「先调用 `relay_reviewers(action=pick)` 选定复核方」的提示，以及「交接完成后旧会话转只读」。
 如果工作区里有 `tools/session_relay.py`，提醒会建议用它起草与封包；没有则按项目约定起草。
 每个会话通常只注入一次。
 
-### bootstrap 自动提权
+### bootstrap 自动提权（审批门禁）
 
-必须同时满足以下条件才会提权：
+自动提权由 `src/handoff-gate.js` 判定，**必须同时满足**以下条件：
 
 - 提示词由 schedule 投递（`source.kind` 为 `schedule`），且以 `policy.bootstrapMarker`（默认 `[DSH-RELAY-BOOTSTRAP]`）开头；
 - 提示词里有 `handoff sha256: <64 位十六进制>` 与 `交接文件: <路径>` 两行；
-- handoff 文件位于项目根（或会话 cwd）之内，不超过 5 MB，实际 sha256 与提示词一致；
-- 同目录下有 `<handoff 文件名><approvalSuffix>`（默认 `.approval.json`），其 `handoff_sha256` 等于该 sha。
+- handoff 文件位于项目根（或会话 cwd）之内，实际 sha256 与提示词一致；
+- 同目录下有 `<handoff 文件名><approvalSuffix>`（默认 `.approval.json`），其 `handoff_sha256` 等于该 sha，
+  且 `verdict` 为 `READY`、`reviewer` 非空；
+- 审批记录带 `review_file` 与**完整**的 `review_sha256`，绑定一份工作区内的复核回执；
+- 复核回执的实际 sha256 等于 `review_sha256`，正文包含被审 handoff 的完整 sha256；
+- 回执的**最后一个**带 `verdict:` 的 fenced 代码块为 `verdict: READY`、`p0: 0`（多轮复核取终审块，
+  早期 `NEEDS_FIX` 不影响，更晚的 `NEEDS_FIX` 会覆盖）。
+
+路径校验是三重：词法 containment、实路径（realpath）containment、拒绝末段符号链接。三类文件各自有大小上限
+（handoff 5 MiB、审批 256 KiB、回执 512 KiB），用 `open → fstat → read → fstat` 读取：打开规范路径并带
+`O_NOFOLLOW`，`dev` / `ino` 必须与校验时一致，读取期间 size / mtime 变化即拒绝——被哈希的字节就是被检查的字节。
+只接受完整 64 位十六进制，不接受缩写哈希。
+
+审批记录示例（`docs/relay/HANDOFF_….md.approval.json`）：
+
+```json
+{
+  "schema": "session-relay-approval/v2",
+  "relay_id": "relay-202612111327-5d9d8ae0",
+  "handoff": "docs/relay/HANDOFF_20261211_1322_5d9d8ae0.md",
+  "handoff_sha256": "<64 位十六进制>",
+  "relay_status": "CONTINUE",
+  "reviewer": "kimi-a/k3.1-pro",
+  "verdict": "READY",
+  "review_file": "docs/relay/HANDOFF_20261211_1322_5d9d8ae0_K3_REVIEW.md",
+  "review_sha256": "<64 位十六进制>",
+  "approved_at": "2026-12-11 13:28:00",
+  "approved_by": "session-5d9d8ae0"
+}
+```
+
+复核回执里要有一段机器可读的终审块（通常放在文件末尾）：
+
+````markdown
+```yaml
+verdict: READY
+p0: 0
+```
+````
 
 手贴的标记、被改动的 handoff、缺失或不匹配的审批记录都不会提权。审批记录里的 `reviewer`、`verdict`、`relay_id`
-会写进 `bootstrap_grant` 事件。
+会写进 `bootstrap_grant` 事件。门禁拒绝时注入一条 `[DSH-RELAY-GATE]` 通知（只显示 handoff 的 basename），
+列出原因与恢复路径，并记 `handoff_seen`（`meta.gate=deny`、`meta.code`）——**拒绝的是自动提权，不是执行**。
+
+> **从 0.2.x 升级**：旧审批只有 `handoff_sha256` / `reviewer` / `verdict`，没有回执绑定，现在会以
+> `approval-review-unbound` 拒绝自动提权。重新做一次复核、写入带 `review_file` 与 `review_sha256` 的审批即可恢复；
+> 也可以由用户在会话里手工授权。插件不会为了让旧审批通过而放宽校验。
+
+**门禁证明的是流程一致性，不是复核质量**：审批记录与回执由同一个封包会话写入，所以它提高的是「漏做或写得不一致」
+的成本，无法证明复核真的发生过。详见[安全与隐私](#安全与隐私)。
 
 ### 路由故障转移（`agent/request-error`）
 
@@ -408,11 +456,11 @@ curl -s -X POST -H 'content-type: application/json' -H "Origin: <gui-url>" \
 | `kind` | 含义 |
 | --- | --- |
 | `relay_due` | 注入了一条接力提醒（`origin: live` 或 `backfill`） |
-| `bootstrap_grant` | **仅实时**：handoff 与审批 sha256 校验通过并已授予完全访问 |
+| `bootstrap_grant` | **仅实时**：handoff、审批记录与复核回执按 sha256 完整绑定，并已授予完全访问 |
 | `bootstrap_seen` | **仅回填**：日志里出现了 bootstrap 提示词。日志无法证明提权发生过，所以只记「看到」 |
 | `failover` | 一次路由切换 |
 | `reviewer_pick` | `relay_reviewers pick` 成功一次 |
-| `handoff_seen` | 预留的类型，0.2.0 不产生 |
+| `handoff_seen` | **仅实时**：bootstrap 审批门禁拒绝自动提权（`meta.gate=deny`、`meta.code`、`meta.reasons` 计数）。不参与交接 KPI |
 
 ### 口径
 
@@ -451,7 +499,9 @@ sha256 只覆盖前 512 KB（超出时标为「部分哈希」）。同目录的
   不修改工作区里的任何文件；扫描交接文件与读取会话日志都是只读，不跟随符号链接。
 - **只存元数据**：事件只记录 cwd、时间、token 数、模型名、handoff 路径与 sha 等。不记录对话正文；
   形如 `apiKey`、`token`、`secret`、`password`、`credential` 的字段名会被丢弃，自由文本的值有长度上限。插件不读取凭据。
-- **提权有门槛**：只有 schedule 投递、且 handoff 与审批记录的 sha256 都对得上的 bootstrap 会话才会被授予完全访问。
+- **提权有门槛**：只有 schedule 投递、且 handoff、审批记录与复核回执按 sha256 完整绑定的 bootstrap 会话才会被授予完全访问。
+  路径做词法 + realpath 双重 containment 并拒绝符号链接，三类文件都有大小上限且读取时校验 size / mtime 不变。
+  **门禁拒绝的是自动提权，不是执行**：会话保持默认权限，只多一条说明原因的通知，台账记 `handoff_seen`。
 - **联网情况**：插件自身不发起网络请求。「探测」调用宿主的 `llm.listModels()` / `llm.listProviders()`，
   是否联网取决于对应 provider 的适配器；插件从不发起模型推理调用。
 - **对会话的影响**：达到硬线时插件会向当前 step 追加一条提醒消息，故障转移后追加一条后续消息。关闭 `enabled` 或卸载插件后不再有这两种消息。
@@ -464,6 +514,8 @@ sha256 只覆盖前 512 KB（超出时标为「部分哈希」）。同目录的
 - 路由链 A / B / C 与各自的档位是内置常量，不能通过面板修改。
 - 软线只用于 `relay_status` 的状态展示。
 - 故障转移只对已校验的 bootstrap 会话生效。
+- **0.2.x 的弱审批不再自动提权**：没有 `review_file` / `review_sha256` 的旧审批会以 `approval-review-unbound`
+  被拒绝。重新复核并写入带绑定的审批，或由用户手工授权；插件不会为了兼容旧数据而放宽校验。
 - 「累计交接」依赖工作区里有符合命名约定的 `HANDOFF_*.md`（及其审批记录），没有这些文件时为 0。
 - 历史回填只能还原日志里有的内容：旧日志里若没有插件注入的提醒，就没有历史的「接力触发」。
 - `enabled` 关闭期间不记录实时活动（回填仍可补上日志里的历史）。
@@ -479,7 +531,8 @@ sha256 只覆盖前 512 KB（超出时标为「部分哈希」）。同目录的
 - `round-robin` 复核方策略。
 - 非 loopback 部署下的鉴权与显式放行。
 - 可配置的路由链。
-- `handoff_seen` 事件、界面截图与亮暗主题细节的进一步打磨。
+- 可配置的复核 rubric 与 `relay_handoff_check` 工具（A2），语义复核仍由外部复核子代理负责。
+- `handoff_seen` 的界面呈现与筛选；界面截图与亮暗主题细节的进一步打磨。
 
 不会做（非目标）：替代项目脚本 `session_relay.py`、自动创建复核子代理、文件系统浏览器、多用户 / 远程鉴权、自更新。
 
@@ -511,7 +564,8 @@ npm test        # 只跑测试：node --test test/*.test.mjs
 | `test/config.test.mjs` | 默认值、逐字段与跨字段校验、合并、两种持久化模式的写入与拒绝路径 |
 | `test/workspaces.test.mjs` | 路径边界、项目标记任意深度、子代理排除、缓存失效 |
 | `test/guard.test.mjs` | 阈值上下、只注入一次、停用短路、紧急文案、软线不产生事件 |
-| `test/bootstrap.test.mjs` | sha 正常 / 篡改、缺审批、手贴标记、提权失败不记 `bootstrap_grant` |
+| `test/bootstrap.test.mjs` | 绑定提权与事件、多轮复核、篡改 / 伪造 sha / 审批不符 / 缺失 / 超大、回执负例、旧弱审批拒绝、handoff / 回执 / 审批的路径越界与 symlink、归档回退、deny 不抑制 `relay_due` |
+| `test/handoff-gate.test.mjs` | 终审块解析（多轮 / 末块优先 / 无 fence）、完整 sha 校验、unbound、字段级多原因 |
 | `test/failover.test.mjs` | A → B → C、次数上限、非路由错误不切换、`relay_route` 白名单 |
 | `test/stats.test.mjs` | 追加 / 轮转 / 裁剪、聚合与范围、`activeMs`、实时 + 强制回填不双计 |
 | `test/zstd-frames.test.mjs` | 单帧 / 多帧 / 截断尾帧 / 伪魔数 |
@@ -536,6 +590,7 @@ npm test        # 只跑测试：node --test test/*.test.mjs
 | `src/config.js` | 默认值、语义校验、schema、文件回退 |
 | `src/workspaces.js` | 工作区匹配与缓存 |
 | `src/protocol.js` | 注入消息的标记、解码与构造，内置路由链 |
+| `src/handoff-gate.js` | bootstrap 审批门禁：路径三重校验、有界读取、回执绑定 |
 | `src/stats.js` | 事件台账、会话索引、聚合 |
 | `src/backfill.js` | 会话日志扫描与解析 |
 | `src/zstd-frames.js` | 多帧 zstd 解压 |

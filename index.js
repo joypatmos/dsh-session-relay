@@ -11,9 +11,11 @@
  *    is unavailable the plugin falls back to `$DSH_HOME/session-relay/
  *    config.json`; `/state.persistence` reports which mode is active and why.
  * 2. Guard. `agent/pre-step` records session activity, grants full access to
- *    a bootstrap session whose handoff + approval verify by sha256, and folds
- *    one relay notice into the step when the context pressure reaches the
- *    hard line. `agent/request-error` performs the bounded A → B → C failover.
+ *    a bootstrap session whose handoff, approval record and reviewer receipt
+ *    bind by sha256, and folds one relay notice into the step when the context
+ *    pressure reaches the hard line. A gate denial adds a separate notice and
+ *    still records why. `agent/request-error` performs the bounded A → B → C
+ *    failover.
  * 3. Tools: `relay_status`, `relay_route`, `relay_stats`, `relay_reviewers`.
  * 4. HTTP API under `/api/dsh-session-relay` (same-origin guarded) for the
  *    web client, plus the backfill and handoff scans behind the statistics.
@@ -24,34 +26,33 @@
  * Only Node built-ins and ./src/*.js are imported.
  */
 
-import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { Backfill } from './src/backfill.js'
 import {
   CONFIG_VERSION, ConfigError, FileConfigStore, buildConfigSchema, dataDirOf, defaultConfig, isVolatileRef,
   sanitizeConfig, unwrapVolatile, validateAndMerge,
 } from './src/config.js'
+import { evaluateBootstrap } from './src/handoff-gate.js'
 import { SCAN_CACHE_MS, handoffRoots, scanHandoffs } from './src/handoffs.js'
 import { HttpError, PREFIX, createRouter, sanitizeMessage } from './src/http.js'
 import {
-  ROUTES, alreadyInjected, bootstrapInfo, bootstrapMessageOf, buildFailoverMessage, buildRelayDueMessage,
-  isRouteFailure, surfaceMessages, scheduledPrompt, textOf,
+  ROUTES, alreadyInjected, bootstrapMessageOf, buildFailoverMessage, buildHandoffGateMessage,
+  buildRelayDueMessage, isRouteFailure, surfaceMessages, scheduledPrompt, textOf,
 } from './src/protocol.js'
 import { ReviewerDirectory } from './src/reviewers.js'
 import { SESSIONS_LIMIT, StatsStore, rangeStart } from './src/stats.js'
-import { WorkspaceMatcher, createdAtOf, isSubagentHeader, pathWithin } from './src/workspaces.js'
+import { WorkspaceMatcher, createdAtOf, isSubagentHeader } from './src/workspaces.js'
 
 export const name = 'session-relay'
 export const inject = ['tools', 'tokenMeter', 'llm']
 /** Keep in sync with package.json (the packaging test asserts it). */
-export const version = '0.2.1'
+export const version = '0.3.0'
 export const REPOSITORY_URL = 'https://github.com/joypatmos/dsh-session-relay'
 export const START_DELAY_MS = 30_000
-/** A handoff larger than this is not hashed for bootstrap verification. */
-const VERIFY_MAX_BYTES = 5 * 1024 * 1024
 
 // ---------------------------------------------------------------------------
 // Native schema (optional peer)
@@ -158,43 +159,26 @@ const EMPTY_PARAMETERS = { type: 'object', additionalProperties: false, properti
 const OPEN_OUTPUT = { type: 'object', additionalProperties: true }
 
 /**
- * Verify a bootstrap prompt against the handoff file and its approval record.
- * The handoff path must stay inside the workspace (or the cwd), the approval
- * must name the prompt's sha256, and the file must hash to it.
+ * Verify a bootstrap prompt against the handoff file, its approval record and
+ * the reviewer receipt it binds. The actual checks live in `src/handoff-gate.js`;
+ * this wrapper keeps the public shape used by the guard and the tests:
+ * the verified proof, or null (no bootstrap marker, or any gate denial).
+ *
+ * The public proof stays `{ handoff, sha, reviewer, verdict, relayId }`: the
+ * receipt binding is internal to the gate and is not part of this shape.
  *
  * @returns {{ handoff: string, sha: string, reviewer: string|null, verdict: string|null, relayId: string|null }|null}
  */
 export function verifyBootstrap({ root, cwd, prompt, approvalSuffix = '.approval.json' }) {
-  const info = bootstrapInfo(prompt)
-  if (info === null) return null
-  const bases = []
-  for (const base of [root, cwd]) {
-    if (typeof base === 'string' && base !== '' && !bases.includes(base)) bases.push(base)
+  const result = evaluateBootstrap({ root, cwd, prompt, approvalSuffix })
+  if (result.status !== 'grant') return null
+  return {
+    handoff: result.proof.handoff,
+    sha: result.proof.sha,
+    reviewer: result.proof.reviewer,
+    verdict: result.proof.verdict,
+    relayId: result.proof.relayId,
   }
-  for (const base of bases) {
-    try {
-      const handoff = resolve(base, info.handoff)
-      if (!pathWithin(base, handoff) || !existsSync(handoff)) continue
-      const approvalPath = `${handoff}${approvalSuffix}`
-      if (!existsSync(approvalPath)) continue
-      const approval = JSON.parse(readFileSync(approvalPath, 'utf8'))
-      if (approval?.handoff_sha256 !== info.sha) continue
-      const bytes = readFileSync(handoff)
-      if (bytes.length > VERIFY_MAX_BYTES) continue
-      const actual = createHash('sha256').update(bytes).digest('hex')
-      if (actual !== info.sha) continue
-      return {
-        handoff: info.handoff,
-        sha: actual,
-        reviewer: typeof approval.reviewer === 'string' ? approval.reviewer : null,
-        verdict: typeof approval.verdict === 'string' ? approval.verdict : null,
-        relayId: typeof approval.relay_id === 'string' ? approval.relay_id : null,
-      }
-    } catch {
-      /* try the next base */
-    }
-  }
-  return null
 }
 
 // ---------------------------------------------------------------------------
@@ -625,61 +609,89 @@ export function mount(ctx, config, options = {}) {
         firstSeen: createdAtOf(header),
       })
 
+      /** Messages folded into this step after the entering batch. */
+      const folded = []
+
       if (cfg.autoFullAccess && payload.turn === 1 && payload.step === 1) {
         const bootstrap = bootstrapMessageOf(decision.messages, cfg.policy.bootstrapMarker)
-        const proof = bootstrap === undefined ? null : verifyBootstrap({ root: workspace.root, cwd, prompt: bootstrap.prompt, approvalSuffix: cfg.policy.approvalSuffix })
-        // Only a verified scheduled bootstrap escalates; a pasted marker does not.
-        if (proof !== null && grantFullAccess(ctx, agent)) {
-          verifiedBootstrapSessions.add(sessionId)
-          stats.append({
-            kind: 'bootstrap_grant',
-            key: `bootstrap_grant#${sessionId}`,
-            origin: 'live',
-            sessionId,
+        if (bootstrap !== undefined) {
+          const evaluation = evaluateBootstrap({
+            root: workspace.root,
             cwd,
-            workspaceId: workspace.workspaceId,
-            handoff: proof.handoff,
-            sha256: proof.sha,
-            reviewer: proof.reviewer ?? undefined,
-            verdict: proof.verdict ?? undefined,
-            relayId: proof.relayId ?? undefined,
+            prompt: bootstrap.prompt,
+            approvalSuffix: cfg.policy.approvalSuffix,
           })
+          // Only a verified scheduled bootstrap escalates; a pasted marker does not.
+          if (evaluation.status === 'grant' && grantFullAccess(ctx, agent)) {
+            verifiedBootstrapSessions.add(sessionId)
+            stats.append({
+              kind: 'bootstrap_grant',
+              key: `bootstrap_grant#${sessionId}`,
+              origin: 'live',
+              sessionId,
+              cwd,
+              workspaceId: workspace.workspaceId,
+              handoff: evaluation.proof.handoff,
+              sha256: evaluation.proof.sha,
+              reviewer: evaluation.proof.reviewer ?? undefined,
+              verdict: evaluation.proof.verdict ?? undefined,
+              relayId: evaluation.proof.relayId ?? undefined,
+            })
+          } else if (evaluation.status === 'deny') {
+            // A denied auto-grant is not a denied execution: the session keeps
+            // its default preset, the ledger records why, and the notice uses
+            // its own source kind so it cannot suppress a later relay_due.
+            const code = evaluation.reasons[0]?.code ?? 'denied'
+            stats.append({
+              kind: 'handoff_seen',
+              key: `handoff_gate#${bootstrap.message?.id ?? sessionId}`,
+              origin: 'live',
+              sessionId,
+              cwd,
+              workspaceId: workspace.workspaceId,
+              handoff: evaluation.handoff,
+              sha256: evaluation.sha,
+              meta: { gate: 'deny', code, reasons: evaluation.reasons.length },
+            })
+            folded.push(buildHandoffGateMessage({ handoff: evaluation.handoff, sha: evaluation.sha, reasons: evaluation.reasons }))
+          }
         }
       }
 
-      if (!cfg.injectOnThreshold || alreadyInjected(agent)) return decision
-      if (pressure === null || pressure < cfg.thresholdTokens) return decision
-
-      let chain = []
-      try {
-        const pick = await reviewerDirectory.pick(cfg.reviewers)
-        chain = reviewerDirectory.chainLines(cfg.reviewers, pick.candidates ?? reviewerDirectory.describe(cfg.reviewers, null))
-      } catch (error) {
-        safeWarn(ctx, 'session-relay: reviewer lookup failed', error)
-        chain = reviewerDirectory.chainLines(cfg.reviewers, reviewerDirectory.describe(cfg.reviewers, null))
+      if (cfg.injectOnThreshold && !alreadyInjected(agent) && pressure !== null && pressure >= cfg.thresholdTokens) {
+        let chain = []
+        try {
+          const pick = await reviewerDirectory.pick(cfg.reviewers)
+          chain = reviewerDirectory.chainLines(cfg.reviewers, pick.candidates ?? reviewerDirectory.describe(cfg.reviewers, null))
+        } catch (error) {
+          safeWarn(ctx, 'session-relay: reviewer lookup failed', error)
+          chain = reviewerDirectory.chainLines(cfg.reviewers, reviewerDirectory.describe(cfg.reviewers, null))
+        }
+        const message = buildRelayDueMessage({
+          pressure,
+          thresholds: { soft: cfg.softThresholdTokens, hard: cfg.thresholdTokens, emergency: cfg.emergencyThresholdTokens },
+          policyPath: cfg.policy.policyPath,
+          reviewerLines: chain,
+          emergency: pressure >= cfg.emergencyThresholdTokens,
+          relayTool: existsSync(join(workspace.root, 'tools', 'session_relay.py')),
+        })
+        stats.append({
+          kind: 'relay_due',
+          key: `relay_due#${message.id}`,
+          origin: 'live',
+          sessionId,
+          cwd,
+          workspaceId: workspace.workspaceId,
+          pressureTokens: pressure,
+          thresholdTokens: cfg.thresholdTokens,
+          soft: cfg.softThresholdTokens,
+          emergency: cfg.emergencyThresholdTokens,
+          ...modelOf(agent),
+        })
+        folded.push(message)
       }
-      const message = buildRelayDueMessage({
-        pressure,
-        thresholds: { soft: cfg.softThresholdTokens, hard: cfg.thresholdTokens, emergency: cfg.emergencyThresholdTokens },
-        policyPath: cfg.policy.policyPath,
-        reviewerLines: chain,
-        emergency: pressure >= cfg.emergencyThresholdTokens,
-        relayTool: existsSync(join(workspace.root, 'tools', 'session_relay.py')),
-      })
-      stats.append({
-        kind: 'relay_due',
-        key: `relay_due#${message.id}`,
-        origin: 'live',
-        sessionId,
-        cwd,
-        workspaceId: workspace.workspaceId,
-        pressureTokens: pressure,
-        thresholdTokens: cfg.thresholdTokens,
-        soft: cfg.softThresholdTokens,
-        emergency: cfg.emergencyThresholdTokens,
-        ...modelOf(agent),
-      })
-      return { ...decision, messages: [...decision.messages, message] }
+
+      return folded.length === 0 ? decision : { ...decision, messages: [...decision.messages, ...folded] }
     } catch (error) {
       safeWarn(ctx, 'session-relay: pre-step guard failed', error)
       return decision

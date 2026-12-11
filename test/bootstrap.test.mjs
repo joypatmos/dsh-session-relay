@@ -1,29 +1,31 @@
 /**
- * Bootstrap escalation of the `agent/pre-step` guard: full access is granted
- * only to a *scheduled* bootstrap whose handoff and approval record verify by
- * sha256, only at turn 1 / step 1, and a failed grant leaves no trace in the
- * ledger.
+ * Bootstrap escalation and the approval gate of `agent/pre-step`: full access
+ * is granted only to a *scheduled* bootstrap whose handoff, approval record and
+ * reviewer receipt bind by sha256. A gate denial records a `handoff_seen` row,
+ * folds an explanatory notice into the step, and never arms the failover.
  */
 
 import assert from 'node:assert/strict'
-import { mkdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
 
 import { verifyBootstrap } from '../index.js'
+import { evaluateBootstrap } from '../src/handoff-gate.js'
 import {
-  bootstrapText, demoConfig, makeAgent, makeCtx, message, mountPlugin, preStep, prepareProject,
-  requestError, scheduleMessage, sha256, tempHome, writeApproval,
+  boundApproval, bootstrapText, demoConfig, makeAgent, makeCtx, message, mountPlugin, preStep, prepareProject,
+  requestError, scheduleMessage, sha256, tempHome, writeApproval, writeReviewFile,
 } from './helpers.mjs'
 
 const HANDOFF = 'docs/relay/HANDOFF.md'
+const REVIEW = 'docs/relay/HANDOFF_K3_REVIEW.md'
 
 /** A fictional relay project and a plugin whose `path` workspace is its root. */
-function setup({ approve = true, record, ctxOptions = {}, config } = {}) {
+function setup({ approve = true, bound = true, record, ctxOptions = {}, config } = {}) {
   const home = tempHome('bootstrap')
   const root = join(home, 'project')
   mkdirSync(root, { recursive: true })
-  const digest = prepareProject(root, { approve })
+  const digest = prepareProject(root, { approve, bound })
   if (record !== undefined) writeApproval(root, HANDOFF, record)
   const made = makeCtx(ctxOptions)
   const plugin = mountPlugin(made.ctx, demoConfig(root, config), { home })
@@ -41,21 +43,38 @@ function setup({ approve = true, record, ctxOptions = {}, config } = {}) {
 }
 
 const grants = plugin => plugin.stats.recent({ limit: 100, kind: 'bootstrap_grant' })
+const gateEvents = plugin => plugin.stats.recent({ limit: 100, kind: 'handoff_seen' })
+const noticeOf = decision => decision.messages.find(item => item.source?.kind === 'session-relay-gate')
 
-test('a verified scheduled bootstrap at turn 1 / step 1 grants full access and records bootstrap_grant', async () => {
-  const record = { handoff_sha256: '', reviewer: 'kimi-b/k3.1-pro', verdict: 'READY', relay_id: 'relay-fixture-0001', approved_at: '2026-12-10 08:10:03' }
-  const { root, digest, made, plugin, delivery, agent } = setup({ record })
-  writeApproval(root, HANDOFF, { ...record, handoff_sha256: digest })
-  const own = agent({ id: 'session-fixture-bootstrap' })
-  const scheduled = delivery()
-  const decision = await preStep(made, { agent: own, messages: [scheduled] })
+/** Assert an auto-grant denial with the expected ledger code. */
+async function assertDenied(run, prompt, code) {
+  const own = run.agent({ id: `session-fixture-denied-${code}` })
+  const decision = await preStep(run.made, { agent: own, messages: [run.delivery(prompt)] })
+  assert.equal(run.made.calls.fullAccess, 0, `${code}: no auto-grant`)
+  assert.deepEqual(grants(run.plugin), [], `${code}: no bootstrap_grant`)
+  const notice = noticeOf(decision)
+  assert.ok(notice, `${code}: a gate notice is folded in`)
+  assert.equal(notice.source.kind, 'session-relay-gate')
+  assert.equal(notice.role, 'user')
+  const events = gateEvents(run.plugin)
+  assert.equal(events.length, 1, `${code}: one handoff_seen row`)
+  assert.equal(events[0].meta.gate, 'deny')
+  assert.equal(events[0].meta.code, code, `${code}: the ledger names the reason`)
+  return { decision, notice, event: events[0], agent: own }
+}
+
+test('a bound scheduled bootstrap at turn 1 / step 1 grants full access and records bootstrap_grant', async () => {
+  const run = setup()
+  const own = run.agent({ id: 'session-fixture-bootstrap' })
+  const scheduled = run.delivery()
+  const decision = await preStep(run.made, { agent: own, messages: [scheduled] })
   assert.equal(decision.messages.length, 1, 'the scheduled delivery is preserved and nothing else is folded in')
   assert.equal(decision.messages[0], scheduled)
-  assert.equal(made.calls.fullAccess, 1, 'the preset was switched exactly once')
-  assert.deepEqual(made.calls.selects, ['danger-full-access'])
-  assert.equal(made.calls.preset, 'danger-full-access')
+  assert.equal(run.made.calls.fullAccess, 1, 'the preset was switched exactly once')
+  assert.deepEqual(run.made.calls.selects, ['danger-full-access'])
+  assert.equal(run.made.calls.preset, 'danger-full-access')
 
-  const events = grants(plugin)
+  const events = grants(run.plugin)
   assert.equal(events.length, 1)
   assert.deepEqual(
     events[0],
@@ -67,87 +86,246 @@ test('a verified scheduled bootstrap at turn 1 / step 1 grants full access and r
       key: 'bootstrap_grant#session-fixture-bootstrap',
       origin: 'live',
       sessionId: 'session-fixture-bootstrap',
-      cwd: root,
+      cwd: run.root,
       workspaceId: 'demo',
       handoff: HANDOFF,
-      sha256: digest,
-      reviewer: 'kimi-b/k3.1-pro',
+      sha256: run.digest,
+      reviewer: 'kimi-a/k3.1-pro',
       verdict: 'READY',
       relayId: 'relay-fixture-0001',
     },
   )
-  assert.equal(plugin.stats.session('session-fixture-bootstrap').bootstrap, 'granted')
-  const [row] = plugin.stats.aggregate({ range: 'all' }).sessions
+  assert.equal(run.plugin.stats.session('session-fixture-bootstrap').bootstrap, 'granted')
+  const [row] = run.plugin.stats.aggregate({ range: 'all' }).sessions
   assert.equal(row.bootstrap, true)
   assert.equal(row.bootstrapKind, 'granted')
-  const status = await made.tools.get('relay_status').execute({}, { agent: own })
+  const status = await run.made.tools.get('relay_status').execute({}, { agent: own })
   assert.equal(status.bootstrapSession, true)
   assert.equal(status.permissionPreset, 'danger-full-access')
 })
 
-test('a tampered handoff never escalates', async () => {
+test('the final review round wins: early NEEDS_FIX then a final READY still grants', async () => {
+  const run = setup()
+  writeApproval(run.root, HANDOFF, boundApproval(run.root, HANDOFF, {
+    handoffSha: run.digest,
+    rounds: [{ verdict: 'NEEDS_FIX', p0: 1 }, { verdict: 'READY', p0: 0 }],
+  }))
+  await preStep(run.made, { agent: run.agent(), messages: [run.delivery()] })
+  assert.equal(run.made.calls.fullAccess, 1)
+  assert.equal(grants(run.plugin).length, 1)
+})
+
+test('a tampered handoff, a forged prompt sha or a mismatched approval never escalates', async () => {
   // The document changed after it was approved.
   const tampered = setup()
   writeFileSync(join(tampered.root, HANDOFF), '# handoff (fixture)\n\nrelay_status: COMPLETE\n')
-  await preStep(tampered.made, { agent: tampered.agent(), messages: [tampered.delivery()] })
-  assert.equal(tampered.made.calls.fullAccess, 0)
-  assert.deepEqual(grants(tampered.plugin), [])
+  await assertDenied(tampered, undefined, 'handoff-sha-mismatch')
 
   // The prompt names a sha that is not the document's.
   const wrong = setup()
-  const forged = wrong.delivery(bootstrapText('0'.repeat(64)))
-  await preStep(wrong.made, { agent: wrong.agent(), messages: [forged] })
-  assert.equal(wrong.made.calls.fullAccess, 0)
-  assert.deepEqual(grants(wrong.plugin), [])
-  // The approval record names another sha than the prompt.
+  await assertDenied(wrong, bootstrapText('0'.repeat(64)), 'handoff-sha-mismatch')
+
+  // The approval record names another sha than the document.
   const other = setup()
-  writeApproval(other.root, HANDOFF, { handoff_sha256: '1'.repeat(64), reviewer: 'kimi-a/k3.1-pro', verdict: 'READY' })
-  await preStep(other.made, { agent: other.agent(), messages: [other.delivery()] })
-  assert.equal(other.made.calls.fullAccess, 0)
+  writeApproval(other.root, HANDOFF, boundApproval(other.root, HANDOFF, { handoffSha: '1'.repeat(64) }))
+  await assertDenied(other, undefined, 'approval-handoff-sha-mismatch')
+
   // The handoff named in the prompt does not exist.
   const missing = setup()
-  await preStep(missing.made, { agent: missing.agent(), messages: [missing.delivery(bootstrapText(missing.digest, 'docs/relay/HANDOFF_MISSING.md'))] })
-  assert.equal(missing.made.calls.fullAccess, 0)
-  assert.deepEqual(grants(missing.plugin), [])
+  await assertDenied(missing, bootstrapText(missing.digest, 'docs/relay/HANDOFF_MISSING.md'), 'handoff-missing')
 })
 
-test('a missing or unusable approval record never escalates', async () => {
+test('a missing, broken or oversized approval/handoff never escalates', async () => {
   const absent = setup({ approve: false })
-  await preStep(absent.made, { agent: absent.agent(), messages: [absent.delivery()] })
-  assert.equal(absent.made.calls.fullAccess, 0, 'no approval file: no grant')
-  assert.deepEqual(grants(absent.plugin), [])
+  await assertDenied(absent, undefined, 'approval-missing')
 
   const broken = setup()
   writeFileSync(join(broken.root, `${HANDOFF}.approval.json`), '{ not json')
-  await preStep(broken.made, { agent: broken.agent(), messages: [broken.delivery()] })
-  assert.equal(broken.made.calls.fullAccess, 0)
+  await assertDenied(broken, undefined, 'approval-unreadable')
+
   const array = setup()
   writeFileSync(join(array.root, `${HANDOFF}.approval.json`), '[]')
-  await preStep(array.made, { agent: array.agent(), messages: [array.delivery()] })
-  assert.equal(array.made.calls.fullAccess, 0)
+  await assertDenied(array, undefined, 'approval-unreadable')
 
-  // A handoff too large to hash is not trusted either.
+  // A handoff too large to hash is rejected before its bytes are read.
   const huge = setup()
   const bytes = Buffer.alloc(5 * 1024 * 1024 + 1, 0x23)
   writeFileSync(join(huge.root, HANDOFF), bytes)
-  writeApproval(huge.root, HANDOFF, { handoff_sha256: sha256(bytes), reviewer: 'kimi-a/k3.1-pro', verdict: 'READY' })
-  await preStep(huge.made, { agent: huge.agent(), messages: [huge.delivery(bootstrapText(sha256(bytes)))] })
-  assert.equal(huge.made.calls.fullAccess, 0)
-  assert.deepEqual(grants(huge.plugin), [])
+  writeApproval(huge.root, HANDOFF, boundApproval(huge.root, HANDOFF, { handoffSha: sha256(bytes) }))
+  await assertDenied(huge, bootstrapText(sha256(bytes)), 'handoff-too-large')
 })
 
-test('a manually pasted marker never escalates', async () => {
+test('the approval gate checks the receipt it binds, not only the approval self-report', async () => {
+  const verdict = setup()
+  writeApproval(verdict.root, HANDOFF, boundApproval(verdict.root, HANDOFF, { handoffSha: verdict.digest, verdict: 'NEEDS_FIX', reviewVerdict: 'NEEDS_FIX', p0: 1 }))
+  await assertDenied(verdict, undefined, 'approval-verdict-not-ready')
+
+  const receiptNotReady = setup()
+  writeApproval(receiptNotReady.root, HANDOFF, boundApproval(receiptNotReady.root, HANDOFF, { handoffSha: receiptNotReady.digest, reviewVerdict: 'NEEDS_FIX', p0: 1 }))
+  await assertDenied(receiptNotReady, undefined, 'review-verdict-not-ready')
+
+  const p0 = setup()
+  writeApproval(p0.root, HANDOFF, boundApproval(p0.root, HANDOFF, { handoffSha: p0.digest, p0: 1 }))
+  await assertDenied(p0, undefined, 'review-p0-not-zero')
+
+  const noBlock = setup()
+  const noBlockText = `# review (fixture)\n\n- 被审 handoff sha256：\`${noBlock.digest}\`\n\nREADY, no machine block.\n`
+  writeFileSync(join(noBlock.root, REVIEW), noBlockText)
+  writeApproval(noBlock.root, HANDOFF, boundApproval(noBlock.root, HANDOFF, {
+    handoffSha: noBlock.digest, reviewFile: REVIEW, reviewSha256: sha256(noBlockText),
+  }))
+  await assertDenied(noBlock, undefined, 'review-verdict-block-missing')
+
+  const noHandoffSha = setup()
+  const reviewText = `# review (fixture)\n\n\`\`\`yaml\nverdict: READY\np0: 0\n\`\`\`\n`
+  writeFileSync(join(noHandoffSha.root, REVIEW), reviewText)
+  writeApproval(noHandoffSha.root, HANDOFF, boundApproval(noHandoffSha.root, HANDOFF, {
+    handoffSha: noHandoffSha.digest, reviewFile: REVIEW, reviewSha256: sha256(reviewText),
+  }))
+  await assertDenied(noHandoffSha, undefined, 'review-handoff-sha-missing')
+
+  const shaMismatch = setup()
+  writeApproval(shaMismatch.root, HANDOFF, boundApproval(shaMismatch.root, HANDOFF, {
+    handoffSha: shaMismatch.digest, reviewFile: REVIEW, reviewSha256: '2'.repeat(64),
+  }))
+  await assertDenied(shaMismatch, undefined, 'review-sha-mismatch')
+
+  const abbreviated = setup()
+  writeApproval(abbreviated.root, HANDOFF, boundApproval(abbreviated.root, HANDOFF, {
+    handoffSha: abbreviated.digest, reviewFile: REVIEW, reviewSha256: '2'.repeat(32),
+  }))
+  await assertDenied(abbreviated, undefined, 'approval-review-sha-invalid')
+
+  const unsupported = setup()
+  writeApproval(unsupported.root, HANDOFF, boundApproval(unsupported.root, HANDOFF, { handoffSha: unsupported.digest, schema: 'session-relay-approval/v9' }))
+  await assertDenied(unsupported, undefined, 'approval-schema-unsupported')
+})
+
+test('a legacy unbound approval (0.2.x format) is refused with a recovery hint', async () => {
+  const run = setup({ bound: false })
+  const { notice } = await assertDenied(run, undefined, 'approval-review-unbound')
+  assert.match(notice.content[0].text, /重新复核/)
+  assert.match(notice.content[0].text, /review_sha256/)
+})
+
+test('path safety: absolute escapes, `..`, and symbolic links never grant', async () => {
+  const outside = setup()
+  const away = join(outside.home, 'outside')
+  mkdirSync(join(away, 'docs'), { recursive: true })
+  const document = '# handoff outside the workspace (fixture)\n'
+  writeFileSync(join(away, 'docs', 'HANDOFF.md'), document)
+  const absolute = join(away, 'docs', 'HANDOFF.md')
+  await assertDenied(outside, bootstrapText(sha256(document), absolute), 'handoff-outside-root')
+  assert.equal(noticeOf((await preStep(outside.made, { agent: outside.agent({ id: 'session-fixture-absolute-2' }), messages: [outside.delivery(bootstrapText(sha256(document), absolute))] })) ).content[0].text.includes(away), false, 'the notice never echoes the absolute path')
+
+  const climb = setup()
+  await assertDenied(climb, bootstrapText(climb.digest, join('..', 'outside', 'docs', 'HANDOFF.md')), 'handoff-outside-root')
+
+  // A symlinked handoff that points out of the workspace.
+  const linkedHandoff = setup()
+  const secret = join(linkedHandoff.home, 'secret.md')
+  writeFileSync(secret, '# secret (fixture)\n')
+  unlinkSync(join(linkedHandoff.root, HANDOFF))
+  symlinkSync(secret, join(linkedHandoff.root, HANDOFF))
+  await assertDenied(linkedHandoff, bootstrapText(sha256('# secret (fixture)\n')), 'handoff-outside-root')
+
+  // A symlinked receipt.
+  const linkedReview = setup()
+  const reviewTarget = join(linkedReview.home, 'review.md')
+  writeFileSync(reviewTarget, '# review (fixture)\n')
+  symlinkSync(reviewTarget, join(linkedReview.root, 'docs/relay/LINKED_REVIEW.md'))
+  writeApproval(linkedReview.root, HANDOFF, boundApproval(linkedReview.root, HANDOFF, {
+    handoffSha: linkedReview.digest, reviewFile: 'docs/relay/LINKED_REVIEW.md', reviewSha256: sha256('# review (fixture)\n'),
+  }))
+  await assertDenied(linkedReview, undefined, 'review-outside-root')
+
+  // A receipt path that climbs out of the workspace.
+  const climbReview = setup()
+  writeApproval(climbReview.root, HANDOFF, boundApproval(climbReview.root, HANDOFF, {
+    handoffSha: climbReview.digest, reviewFile: join('..', 'outside', 'review.md'), reviewSha256: '3'.repeat(64),
+  }))
+  await assertDenied(climbReview, undefined, 'review-outside-root')
+
+  // A symlinked approval record.
+  const linkedApproval = setup()
+  const approvalTarget = join(linkedApproval.home, 'approval.json')
+  writeFileSync(approvalTarget, JSON.stringify(boundApproval(linkedApproval.root, HANDOFF, { handoffSha: linkedApproval.digest })))
+  unlinkSync(join(linkedApproval.root, `${HANDOFF}.approval.json`))
+  symlinkSync(approvalTarget, join(linkedApproval.root, `${HANDOFF}.approval.json`))
+  await assertDenied(linkedApproval, undefined, 'approval-outside-root')
+})
+
+test('the approval and the receipt have their own size caps', async () => {
+  const bigApproval = setup()
+  writeFileSync(join(bigApproval.root, `${HANDOFF}.approval.json`), `{"pad":"${'x'.repeat(256 * 1024)}"}`)
+  await assertDenied(bigApproval, undefined, 'approval-too-large')
+
+  const bigReview = setup()
+  const reviewText = `# review (fixture)\n\n- 被审 handoff sha256：\`${bigReview.digest}\`\n\n\`\`\`yaml\nverdict: READY\np0: 0\n\`\`\`\n\n${'x'.repeat(512 * 1024)}`
+  writeFileSync(join(bigReview.root, REVIEW), reviewText)
+  writeApproval(bigReview.root, HANDOFF, boundApproval(bigReview.root, HANDOFF, {
+    handoffSha: bigReview.digest, reviewFile: REVIEW, reviewSha256: sha256(reviewText),
+  }))
+  await assertDenied(bigReview, undefined, 'review-too-large')
+})
+
+test('a symbolic link is refused even when it points inside the workspace', async () => {
+  const linked = setup()
+  const target = 'docs/relay/HANDOFF_REAL.md'
+  writeFileSync(join(linked.root, target), readFileSync(join(linked.root, HANDOFF)))
+  unlinkSync(join(linked.root, HANDOFF))
+  symlinkSync(join(linked.root, target), join(linked.root, HANDOFF))
+  await assertDenied(linked, bootstrapText(linked.digest), 'handoff-symlink')
+
+  const linkedReview = setup()
+  const reviewText = `# review (fixture)\n\n- 被审 handoff sha256：\`${linkedReview.digest}\`\n\n\`\`\`yaml\nverdict: READY\np0: 0\n\`\`\`\n`
+  const reviewTarget = 'docs/relay/REAL_REVIEW.md'
+  writeFileSync(join(linkedReview.root, reviewTarget), reviewText)
+  unlinkSync(join(linkedReview.root, REVIEW))
+  symlinkSync(join(linkedReview.root, reviewTarget), join(linkedReview.root, REVIEW))
+  writeApproval(linkedReview.root, HANDOFF, boundApproval(linkedReview.root, HANDOFF, {
+    handoffSha: linkedReview.digest, reviewFile: REVIEW, reviewSha256: sha256(reviewText),
+  }))
+  await assertDenied(linkedReview, undefined, 'review-symlink')
+})
+
+test('the receipt may sit beside a moved handoff (archive fallback)', async () => {
+  const run = setup()
+  const archived = 'docs/relay/archive/HANDOFF.md'
+  const archivedReview = 'docs/relay/archive/HANDOFF_REVIEW.md'
+  const text = '# archived handoff (fixture)\n'
+  const digest = sha256(text)
+  mkdirSync(join(run.root, 'docs/relay/archive'), { recursive: true })
+  writeFileSync(join(run.root, archived), text)
+  const review = writeReviewFile(run.root, archived, { handoffSha: digest, name: archivedReview })
+  writeApproval(run.root, archived, boundApproval(run.root, archived, {
+    handoffSha: digest, reviewFile: 'docs/relay/HANDOFF_REVIEW.md', reviewSha256: review.sha256,
+  }))
+  await preStep(run.made, { agent: run.agent({ id: 'session-fixture-archive' }), messages: [run.delivery(bootstrapText(digest, archived))] })
+  assert.equal(run.made.calls.fullAccess, 1, 'the receipt is found beside the moved handoff')
+})
+
+test('abbreviated handoff hashes are refused: only the full sha256 binds', async () => {
+  const run = setup()
+  writeApproval(run.root, HANDOFF, boundApproval(run.root, HANDOFF, { handoffSha: run.digest.slice(0, 16) }))
+  await assertDenied(run, undefined, 'approval-handoff-sha-invalid')
+})
+
+test('a manually pasted marker, another source kind or a marker-less schedule never escalates', async () => {
   const pasted = setup()
-  await preStep(pasted.made, { agent: pasted.agent(), messages: [message(pasted.prompt, 'user')] })
+  const decision = await preStep(pasted.made, { agent: pasted.agent(), messages: [message(pasted.prompt, 'user')] })
   assert.equal(pasted.made.calls.fullAccess, 0, 'the marker text is not proof, whoever sends it')
-  // Any other source kind is refused as well.
+  assert.equal(noticeOf(decision), undefined, 'a non-scheduled marker is not even evaluated')
+  assert.deepEqual(gateEvents(pasted.plugin), [])
+
   const injected = setup()
   await preStep(injected.made, { agent: injected.agent(), messages: [message(injected.prompt, 'session-relay')] })
   assert.equal(injected.made.calls.fullAccess, 0)
-  // A scheduled delivery without the marker is an ordinary reminder.
+
   const reminder = setup()
-  await preStep(reminder.made, { agent: reminder.agent(), messages: [scheduleMessage('standup in five minutes')] })
+  const plain = await preStep(reminder.made, { agent: reminder.agent(), messages: [scheduleMessage('standup in five minutes')] })
   assert.equal(reminder.made.calls.fullAccess, 0)
+  assert.equal(noticeOf(plain), undefined)
   assert.deepEqual(grants(reminder.plugin), [])
 })
 
@@ -157,14 +335,15 @@ test('only the first step of the first turn is checked, and only with autoFullAc
     await preStep(made, { agent: agent(), messages: [delivery()], turn, step })
     assert.equal(made.calls.fullAccess, 0, `turn ${turn} / step ${step}`)
     assert.deepEqual(grants(plugin), [])
+    assert.deepEqual(gateEvents(plugin), [])
   }
   const off = setup({ config: { autoFullAccess: false } })
   await preStep(off.made, { agent: off.agent(), messages: [off.delivery()] })
   assert.equal(off.made.calls.fullAccess, 0)
-  assert.deepEqual(grants(off.plugin), [])
+  assert.deepEqual(gateEvents(off.plugin), [])
 })
 
-test('a failed grant writes no bootstrap_grant and does not arm the failover', async () => {
+test('a failed grant writes nothing and does not arm the failover', async () => {
   const refused = setup({ ctxOptions: { grantFails: true } })
   const own = refused.agent()
   const decision = await preStep(refused.made, { agent: own, messages: [refused.delivery()] })
@@ -172,29 +351,13 @@ test('a failed grant writes no bootstrap_grant and does not arm the failover', a
   assert.equal(refused.made.calls.fullAccess, 0)
   assert.deepEqual(refused.made.calls.selects, [])
   assert.deepEqual(grants(refused.plugin), [], 'no grant happened, so nothing is recorded')
+  assert.deepEqual(gateEvents(refused.plugin), [], 'the gate passed; the permission service failed')
   assert.equal(refused.plugin.stats.session(own.session.id).bootstrap, null)
   // Without the permission-presets service the outcome is the same.
   const noService = setup()
   noService.made.ctx.get = () => undefined
   await preStep(noService.made, { agent: noService.agent(), messages: [noService.delivery()] })
   assert.deepEqual(grants(noService.plugin), [])
-})
-
-test('the handoff must live inside the workspace', async () => {
-  const { home, root, made, plugin, delivery, agent } = setup()
-  const outside = join(home, 'outside')
-  mkdirSync(join(outside, 'docs'), { recursive: true })
-  const document = '# handoff outside the workspace (fixture)\n'
-  writeFileSync(join(outside, 'docs', 'HANDOFF.md'), document)
-  writeFileSync(join(outside, 'docs', 'HANDOFF.md.approval.json'), JSON.stringify({ handoff_sha256: sha256(document), reviewer: 'kimi-a/k3.1-pro', verdict: 'READY' }))
-  // An absolute path that leaves the root, with a perfectly valid approval.
-  await preStep(made, { agent: agent(), messages: [delivery(bootstrapText(sha256(document), join(outside, 'docs', 'HANDOFF.md')))] })
-  assert.equal(made.calls.fullAccess, 0, 'an absolute path outside the root is refused')
-  // A relative path that climbs out of the root.
-  await preStep(made, { agent: agent({ id: 'session-fixture-escape' }), messages: [delivery(bootstrapText(sha256(document), join('..', 'outside', 'docs', 'HANDOFF.md')))] })
-  assert.equal(made.calls.fullAccess, 0, '`..` out of the root is refused')
-  assert.deepEqual(grants(plugin), [])
-  assert.ok(root.startsWith(home))
 })
 
 test('the handoff path is resolved against the project root from any cwd below it', async () => {
@@ -211,7 +374,6 @@ test('batch reminder framing decodes the same prompt', async () => {
   await preStep(batch.made, { agent: batch.agent(), messages: [batch.delivery(undefined, { batch: true })] })
   assert.equal(batch.made.calls.fullAccess, 1, 'the single-item batch form')
 
-  // A line after the JSON array, and the bootstrap as the second reminder.
   const second = setup()
   const framed = message(
     `[SCHEDULE REMINDER BATCH]\nThis is a scheduled message from the user\nreminders_json: ${JSON.stringify([
@@ -257,28 +419,62 @@ test('the default project marker rule works the same way', async () => {
 })
 
 test('a verified bootstrap is recognised without a live grant; an unverified one is not', async () => {
-  const { made, digest, delivery, agent, plugin } = setup()
+  const run = setup()
   // The session started before the plugin was mounted: only the surface tells.
-  const resumed = agent({ surface: [{ type: 'user/message', seq: 1, time: 1, data: delivery() }] })
-  const status = await made.tools.get('relay_status').execute({}, { agent: resumed })
+  const resumed = run.agent({ surface: [{ type: 'user/message', seq: 1, time: 1, data: run.delivery() }] })
+  const status = await run.made.tools.get('relay_status').execute({}, { agent: resumed })
   assert.equal(status.bootstrapSession, true)
   assert.equal(status.permissionPreset, 'workspace-write', 'nothing is granted outside turn 1 / step 1')
-  const forged = agent({ surface: [{ type: 'user/message', seq: 1, time: 1, data: scheduleMessage(bootstrapText('f'.repeat(64))) }] })
-  assert.equal((await made.tools.get('relay_status').execute({}, { agent: forged })).bootstrapSession, false)
+  const forged = run.agent({ surface: [{ type: 'user/message', seq: 1, time: 1, data: scheduleMessage(bootstrapText('f'.repeat(64))) }] })
+  assert.equal((await run.made.tools.get('relay_status').execute({}, { agent: forged })).bootstrapSession, false)
   // The document disappearing invalidates an earlier verification.
-  unlinkSync(join(agent().session.header.cwd, HANDOFF))
-  assert.equal((await made.tools.get('relay_status').execute({}, { agent: resumed })).bootstrapSession, false)
-  assert.equal(digest.length, 64)
-  assert.equal(grants(plugin).length, 0)
+  unlinkSync(join(run.agent().session.header.cwd, HANDOFF))
+  assert.equal((await run.made.tools.get('relay_status').execute({}, { agent: resumed })).bootstrapSession, false)
+  assert.equal(run.digest.length, 64)
+  assert.equal(grants(run.plugin).length, 0)
 })
 
-test('verifyBootstrap reports what it verified', () => {
+test('a gate denial does not suppress relay_due and does not arm the failover', async () => {
+  const run = setup({ bound: false, ctxOptions: { pressure: 460_000 } })
+  const own = run.agent({ id: 'session-fixture-denied-relay' })
+  const decision = await preStep(run.made, { agent: own, messages: [run.delivery()] })
+  const kinds = decision.messages.map(item => item.source?.kind)
+  assert.ok(kinds.includes('session-relay-gate'), 'the gate notice is folded in')
+  assert.ok(kinds.includes('session-relay'), 'the relay_due notice is still injected in the same step')
+  assert.equal(run.made.calls.fullAccess, 0)
+  assert.equal(run.plugin.stats.recent({ limit: 100, kind: 'relay_due' }).length, 1)
+  // A notice already on the surface of the gate kind does not suppress the next relay_due.
+  const notice = noticeOf(decision)
+  const persisted = { type: 'user/message', seq: 2, time: 1, data: notice }
+  const next = await preStep(run.made, { agent: run.agent({ id: 'session-fixture-denied-relay', surface: [persisted] }), messages: [run.delivery()] })
+  assert.ok(next.messages.some(item => item.source?.kind === 'session-relay'), 'the gate notice is not treated as an injected relay notice')
+  // The denied session is not a bootstrap session, so a route failure does not fail over.
+  await requestError(run.made, { agent: own })
+  assert.deepEqual(own.selections, [])
+})
+
+test('verifyBootstrap reports the bound proof, or null for every denial', () => {
   const home = tempHome('bootstrap-unit')
   const root = join(home, 'project')
   mkdirSync(root, { recursive: true })
   const digest = prepareProject(root, { reviewer: 'kimi-c/k3.1-pro' })
   const found = verifyBootstrap({ root, cwd: root, prompt: bootstrapText(digest) })
-  assert.deepEqual(found, { handoff: HANDOFF, sha: digest, reviewer: 'kimi-c/k3.1-pro', verdict: 'READY', relayId: null })
+  // The public shape stays the five documented fields; the receipt binding is
+  // internal to the gate.
+  assert.deepEqual(found, {
+    handoff: HANDOFF,
+    sha: digest,
+    reviewer: 'kimi-c/k3.1-pro',
+    verdict: 'READY',
+    relayId: 'relay-fixture-0001',
+  })
+  // The gate's internal proof carries the receipt digest, and that digest must
+  // equal an independently computed sha256 of the file on disk.
+  const evaluated = evaluateBootstrap({ root, cwd: root, prompt: bootstrapText(digest) })
+  assert.equal(evaluated.status, 'grant')
+  assert.equal(evaluated.proof.review.file, REVIEW)
+  assert.equal(evaluated.proof.review.sha256, sha256(readFileSync(join(root, REVIEW), 'utf8')))
+  assert.equal(evaluated.proof.review.sha256.length, 64)
   assert.equal(verifyBootstrap({ root, cwd: root, prompt: 'no marker here' }), null)
   assert.equal(verifyBootstrap({ root, cwd: undefined, prompt: bootstrapText(digest) }).sha, digest)
   assert.equal(verifyBootstrap({ root, cwd: root, prompt: bootstrapText(digest), approvalSuffix: '.other.json' }), null, 'the approval suffix is configurable')

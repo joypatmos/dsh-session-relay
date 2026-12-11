@@ -9,8 +9,9 @@ A DeepSeek Harness (DSH) plugin. When the context pressure reaches a threshold i
 session over to a fresh one, and it makes the scope, the three threshold lines and the reviewer candidates
 configurable, with a sidebar panel that keeps the statistics and ledgers.
 
-- **Guard**: injects one relay notice when the hard line is reached; a bootstrap session whose handoff and approval
-  record verify by sha256 is granted full access; a route failure fails over along A → B → C, a bounded number of times.
+- **Guard**: injects one relay notice when the hard line is reached; a bootstrap session whose handoff, approval
+  record and reviewer receipt bind by sha256 is granted full access; a route failure fails over along A → B → C,
+  a bounded number of times.
 - **Configurable**: the effective workspaces (absolute path prefix or the `project.yaml` project marker),
   the soft / hard / emergency lines, the reviewer candidates and the selection strategy. Saves apply without a restart.
 - **On the record**: statistics by day, session, workspace and reviewer, an event ledger, a ledger of the handoff
@@ -186,11 +187,14 @@ For every session that enters a step, provided it is not an excluded subagent an
 
 1. It records one activity observation (active time, peak pressure, working directory).
 2. When `autoFullAccess` is on and this is turn 1 / step 1: it looks for a bootstrap prompt delivered by the schedule
-   among the messages of the step; if there is one it verifies the handoff and the approval record, and only then
-   grants `danger-full-access` and records `bootstrap_grant`.
+   among the messages of the step; if there is one the approval gate checks the handoff, the approval record and the
+   reviewer receipt bind by sha256, and only then does it grant `danger-full-access` and record `bootstrap_grant`.
+   A denial records `handoff_seen` (`meta.gate=deny`), appends a separate notice and **does not block execution**:
+   the session keeps its default preset.
 3. When `injectOnThreshold` is on, the session surface holds no message injected by the plugin yet, and the context
    pressure is at or above the hard line: it appends one relay notice and records `relay_due`. At or above the
-   emergency line the notice uses the urgent wording.
+   emergency line the notice uses the urgent wording. The gate notice has a different `source.kind`, so it does not
+   count as "already injected" and never swallows a `relay_due` in the same step.
 
 The relay notice is a `role: user` message. It states the measured pressure and the three lines, the path of the policy
 document, the effective reviewer chain, the hint to call `relay_reviewers(action=pick)` first, and the rule that the
@@ -198,20 +202,67 @@ old session turns read-only once the handoff is done. When the workspace holds a
 suggests drafting and sealing with it; otherwise it says to draft following the project convention. A session normally
 receives the notice once.
 
-### Bootstrap full-access grant
+### Bootstrap full-access grant (approval gate)
 
-All of the following must hold:
+The decision lives in `src/handoff-gate.js`. **All of the following must hold:**
 
 - The prompt was delivered by the schedule (`source.kind` is `schedule`) and starts with `policy.bootstrapMarker`
   (default `[DSH-RELAY-BOOTSTRAP]`);
 - The prompt contains the two lines `handoff sha256: <64 hex digits>` and `交接文件: <path>`;
-- The handoff file lies inside the project root (or the session cwd), is at most 5 MB, and its actual sha256 equals
-  the one in the prompt;
+- The handoff file lies inside the project root (or the session cwd) and its actual sha256 equals the one in the prompt;
 - A file `<handoff file name><approvalSuffix>` (default `.approval.json`) sits beside it whose `handoff_sha256` equals
-  that sha.
+  that sha, whose `verdict` is `READY` and whose `reviewer` is non-empty;
+- The approval record carries `review_file` and a **complete** `review_sha256` binding a reviewer receipt inside the
+  workspace;
+- The receipt's actual sha256 equals `review_sha256`, and its text contains the full sha256 of the handoff it reviewed;
+- The **last** fenced block of the receipt that carries a `verdict:` line is `verdict: READY`, `p0: 0` (one block per
+  review round: an early `NEEDS_FIX` does not block, a later `NEEDS_FIX` wins).
+
+Path resolution is threefold: lexical containment, realpath containment, and a refusal of a symbolic link as the final
+component. The three files have independent size caps (handoff 5 MiB, approval 256 KiB, receipt 512 KiB) and are read
+through `open → fstat → read → fstat`: the canonical path is opened with `O_NOFOLLOW`, `dev` / `ino` must match the
+validated file, and a size or mtime change during the read is refused — so the bytes that were hashed are the bytes
+that were checked. Only a complete 64-digit hex digest is accepted, never an abbreviated hash.
+
+The approval record (for example `docs/relay/HANDOFF_….md.approval.json`):
+
+```json
+{
+  "schema": "session-relay-approval/v2",
+  "relay_id": "relay-202612111327-5d9d8ae0",
+  "handoff": "docs/relay/HANDOFF_20261211_1322_5d9d8ae0.md",
+  "handoff_sha256": "<64 hex digits>",
+  "relay_status": "CONTINUE",
+  "reviewer": "kimi-a/k3.1-pro",
+  "verdict": "READY",
+  "review_file": "docs/relay/HANDOFF_20261211_1322_5d9d8ae0_K3_REVIEW.md",
+  "review_sha256": "<64 hex digits>",
+  "approved_at": "2026-12-11 13:28:00",
+  "approved_by": "session-5d9d8ae0"
+}
+```
+
+The receipt ends with a machine-readable final block (```` ```yaml ````):
+
+````markdown
+```yaml
+verdict: READY
+p0: 0
+```
+````
 
 A pasted marker, a tampered handoff, and a missing or mismatching approval record never escalate. The `reviewer`,
-`verdict` and `relay_id` of the approval record are written into the `bootstrap_grant` event.
+`verdict` and `relay_id` of the approval record are written into the `bootstrap_grant` event. On a denial the plugin
+appends a `[DSH-RELAY-GATE]` notice (showing only the handoff base name) with the reasons and the recovery path, and
+records `handoff_seen` (`meta.gate=deny`, `meta.code`) — **the auto-grant is denied, not the execution**.
+
+> **Upgrading from 0.2.x**: an old approval has only `handoff_sha256` / `reviewer` / `verdict` and no receipt binding,
+> so it is now refused with `approval-review-unbound`. Re-run the review and write an approval with `review_file` and
+> `review_sha256`, or let the user grant access by hand. The plugin never relaxes the check to accept old data.
+
+**What the gate proves is process consistency, not review quality**: the sealing session writes both the approval record
+and the receipt, so it raises the cost of a missing or inconsistent review but cannot prove a review happened.
+See [Security and privacy](#security-and-privacy).
 
 ### Route failover (`agent/request-error`)
 
@@ -439,11 +490,11 @@ All under `$DSH_HOME/session-relay/` (directory `0700`, files `0600`):
 | `kind` | Meaning |
 | --- | --- |
 | `relay_due` | A relay notice was injected (`origin: live` or `backfill`) |
-| `bootstrap_grant` | **Live only**: the handoff and approval sha256 verified and full access was granted |
+| `bootstrap_grant` | **Live only**: the handoff, approval record and reviewer receipt bound completely by sha256, and full access was granted |
 | `bootstrap_seen` | **Backfill only**: the log contains a bootstrap prompt. A log cannot prove that a grant happened, so this only says "seen" |
 | `failover` | One route switch |
 | `reviewer_pick` | One successful `relay_reviewers pick` |
-| `handoff_seen` | Reserved kind; 0.2.0 produces none |
+| `handoff_seen` | **Live only**: the bootstrap approval gate denied the auto-grant (`meta.gate=deny`, `meta.code`, the `meta.reasons` count). Not counted in the handoff KPIs |
 
 ### Definitions
 
@@ -494,8 +545,11 @@ at most 200 rows are kept; the result is cached for 60 seconds.
 - **Metadata only**: events hold the cwd, times, token counts, model names, handoff paths and shas. No conversation
   text is recorded; field names shaped like `apiKey`, `token`, `secret`, `password` or `credential` are dropped, and
   free-form values have a length limit. The plugin does not read credentials.
-- **The grant has a bar**: only a bootstrap session delivered by the schedule whose handoff and approval record match
-  by sha256 is granted full access.
+- **The grant has a bar**: only a bootstrap session delivered by the schedule whose handoff, approval record and
+  reviewer receipt bind completely by sha256 is granted full access. Paths pass a lexical and a realpath containment
+  check and may not be a symbolic link; all three files have a size cap and the read verifies that size / mtime did not
+  change. **The gate denies the auto-grant, never the execution**: the session keeps its default preset and only gains a
+  notice explaining why, while the ledger records `handoff_seen`.
 - **Network**: the plugin makes no network request of its own. "Probe" calls `llm.listModels()` / `llm.listProviders()`
   of the host; whether that reaches the network depends on the provider's adapter. The plugin never makes a model
   inference call.
@@ -510,6 +564,9 @@ at most 200 rows are kept; the result is cached for 60 seconds.
 - The route chain A / B / C and their efforts are built-in constants; they cannot be changed in the panel.
 - The soft line is only displayed in the state of `relay_status`.
 - The failover applies to verified bootstrap sessions only.
+- **A weak 0.2.x approval no longer auto-grants**: an old approval without `review_file` / `review_sha256` is refused
+  with `approval-review-unbound`. Re-run the review and write a bound approval, or let the user grant access by hand;
+  the plugin never relaxes the check to accept old data.
 - "Handoffs" depends on `HANDOFF_*.md` files that follow the naming convention (and their approval records) in the
   workspace; without them it is 0.
 - The backfill can only recover what the logs hold: when an old log carries no notice injected by the plugin, there
@@ -529,7 +586,9 @@ at most 200 rows are kept; the result is cached for 60 seconds.
 - The `round-robin` reviewer strategy.
 - Authentication and an explicit opt-in for non-loopback deployments.
 - A configurable route chain.
-- The `handoff_seen` event, screenshots and further polish of the light/dark themes.
+- A configurable review rubric and a `relay_handoff_check` tool (A2); the semantic review stays with an external
+  reviewer subagent.
+- Presentation and filtering of `handoff_seen`; screenshots and further polish of the light/dark themes.
 
 Not planned (non-goals): replacing the project script `session_relay.py`, creating review subagents automatically,
 a file-system browser, multi-user / remote authentication, self-update.
@@ -563,7 +622,8 @@ schema against the real `@deepseek-ai/schemastery` when it resolves and skips ot
 | `test/config.test.mjs` | Defaults, per-field and cross-field validation, merging, the write and refusal paths of both persistence modes |
 | `test/workspaces.test.mjs` | Path boundaries, project markers at any depth, subagent exclusion, cache invalidation |
 | `test/guard.test.mjs` | Below and above the lines, injected once, the disabled short-circuit, urgent wording, no event from the soft line |
-| `test/bootstrap.test.mjs` | sha intact / tampered, missing approval, pasted marker, no `bootstrap_grant` when the grant fails |
+| `test/bootstrap.test.mjs` | Bound grant and its event, multi-round review, tampered / forged sha / mismatching / missing / oversized approval, receipt negatives, the legacy weak approval refusal, path escapes and symlinks for handoff / receipt / approval, the archive fallback, a denial not suppressing `relay_due` |
+| `test/handoff-gate.test.mjs` | Final-block parsing (multi-round / last block wins / no fence), complete-sha validation, unbound, several field-level reasons |
 | `test/failover.test.mjs` | A → B → C, the switch limit, no switch on a non-route failure, the `relay_route` whitelist |
 | `test/stats.test.mjs` | Append / rotate / prune, aggregates and ranges, `activeMs`, live + forced backfill counted once |
 | `test/zstd-frames.test.mjs` | Single frame / multi-frame / truncated tail / fake magic |
@@ -588,6 +648,7 @@ backfill would make of them. It writes nothing, and its output names no path, us
 | `src/config.js` | Defaults, semantic validation, schema, file fallback |
 | `src/workspaces.js` | Workspace matching and cache |
 | `src/protocol.js` | Markers, decoding and builders of the injected messages; the built-in route chain |
+| `src/handoff-gate.js` | Bootstrap approval gate: threefold path checks, bounded reads, receipt binding |
 | `src/stats.js` | Event ledger, session index, aggregates |
 | `src/backfill.js` | Session-log listing and parsing |
 | `src/zstd-frames.js` | Multi-frame zstd decoding |
