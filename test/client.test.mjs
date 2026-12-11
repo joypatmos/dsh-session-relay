@@ -49,7 +49,7 @@ const ORIGIN = 'http://127.0.0.1:54216'
 const PLUGIN_ID = 'dsh-session-relay'
 const NS = 'plugin.sessionRelay'
 const PANEL_ID = 'session-relay'
-const VERSION = '0.2.0'
+const VERSION = '0.2.1'
 /** A fixed "now": 2026-12-10 12:00:00 local time. */
 const NOW = new Date(2026, 11, 10, 12, 0, 0).getTime()
 const MINUTE = 60_000
