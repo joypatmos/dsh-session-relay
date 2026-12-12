@@ -36,6 +36,31 @@ function release(overrides = {}) {
   }
 }
 
+/** A fetch Response stand-in whose body is consumed chunk by chunk. */
+function streamResponse(chunks, { status = 200, headers = {}, onCancel } = {}) {
+  const queue = [...chunks]
+  let cancelled = false
+  return {
+    status,
+    headers: new Map(Object.entries(headers).map(([key, value]) => [key.toLowerCase(), value])),
+    body: {
+      getReader() {
+        return {
+          async read() {
+            return queue.length === 0 ? { done: true, value: undefined } : { done: false, value: queue.shift() }
+          },
+          async cancel() {
+            cancelled = true
+            if (onCancel !== undefined) onCancel()
+          },
+        }
+      },
+    },
+    get cancelled() { return cancelled },
+    text: async () => { throw new Error('a stream body must be read through its reader') },
+  }
+}
+
 function recorder(reply) {
   const calls = []
   const fetchImpl = async (url, options) => {
@@ -204,6 +229,46 @@ test('a body that ignores the abort signal still times out, and oversized bodies
     fetchImpl: async () => ({ status: 200, headers: new Map(), text: async () => 'x'.repeat(1024 * 1024 + 1) }),
   })
   await assert.rejects(chunked(), (error) => error.code === 'update_check_bad_response', 'actual size')
+})
+
+test('a stream body is read incrementally, decoded across chunk boundaries, and cancelled when oversized', async () => {
+  // The multibyte character is split between two chunks: concatenating the
+  // bytes before decoding is what keeps it intact.
+  const payload = Buffer.from(JSON.stringify(release({ name: '版本 0.3.1' })), 'utf8')
+  const cut = payload.indexOf(Buffer.from('版', 'utf8')) + 1
+  const chunks = [new Uint8Array(payload.subarray(0, cut)), new Uint8Array(payload.subarray(cut))]
+  assert.equal(Buffer.concat(chunks).toString('utf8').includes('版本 0.3.1'), true, 'the fixture splits a character')
+
+  const streamed = createUpdateChecker({
+    repo: REPO,
+    currentVersion: '0.3.0',
+    fetchImpl: async () => streamResponse(chunks),
+  })
+  const result = await streamed()
+  assert.deepEqual([result.ok, result.latest, result.name], [true, '0.3.1', '版本 0.3.1'], 'the streamed body is decoded byte-exactly')
+
+  // Two 600 KiB chunks cross the 1 MiB line on the second read: the body is
+  // never fully buffered, and the stream is cancelled instead of drained.
+  let cancelledAt = null
+  const big = streamResponse([new Uint8Array(600 * 1024), new Uint8Array(600 * 1024)], { onCancel: () => { cancelledAt = 2 } })
+  const oversized = createUpdateChecker({ repo: REPO, currentVersion: '0.3.0', fetchImpl: async () => big })
+  await assert.rejects(oversized(), (error) => error.code === 'update_check_bad_response' && error.message.includes('oversized'), 'streamed size')
+  assert.equal(big.cancelled, true, 'the body stream is cancelled')
+  assert.equal(cancelledAt, 2, 'cancelled right after the chunk that crossed the limit')
+})
+
+test('the byte cap counts UTF-8 bytes, not JavaScript characters', async () => {
+  // 600k two-byte characters are 1.2 MiB on the wire but only 600k string
+  // units: the old `text.length` check let this through.
+  const multibyte = 'é'.repeat(600 * 1024)
+  assert.equal(Buffer.byteLength(multibyte, 'utf8') > 1024 * 1024, true)
+  assert.equal(multibyte.length < 1024 * 1024, true, 'a character count alone would pass')
+  const check = createUpdateChecker({
+    repo: REPO,
+    currentVersion: '0.3.0',
+    fetchImpl: async () => ({ status: 200, headers: new Map(), text: async () => multibyte }),
+  })
+  await assert.rejects(check(), (error) => error.code === 'update_check_bad_response', 'byte size')
 })
 
 test('a missing fetch is unavailable rather than a network failure', async () => {

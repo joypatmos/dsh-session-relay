@@ -565,16 +565,28 @@ test('fullAccess is read-only over HTTP: POST /config drops it, /state points at
   assert.deepEqual(plugin.stats.recent({ limit: 100 }), [])
 
   const absent = (await env.get('/state')).json().fullAccess
-  assert.deepEqual(absent, { file: 'session-relay/full-access.json', status: 'absent', error: null, paths: [] })
+  assert.deepEqual(absent, { file: 'session-relay/full-access.json', status: 'absent', error: null, pathCount: 0, paths: [], hiddenCount: 0 })
 
   // The host-side file is the only source of the lift; no route writes it.
   writeFullAccess(home, [workspace])
   const ok = (await env.get('/state')).json().fullAccess
   assert.equal(ok.status, 'ok')
-  assert.deepEqual(ok.paths, [workspace])
+  assert.deepEqual([ok.pathCount, ok.paths, ok.hiddenCount], [1, [workspace], 0])
   await preStep(made, { agent: own, step: 3 })
   assert.equal(made.calls.fullAccess, 1, 'the authorized path lifts at the next step')
   assert.deepEqual(plugin.stats.recent({ limit: 100 }).map(event => [event.kind, event.meta]), [['workspace_grant', { ruleId: 'demo' }]])
+
+  // The unauthenticated read API reports only paths a configured rule can
+  // use, plus counts; a dormant/private path in the file is never echoed.
+  const privatePath = '/Users/someone/private/never-configured'
+  writeFullAccess(home, [workspace, privatePath])
+  const stateResponse = await env.get('/state')
+  const limited = stateResponse.json().fullAccess
+  assert.deepEqual([limited.pathCount, limited.paths, limited.hiddenCount], [2, [workspace], 1])
+  assert.equal(stateResponse.text.includes(privatePath), false, '/state never echoes an unconfigured path')
+  const configResponse = await env.get('/config')
+  assert.deepEqual(configResponse.json().fullAccess.paths, [workspace])
+  assert.equal(configResponse.text.includes(privatePath), false, '/config never echoes an unconfigured path')
 
   // An invalid file fails closed and says why; it is never repaired over HTTP.
   writeFullAccess(home, [workspace], { mode: 0o644 })

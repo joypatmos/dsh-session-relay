@@ -167,6 +167,58 @@ export function createUpdateChecker({
     return new UpdateCheckError('update_check_bad_response', 'GitHub returned an oversized response')
   }
 
+  /**
+   * Read the release body without buffering more than MAX_BODY_BYTES.
+   *
+   * A stream body is cancelled as soon as one chunk pushes the UTF-8 total
+   * over the limit, instead of waiting for `text()` to finish and checking
+   * afterwards (the 0.3.1 P1). The per-request deadline still bounds a read
+   * that stalls after the headers, and a response without a stream body (a
+   * custom fetch implementation) falls back to `text()` with the same byte
+   * check — bytes, not JavaScript string length.
+   *
+   * @param {object} response the fetch Response
+   * @param {Promise<never>} deadline rejects with the timeout error
+   * @returns {Promise<string>} the decoded body
+   */
+  async function readBoundedBody(response, deadline) {
+    const declared = Number(headerOf(response, 'content-length'))
+    if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) throw oversizedError()
+    const body = response?.body
+    if (body === null || body === undefined || typeof body.getReader !== 'function') {
+      const text = await Promise.race([response.text(), deadline])
+      if (Buffer.byteLength(text, 'utf8') > MAX_BODY_BYTES) throw oversizedError()
+      return text
+    }
+    const reader = body.getReader()
+    const chunks = []
+    let total = 0
+    try {
+      for (;;) {
+        const step = await Promise.race([reader.read(), deadline])
+        if (step.done === true) break
+        const chunk = step.value instanceof Uint8Array ? step.value : new Uint8Array(step.value)
+        total += chunk.byteLength
+        if (total > MAX_BODY_BYTES) {
+          await reader.cancel().catch(() => {})
+          throw oversizedError()
+        }
+        chunks.push(chunk)
+      }
+    } catch (error) {
+      if (error instanceof UpdateCheckError) throw error
+      if (error?.name === 'AbortError' || error?.name === 'TimeoutError') throw timeoutError()
+      throw error
+    }
+    const bytes = new Uint8Array(total)
+    let offset = 0
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset)
+      offset += chunk.byteLength
+    }
+    return new TextDecoder().decode(bytes)
+  }
+
   async function requestLatest() {
     if (typeof fetchImpl !== 'function') {
       throw new UpdateCheckError('update_check_unavailable', 'This runtime provides no fetch')
@@ -218,10 +270,7 @@ export function createUpdateChecker({
       }
       let release
       try {
-        const declared = Number(headerOf(response, 'content-length'))
-        if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) throw oversizedError()
-        const text = await Promise.race([response.text(), deadline])
-        if (text.length > MAX_BODY_BYTES) throw oversizedError()
+        const text = await readBoundedBody(response, deadline)
         release = JSON.parse(text)
       } catch (error) {
         if (error instanceof UpdateCheckError) throw error

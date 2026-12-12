@@ -101,6 +101,21 @@ test('a symlink, a non-regular file and an insecure mode are refused on POSIX', 
   assert.equal(readFullAccessFile(fullAccessFilePath(dirOf(owner)), { platform: 'linux', uid: 424242 }).error.code, 'not_owner')
 })
 
+test('only owner-only modes are accepted, and a root-run Host still checks the owner', { skip: process.platform === 'win32' }, () => {
+  for (const mode of [0o400, 0o600, 0o700]) {
+    const home = tempHome('full-access-owner-mode')
+    writeFullAccess(home, ['/srv/a'], { mode })
+    const result = readFullAccessFile(fullAccessFilePath(dirOf(home)), { platform: 'linux' })
+    assert.equal(result.status, 'ok', `mode ${mode.toString(8)} is owner-only and accepted`)
+    assert.deepEqual(result.paths, ['/srv/a'])
+  }
+  // Being root does not waive the owner check: a file owned by someone else is
+  // refused even when the Host runs as uid 0.
+  const foreign = tempHome('full-access-root-foreign')
+  writeFullAccess(foreign, ['/srv/a'])
+  assert.equal(readFullAccessFile(fullAccessFilePath(dirOf(foreign)), { platform: 'linux', uid: 0 }).error.code, 'not_owner')
+})
+
 test('the file path helper joins the data directory and the documented name', () => {
   assert.equal(fullAccessFilePath('/tmp/dsh/session-relay'), join('/tmp/dsh/session-relay', FULL_ACCESS_FILE))
   assert.equal(FULL_ACCESS_FILE, 'full-access.json')

@@ -532,6 +532,8 @@ function createBackend({ transport = 'browser' } = {}) {
     backfillMode: 'ok',
     updateMode: 'ok',
     updateForces: [],
+    updateReply: null,
+    releaseUpdate: null,
     log: [],
     // `browser` is the panel loaded from the web GUI; `desktop` is the
     // Electron shell, whose `forwardWebRequest` strips Origin and
@@ -632,14 +634,25 @@ function createBackend({ transport = 'browser' } = {}) {
     }),
     updateCheck: async options => {
       state.updateForces.push(options?.force === true)
+      const reply = overrides => ({
+        ok: true, current: VERSION, latest: '9.9.9', updateAvailable: true, tag: 'v9.9.9',
+        name: 'Demo release', url: 'https://github.com/example/dsh-session-relay/releases/tag/v9.9.9',
+        publishedAt: new Date(NOW).toISOString(), checkedAt: NOW, ...overrides,
+      })
+      if (state.updateMode === 'slow') {
+        return new Promise((resolve) => { state.releaseUpdate = () => resolve(reply(state.updateReply ?? {})) })
+      }
       if (state.updateMode === 'rate-limited') {
         throw new HttpError(502, 'update_check_rate_limited', "GitHub's anonymous rate limit is exhausted (60 requests per hour); try again later")
       }
-      return {
-        ok: true, current: VERSION, latest: '9.9.9', updateAvailable: true, tag: 'v9.9.9',
-        name: 'Demo release', url: 'https://github.com/example/dsh-session-relay/releases/tag/v9.9.9',
-        publishedAt: new Date(NOW).toISOString(), checkedAt: NOW,
+      if (state.updateMode === 'malicious') {
+        return reply({ url: 'javascript:alert(1)', latest: '<img src=x onerror=alert(1)>', name: '<b>owned</b>' })
       }
+      if (state.updateMode === 'unknown-code') throw new HttpError(502, 'update_check_failed', 'classified: update_check_failed')
+      if (state.updateMode.startsWith('update_check_')) {
+        throw new HttpError(502, state.updateMode, `classified: ${state.updateMode}`)
+      }
+      return reply(state.updateReply ?? {})
     },
   }
   const handle = createRouter(deps)
@@ -1742,6 +1755,81 @@ describe('client.js: settings form and writes', () => {
     limited.renderer.unmount()
     limited.host.disposeAll()
   })
+
+  it('every classified update failure has its own message, and an unknown code falls back', async () => {
+    const cases = [
+      ['update_check_rate_limited', /匿名限额已用尽/],
+      ['update_check_no_release', /仓库还没有已发布的版本/],
+      ['update_check_network', /无法连接 GitHub/],
+      ['update_check_timeout', /响应超时/],
+      ['update_check_refused', /拒绝了检查请求/],
+      ['update_check_bad_response', /无法识别的响应/],
+      ['update_check_unavailable', /不支持联网检查/],
+      ['unknown-code', /检查失败：classified: update_check_failed/],
+    ]
+    for (const [mode, pattern] of cases) {
+      const world = createWorld()
+      world.backend.state.updateMode = mode
+      const tree = await openSettings(world)
+      click(button(tree, '检查更新'))
+      for (let attempt = 0; attempt < 50 && gets(world, '/update-check').length === 0; attempt += 1) await immediate()
+      const settled = await world.settle()
+      assert.match(flatText(settled), pattern, mode)
+      world.renderer.unmount()
+      world.host.disposeAll()
+    }
+  })
+
+  it('a hostile release URL renders as text with no link, and no markup is injected', async () => {
+    const world = createWorld()
+    world.backend.state.updateMode = 'malicious'
+    let tree = await openSettings(world)
+    click(button(tree, '检查更新'))
+    for (let attempt = 0; attempt < 50 && gets(world, '/update-check').length === 0; attempt += 1) await immediate()
+    tree = await world.settle()
+    assert.match(flatText(tree), /<img src=x onerror=alert\(1\)>/, 'the payload stays literal text')
+    assert.equal(findAll(tree, node => node.type === 'img').length, 0, 'no element is created from the payload')
+    assert.equal(findAll(tree, node => node.type === 'a').length, 0, 'a javascript: URL renders no link at all')
+
+    // A foreign HTTPS origin is refused as well; only github.com is a release link.
+    world.backend.state.updateMode = 'ok'
+    world.backend.state.updateReply = { url: 'https://evil.example/joypatmos/dsh-session-relay/releases/tag/v9.9.9' }
+    click(button(tree, '再次检查'))
+    for (let attempt = 0; attempt < 50 && gets(world, '/update-check').length < 2; attempt += 1) await immediate()
+    tree = await world.settle()
+    assert.equal(findAll(tree, node => node.type === 'a' && String(node.props.href ?? '').includes('evil.example')).length, 0, 'a foreign origin is not linked')
+
+    // A non-default port on the right host is refused too.
+    world.backend.state.updateReply = { url: 'https://github.com:444/joypatmos/dsh-session-relay/releases/tag/v9.9.9' }
+    click(button(tree, '再次检查'))
+    for (let attempt = 0; attempt < 50 && gets(world, '/update-check').length < 3; attempt += 1) await immediate()
+    tree = await world.settle()
+    assert.equal(findAll(tree, node => node.type === 'a' && String(node.props.href ?? '').includes(':444')).length, 0, 'a non-default port is not linked')
+    world.renderer.unmount()
+    world.host.disposeAll()
+  })
+
+  it('a check that lands after unmount does not warn, and reopening the tab starts clean', async () => {
+    const world = createWorld()
+    world.backend.state.updateMode = 'slow'
+    let tree = await openSettings(world)
+    click(button(tree, '检查更新'))
+    for (let attempt = 0; attempt < 50 && gets(world, '/update-check').length === 0; attempt += 1) await immediate()
+    assert.equal(typeof world.backend.state.releaseUpdate, 'function', 'the answer is still pending')
+    world.renderer.unmount()
+    world.backend.state.releaseUpdate()
+    for (let round = 0; round < 5; round += 1) await immediate()
+    assert.deepEqual(world.consoleErrors, [], 'a late answer after unmount never touches state')
+
+    // A fresh mount of the panel is idle: no request, no stale result.
+    world.panel()
+    tree = await openSettings(world)
+    assert.ok(button(tree, '检查更新'), 'the idle button is back')
+    assert.doesNotMatch(flatText(tree), /发现新版本/)
+    assert.equal(gets(world, '/update-check').length, 1, 'reopening the tab fires no new check')
+    world.renderer.unmount()
+    world.host.disposeAll()
+  })
 })
 
 // ---------------------------------------------------------------------------
@@ -1805,6 +1893,19 @@ describe('client.js: full access (read-only host authorization)', () => {
     assert.match(card, /\/workspace\/demo/)
     assert.match(card, /有 1 条规则已获完全权限/)
     assert.match(card, /工作目录包含授权文件的会话不会被提权/)
+    world.renderer.unmount()
+  })
+
+  it('lists only configured authorized paths and reports how many were withheld', async () => {
+    const world = createWorld()
+    world.backend.state.fullAccess = fullAccessState(['/workspace/demo'], { pathCount: 3, hiddenCount: 2 })
+    const tree = await openSettings(world)
+
+    const card = flatText(tree)
+    assert.match(card, /已授权路径（3）/, 'the count is the file total')
+    assert.match(card, /\/workspace\/demo/)
+    assert.match(card, /另有 2 条路径没有匹配任何已配置的路径规则，未在此显示。/)
+    assert.equal(text(byClass(byClass(tree, 'sr-rule-note')[1], 'sr-tag')[0]), '已授权')
     world.renderer.unmount()
   })
 

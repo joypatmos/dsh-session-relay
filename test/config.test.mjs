@@ -173,8 +173,11 @@ test('fullAccess is not a config field: the HTTP write path drops it and cannot 
   assert.deepEqual(merged.config.workspaces, [rule], 'a POST /config body cannot persist the flag')
   assert.ok(merged.warnings.some(issue => issue.field === 'workspaces[0].fullAccess' && issue.code === 'unknown_field'))
 
-  // The native schema does not declare it either, so a profile patch is
-  // dropped by the Loader just like the HTTP path drops it.
+  // The native schema does not declare it either. A real schemastery keeps
+  // unknown keys, so a profile patch can carry `fullAccess` into the resolved
+  // config; the mounted plugin drops it in `sanitizeConfig` before any guard
+  // reads the config, so it still grants nothing (pinned against the genuine
+  // implementation in test/native-schema.test.mjs).
   const seen = new Map()
   const node = (name) => {
     const api = {}

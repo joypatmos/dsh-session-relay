@@ -16,10 +16,11 @@
 
 ### 新增
 
-- **工作区路径「完全权限」（宿主授权文件）**：完全权限**不是配置字段**。`workspaces[].fullAccess` 不再被语义校验器或
-  schemastery schema 接受：HTTP 写入与 profile patch 都会把它当作未知字段丢弃并告警，因此受限会话不能像改其它配置那样
-  从 `/config` 给自己提权。授权只来自宿主侧只读文件 `$DSH_HOME/session-relay/full-access.json`
-  （默认 `~/.dsh/session-relay/full-access.json`，`0600`，属主为当前用户，非符号链接）：
+- **工作区路径「完全权限」（宿主授权文件）**：完全权限**不是配置字段**。`workspaces[].fullAccess` 不再被语义校验器
+  接受；真实 schemastery 会保留未知字段，但挂载后的 `sanitizeConfig` 会清洗它，HTTP 写入则直接丢弃并告警。因此受限会话
+  不能像改其它配置那样从 `/config` 给自己提权。授权只来自宿主侧只读文件 `$DSH_HOME/session-relay/full-access.json`
+  （默认 `~/.dsh/session-relay/full-access.json`，`0600`，属主为当前用户；root 运行同样要求属主一致，owner-only 的
+  `0400`/`0700` 也被接受，group/other 不可访问，非符号链接）：
   `{"version": 1, "paths": ["/absolute/trusted/path"]}`。插件只读该文件，从不创建或修改它。
 - **精确路径授予**：文件里的绝对路径与某条 `match: path` 规则的 `path` 完全一致时，cwd 命中该规则的非子代理会话在
   下一个 `agent/pre-step` 把权限预设切到 `danger-full-access`（与 bootstrap 提权使用同一个
@@ -28,7 +29,8 @@
 - **台账事件 `workspace_grant`**：仅实时、每会话首次一条（key `workspace_grant#<sessionId>`；remount 后的重复授予按同一 key
   去重），带 `sessionId` / `cwd` / `workspaceId` 与 `meta.ruleId`。面板台账可按该类型筛选，`relay_stats` 的事件类型列表
   也包含它。
-- **`/state` 与 `/config` 的 `fullAccess` 视图**：`{ file, status: absent|ok|invalid, error, paths }`，不含宿主绝对文件路径；
+- **`/state` 与 `/config` 的 `fullAccess` 视图**：`{ file, status: absent|ok|invalid, error, pathCount, paths, hiddenCount }`，
+  不含宿主绝对文件路径；`paths` 只含与已配置 `path` 规则匹配的授权路径，文件里其余路径只以 `hiddenCount` 计数，不回显。
   文件不存在是正常状态，任何无效状态都 fail closed（授予集合为空）。
 
 ### 行为边界
@@ -43,26 +45,43 @@
 - **不回滚**：从文件移除路径只阻止之后的授予，已经拿到 `danger-full-access` 的会话保持不变；重新加入路径后，尚未处理过的
   会话在它的下一个 step 被授予。
 - **不扩大故障转移的范围**：仅因授权文件被提权的会话不是 bootstrap 会话，路由切换仍只对已校验的 bootstrap 会话生效。
-- **文件校验**：非普通文件、符号链接、group/other 可访问（非 `0600`）、非当前用户属主、超过 64 KiB、超过 50 条路径、
+- **文件校验**：非普通文件、符号链接、group/other 可访问（非 owner-only）、非当前用户属主（root 运行也检查）、超过 64 KiB、超过 50 条路径、
   JSON / version / 字段非法都使整个文件失效：不授予任何路径，日志只告警一次（同一错误签名），设置页显示错误码。
   修改文件后下一个 step 生效，不需要 remount。
 - **回滚到 0.3.1**：0.3.1 不认识 `workspace_grant`，加载台账时会把这类行当作未知类型丢弃；已授予的权限不受插件版本影响。
   `fullAccess` 字段在任何版本都不会再被当作配置接受（0.3.1 本来也不认识它）。
 
+### 修复（第二轮 K3 复核 P1）
+
+- **P1-1 读接口最小化**：`/state` 与 `/config` 不再返回授权文件里的原始路径列表，只返回与已配置 `path` 规则精确匹配的
+  路径，外加文件内总数 `pathCount` 与未展示数 `hiddenCount`；未配置的私有路径不会被无鉴权读接口回显。
+- **P1-2 schema / Loader 文案**：真实 schemastery 3.19.0 会保留未知 `fullAccess`，真正清洗发生在挂载后的 `sanitizeConfig`；
+  修正中英 README、CHANGELOG 与测试注释，并在 `test/native-schema.test.mjs` 用真实 peer 固定“schema 保留、运行配置清洗”
+  两层行为，防止以后误删清洗步骤。
+- **P1-3 remount 文案**：中英 README 安全段改为“remount 后可能再次 `set`，但台账按会话 key 去重，每个会话只记一条”。
+- **P1-4 root / 权限口径**：root（uid=0）运行也不再跳过属主检查；文档明确 owner-only 的 `0400`/`0600`/`0700` 均接受、
+  group/other 不可访问。
+- **P1-5 更新响应上限**：改为有界流式读取，超过 1 MiB 立即 `cancel()` 并返回 `update_check_bad_response`；上限按 UTF-8
+  字节而非 JS 字符串长度计算，`content-length` 超限仍在读取前拒绝。
+- **P1-6 客户端负例**：补全 7 个分类错误码 + 未知码兜底；恶意 `javascript:` / 外域 / 非默认端口 URL 不再渲染成链接；
+  卸载后才返回的检查结果不会写状态；重开设置页不残留结果、不自动请求。
+
 ### 测试
 
-- 新增 29 例。`test/full-access.test.mjs` 6 例：缺省文件、合法文件的规范化 / 去重 / 未知字段、JSON / shape / version / path
-  负例、大小与条数上限、符号链接 / 非普通文件 / 权限 / 属主、路径助手。`test/guard.test.mjs` 10 例：授权路径提权一次并记
+- 新增 37 例。`test/full-access.test.mjs` 7 例：缺省文件、合法文件的规范化 / 去重 / 未知字段、JSON / shape / version / path
+  负例、大小与条数上限、符号链接 / 非普通文件 / 权限 / 属主（含 root 属主检查与 owner-only 模式）、路径助手。`test/guard.test.mjs` 10 例：授权路径提权一次并记
   事件、缺省 / 其它路径 / `project-id` 不提权、无效文件 fail closed 且只告警一次、子代理（含 `excludeSubagents:false`）与
   `enabled:false` / 被拒绝 step 不提权、已是完全权限只标记且手工调低后不再提权、授予失败重试（含 `current()` 持续抛错）、运行时增删路径、cwd 包含
   授权文件不授予、remount 后台账仍每会话一条。`test/bootstrap.test.mjs` 3 例：与已校验 bootstrap 会合只记
   `bootstrap_grant`、门禁拒绝不取消文件授予、文件授予不 arm 故障转移。`test/config.test.mjs` 1 例（`fullAccess` 是未知字段、
-  schema 不声明它）、`test/api.test.mjs` 1 例（HTTP 丢弃该字段、`/state` 报告宿主文件、只有文件能提权、插件不改文件）、
-  `test/stats.test.mjs` 1 例（事件形态 / 白名单 / 去重 / 重启）、`test/client.test.mjs` 7 例（只读标签与指引、已授权/无效状态、
-  中英文案、保存载荷不含该字段、台账标签 / 详情 / 筛选、恶意 `ruleId` 只按文本渲染、缺失 `ruleId` 兜底）。
+  schema 不声明它）、`test/native-schema.test.mjs` 1 例（真实 schema 保留、`sanitizeConfig` 清洗）、`test/api.test.mjs` 1 例
+  （HTTP 丢弃该字段、`/state` 报告宿主文件、只有文件能提权、插件不改文件、读接口不回显未配置路径）、
+  `test/update-check.test.mjs` 2 例（流式有界读取 / 取消、按字节计数）、`test/stats.test.mjs` 1 例（事件形态 / 白名单 / 去重 / 重启）、
+  `test/client.test.mjs` 11 例（只读标签与指引、已授权/无效状态、未配置路径只计数、全部错误码与未知码兜底、恶意链接与文本、
+  卸载后返回、重开不残留、中英文案、保存载荷不含该字段、台账标签 / 详情 / 筛选、恶意 `ruleId` 只按文本渲染、缺失 `ruleId` 兜底）。
 - 测试夹具 `makeCtx` 的权限预设改为按会话记录（`calls.presets`），与宿主一致；`calls.preset` 保留旧语义（初值，之后是最近
   一次设置的值）。新增 `writeFullAccess(home, paths)` 夹具，统一以 `0600` 写入临时 home 的授权文件。
-- 全量 `npm run check`：tests 293/293、package 0 problems、hygiene 0 findings。
+- 全量 `npm run check`：tests 301/301、package 0 problems、hygiene 0 findings。
 
 ## [0.3.1] - 2026-12-11
 

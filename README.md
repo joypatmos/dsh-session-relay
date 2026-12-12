@@ -355,7 +355,8 @@ p0: 0
 | `maxFailovers` | `2` | 0–5 的整数 | 每个会话最多切换次数 |
 | `excludeSubagents` | `true` | 布尔 | 子代理会话不注入、不切换、不统计 |
 
-`fullAccess` **不是**配置字段：HTTP 写入与 schemastery schema 都会把它当作未知字段丢弃。完全权限只由
+`fullAccess` **不是**配置字段：HTTP 写入会被语义校验器丢弃并告警；真实 schemastery 会保留未知字段，但插件挂载后的
+`sanitizeConfig` 会把它清洗掉，所以 profile patch 也不能授权。完全权限只由
 `$DSH_HOME/session-relay/full-access.json` 产生，格式与约束见[「完全权限」（宿主授权文件）](#完全权限宿主授权文件)。
 | `reviewers.strategy` | `first-available` | `first-available` \| `priority` | 复核方选择策略 |
 | `reviewers.effort` | `high` | `off` \| `low` \| `medium` \| `high` \| `max` | 写入接力提醒与 `relay_reviewers` 建议的思考档位 |
@@ -545,13 +546,15 @@ sha256 只覆盖前 512 KB（超出时标为「部分哈希」）。同目录的
   路径做词法 + realpath 双重 containment 并拒绝符号链接，三类文件都有大小上限且读取时校验 size / mtime 不变。
   **门禁拒绝的是自动提权，不是执行**：会话保持默认权限，只多一条说明原因的通知，台账记 `handoff_seen`。
 - **第二条提权路径由你在宿主侧显式开启**：把可信目录的绝对路径写进 `$DSH_HOME/session-relay/full-access.json`
-  （`0600`，属主为当前用户）后，该路径规则命中的非子代理会话在下一个 step 开始时被切到 `danger-full-access`，
-  **不经过上面的门禁**——这是你写下的常设授权，而不是插件替你做的判断。每个会话每次挂载至多授予一次，每次授予记一条
-  `workspace_grant`。移除路径**只阻止之后的授予，不回滚**已经提权的会话；`enabled` 关闭后这条路也一并停止。
+  （`0600`，属主为当前用户；root 运行同样要求属主一致，owner-only 的 `0400`/`0700` 也可）后，该路径规则命中的非子代理会话在下一个 step 开始时被切到 `danger-full-access`，
+  **不经过上面的门禁**——这是你写下的常设授权，而不是插件替你做的判断。每个会话每次挂载至多授予一次；remount 后可能
+  再次 `set`，但台账按会话 key 去重，**每个会话只记一条** `workspace_grant`。移除路径**只阻止之后的授予，不回滚**已经
+  提权的会话；`enabled` 关闭后这条路也一并停止。
 - **这条路径的信任边界是「谁能改这个文件」。** 插件从不写它，HTTP 配置也不接受 `fullAccess`，所以受限会话不能像改配置那样
   在下一 step 给自己提权。文件默认位于 `$DSH_HOME`（通常不在任何工作区内），沙箱内的工作区写权限够不到它；如果某个会话的
   工作目录包含该文件（例如以 `$HOME` 为 cwd），实现会拒绝给这个会话提权。`project-id` 规则永不授权，因为匹配用的
-  `project.yaml` 在工作区内可写。文件无效时 fail closed：不授予任何路径，并在设置页给出错误码。
+  `project.yaml` 在工作区内可写。文件无效时 fail closed：不授予任何路径，并在设置页给出错误码。`/state` 与 `/config`
+  只返回与已配置 `path` 规则匹配的授权路径和文件内总数，文件里其余（未配置的）路径不会被回显。
 - **写接口没有自己的鉴权这一点没有改变。** 本机能向回环端口发写请求的进程仍可修改其他配置，但不能再从 HTTP 打开完全权限；
   唯一能授权的是宿主侧文件。Web 服务绑定在非回环地址时所有写请求都被拒绝。
 - **联网情况**：插件默认不发起网络请求。唯一的联网功能是设置页的「检查更新」：点击后宿主向
@@ -598,8 +601,8 @@ sha256 只覆盖前 512 KB（超出时标为「部分哈希」）。同目录的
   `~/.dsh/session-relay/full-access.json`（或 `$DSH_HOME/session-relay/full-access.json`），写入
   `{"version":1,"paths":["/absolute/trusted/path"]}`，并 `chmod 600`；设置页只展示状态与指引。语义见
   [「完全权限」（宿主授权文件）](#完全权限宿主授权文件)与[安全与隐私](#安全与隐私)。
-- **`workspaces[].fullAccess` 不是配置字段**：如果你的 profile 或 `config.json` 里残留这个字段，它会被当作未知字段丢弃并
-  给出 warning；它不会产生授权。授权只看上面的文件。
+- **`workspaces[].fullAccess` 不是配置字段**：`POST /config` 会把它当未知字段丢弃并告警；profile patch 会被真实
+  schemastery 保留，但插件挂载后的 `sanitizeConfig` 会清洗它。两条路径都不产生授权，授权只看上面的文件。
 - **新增事件类型 `workspace_grant`**：只在宿主授权文件触发提权时产生。若之后回滚到 0.3.1，旧版本加载台账时会把这类行当作
   未知类型丢弃；已经被授予的会话权限不受插件版本影响。
 

@@ -76,8 +76,9 @@ in the "add from recent sessions" dropdown of the settings page.
 #### "Full access" (host authorization file)
 
 Full access is **not a configuration field**: `workspaces[].fullAccess` is never accepted from the panel or from
-`POST /config` — a body that carries it is dropped as an unknown field, with a warning. The only source of authority is
-a read-only host file:
+`POST /config` — a body that carries it is dropped as an unknown field, with a warning. A profile patch is kept by the
+real schemastery, but the mounted plugin removes it in `sanitizeConfig` before any guard reads the config, so neither
+path can authorize. The only source of authority is a read-only host file:
 
 ```json
 // $DSH_HOME/session-relay/full-access.json     default ~/.dsh/session-relay/full-access.json
@@ -601,18 +602,21 @@ at most 200 rows are kept; the result is cached for 60 seconds.
   change. **The gate denies the auto-grant, never the execution**: the session keeps its default preset and only gains a
   notice explaining why, while the ledger records `handoff_seen`.
 - **A second way to full access that you enable on the host side**: list the absolute path of a trusted directory in
-  `$DSH_HOME/session-relay/full-access.json` (`0600`, owned by the current user), and a non-subagent session matching that
+  `$DSH_HOME/session-relay/full-access.json` (mode `0600`, owned by the current user; a root-run Host still requires the
+  same owner, and owner-only `0400`/`0700` are accepted too), and a non-subagent session matching that
   path rule is switched to `danger-full-access` when its next step starts — **without the gate above**. It is a standing
-  authorisation you wrote down, not a judgement the plugin makes for you. At most one lift per session and mount, each one
-  recorded as a `workspace_grant`. Removing the path **only stops the grants still to come; nothing is rolled back**, and
-  with `enabled` off this path stops too.
+  authorisation you wrote down, not a judgement the plugin makes for you. At most one lift per session and mount; a
+  remount can set the preset again, but the ledger dedupes by session key, so **each session gets one** `workspace_grant`
+  row. Removing the path **only stops the grants still to come; nothing is rolled back**, and with `enabled` off this path
+  stops too.
 - **The trust boundary of this path is "who can change that file".** The plugin never writes it, and the HTTP
   configuration does not accept `fullAccess`, so a restricted session cannot arm a lift the way it can edit other
   configuration. The file lives under `$DSH_HOME` (normally outside every workspace), so the sandbox of a restricted
   session cannot reach it; if a session's cwd does contain the file (a session opened at `$HOME`, for example), the
   implementation refuses to lift that session. `project-id` rules are never authorized, because the `project.yaml` that
   matches them is writable from inside the workspace. An invalid file fails closed: no path is authorized, and the
-  settings page shows the error code.
+  settings page shows the error code. `/state` and `/config` return only authorized paths a configured `path` rule can
+  use, plus the file's total count; other (unconfigured) paths in the file are never echoed back.
 - **The write API still has no authentication of its own.** A local process that can send a write request to the loopback
   port can still change other configuration, but it can no longer switch full access on over HTTP; only the host file can
   authorize it. With the web server bound to a non-loopback address every write is refused.
@@ -673,8 +677,9 @@ a file-system browser, multi-user / remote authentication, self-update.
   the settings page only displays the state and the instructions. See
   ["Full access" (host authorization file)](#full-access-host-authorization-file) and
   [Security and privacy](#security-and-privacy).
-- **`workspaces[].fullAccess` is not a configuration field**: a leftover field in a profile or `config.json` is dropped as
-  an unknown field with a warning; it produces no authorization. Only the file above does.
+- **`workspaces[].fullAccess` is not a configuration field**: `POST /config` drops a leftover field as unknown with a
+  warning; a profile patch keeps it through the real schemastery but the mounted plugin removes it in `sanitizeConfig`.
+  Neither produces authorization. Only the file above does.
 - **New event kind `workspace_grant`**: produced only by a lift from the host authorization file. Should you ever roll back
   to 0.3.1, that version drops such rows from the ledger as an unknown kind; the access a session was already granted does
   not depend on the plugin version.

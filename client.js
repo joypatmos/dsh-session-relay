@@ -543,6 +543,27 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * The only release link the panel will render: HTTPS on github.com.
+     *
+     * The host rebuilds a canonical URL from the tag, but the panel does not
+     * trust that blindly: a compromised or older host must not be able to put
+     * `javascript:` or a foreign origin behind a button that looks like this
+     * plugin's release page. Anything else renders as text, with no link.
+     */
+    function safeReleaseHref(value) {
+      if (typeof value !== 'string' || value === '') return null
+      try {
+        const url = new URL(value)
+        if (url.protocol !== 'https:') return null
+        if (url.port !== '') return null
+        if (url.hostname !== 'github.com' && url.hostname !== 'www.github.com') return null
+        return url.href
+      } catch {
+        return null
+      }
+    }
+
+    /**
      * Same-origin JSON call. A rejected fetch is reported as `network_error`
      * (the host is unreachable); an error response keeps the host's
      * `error.code` / `error.message` / `error.details` verbatim — they are
@@ -864,12 +885,13 @@ window.__ModuleLoader__.load({
       'settings.fullAccessInvalid': '文件不可用（{code}）：内容被忽略，当前没有任何规则被授权。',
       'settings.fullAccessUnknown': '授权状态尚未加载。',
       'settings.fullAccessPaths': '已授权路径（{n}）',
+      'settings.fullAccessHidden': '另有 {n} 条路径没有匹配任何已配置的路径规则，未在此显示。',
       'settings.fullAccessRuleOn': '已授权',
       'settings.fullAccessRuleOff': '未授权',
       'settings.fullAccessRuleProject': '项目标记规则不可授权',
       'settings.fullAccessRuleProjectHint': '项目标记来自工作区可写的 project.yaml，不能作为完全权限的授权凭据；请改用路径规则。',
       'settings.fullAccessActive': '有 {n} 条规则已获完全权限：命中它们的会话会在 step 开始时切到 danger-full-access，且已授予的不会回滚；只对可信目录启用。',
-      'settings.fullAccessSessionGuard': '工作目录包含授权文件的会话不会被提权；文件须由你创建并设为 0600（owner 读写，group/other 无权限）。',
+      'settings.fullAccessSessionGuard': '工作目录包含授权文件的会话不会被提权；文件须由你创建，属主为当前用户，group/other 无权限（0600；owner-only 的 0400/0700 也可）。',
       'settings.workspacesEmpty': '还没有工作区规则：没有规则时不会有会话被监控。',
       'settings.addPath': '添加路径规则',
       'settings.addProject': '添加项目标记规则',
@@ -1217,12 +1239,13 @@ window.__ModuleLoader__.load({
       'settings.fullAccessInvalid': 'The file is unusable ({code}): its content is ignored and no rule is authorized.',
       'settings.fullAccessUnknown': 'The authorization state has not loaded yet.',
       'settings.fullAccessPaths': 'Authorized paths ({n})',
+      'settings.fullAccessHidden': '{n} more path(s) match no configured path rule and are not shown here.',
       'settings.fullAccessRuleOn': 'Authorized',
       'settings.fullAccessRuleOff': 'Not authorized',
       'settings.fullAccessRuleProject': 'Project rules cannot be authorized',
       'settings.fullAccessRuleProjectHint': 'A project id comes from a project.yaml inside the workspace, so it cannot authorize full access; use a path rule instead.',
       'settings.fullAccessActive': '{n} rule(s) have full access: matching sessions switch to danger-full-access when their step starts, and a granted session is not rolled back; trusted directories only.',
-      'settings.fullAccessSessionGuard': 'A session whose working directory contains the authorization file is never lifted. The file must be created by you with mode 0600 (owner read/write, no group/other access).',
+      'settings.fullAccessSessionGuard': 'A session whose working directory contains the authorization file is never lifted. The file must be created by you, owned by the current user, with no group/other access (mode 0600; owner-only 0400/0700 are accepted too).',
       'settings.workspacesEmpty': 'No workspace rule yet: without a rule no session is monitored.',
       'settings.addPath': 'Add path rule',
       'settings.addProject': 'Add project-id rule',
@@ -3200,6 +3223,11 @@ window.__ModuleLoader__.load({
       const unmatched = seen.filter(row => row.matched !== true && !rules.some(rule => rule.match !== 'project-id' && String(rule.path ?? '').trim() === row.cwd))
       const authorizedPaths = new Set(Array.isArray(fullAccess?.paths) ? fullAccess.paths : [])
       const authorizedCount = rules.filter(rule => rule.match !== 'project-id' && authorizedPaths.has(String(rule.path ?? '').trim())).length
+      // `pathCount` is the file's total; the host only reports paths that a
+      // configured rule can use, so an old host without the count falls back
+      // to what it did report.
+      const pathCount = Number.isFinite(fullAccess?.pathCount) ? fullAccess.pathCount : authorizedPaths.size
+      const hiddenCount = Number.isFinite(fullAccess?.hiddenCount) ? fullAccess.hiddenCount : 0
       return h('section', { className: 'sr-card', 'aria-labelledby': 'sr-workspaces-title' },
         h('h3', { className: 'sr-card-title', id: 'sr-workspaces-title' }, t('settings.workspaces'), ` (${formatInt(rules.length, locale)}/${formatInt(LIMITS.maxWorkspaces, locale)})`),
         h('p', { className: 'sr-card-hint' }, t('settings.workspacesHint')),
@@ -3279,10 +3307,11 @@ window.__ModuleLoader__.load({
             : null,
           fullAccess?.status === 'ok'
             ? h('div', null,
-              h('p', { className: 'sr-hint' }, t('settings.fullAccessPaths', { n: formatInt(Array.isArray(fullAccess.paths) ? fullAccess.paths.length : 0, locale) })),
+              h('p', { className: 'sr-hint' }, t('settings.fullAccessPaths', { n: formatInt(pathCount, locale) })),
               Array.isArray(fullAccess.paths) && fullAccess.paths.length > 0
                 ? h('ul', { className: 'sr-fullaccess-paths' }, fullAccess.paths.map(path => h('li', { key: path }, h('code', null, path))))
-                : null)
+                : null,
+              hiddenCount > 0 ? h('p', { className: 'sr-hint' }, t('settings.fullAccessHidden', { n: formatInt(hiddenCount, locale) })) : null)
             : null,
           h('pre', { className: 'sr-fullaccess-example' }, t('settings.fullAccessFileExample')),
           authorizedCount > 0 ? h('p', { className: 'sr-warn', role: 'status' }, t('settings.fullAccessActive', { n: formatInt(authorizedCount, locale) })) : null,
@@ -3478,13 +3507,14 @@ window.__ModuleLoader__.load({
           ? t('update.checkedAt', { time: formatDateTime(data.checkedAt, locale, { withSeconds: false }) })
           : ''
         const suffix = [checkedAt, data.cached === true ? t('update.cached') : ''].filter(part => part !== '').join(' · ')
+        const href = available ? safeReleaseHref(data.url) : null
         result = h('div', { className: 'sr-update-result', 'data-tone': available ? 'available' : 'current', role: 'status' },
           h('span', { className: 'sr-update-line' }, available
             ? t('update.available', { latest: data.latest, current: data.current })
             : t('update.latest', { version: data.latest })),
-          available
-            ? h('a', { className: 'sr-button sr-button-primary', href: data.url, target: '_blank', rel: 'noreferrer noopener' }, t('update.open'))
-            : null,
+          href === null
+            ? null
+            : h('a', { className: 'sr-button sr-button-primary', href, target: '_blank', rel: 'noreferrer noopener' }, t('update.open')),
           suffix === '' ? null : h('span', { className: 'sr-hint' }, suffix))
       } else if (status === 'error' && error !== null) {
         let message

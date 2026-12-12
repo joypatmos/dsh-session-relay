@@ -48,7 +48,7 @@
   **门禁拒绝的是自动提权，不是执行**：会话保持默认权限，只多一条说明原因的通知。
   门禁证明的是流程一致性，不是复核质量——审批与回执由同一封包会话写入。
 - **提权的第二条路径由用户在宿主侧显式开启（0.3.2）。** 把可信目录的绝对路径写进
-  `$DSH_HOME/session-relay/full-access.json`（`0600`、属主为当前用户、非符号链接）后，与该路径精确匹配的
+  `$DSH_HOME/session-relay/full-access.json`（`0600`、属主为当前用户、非符号链接；root 运行同样要求属主一致，owner-only 的 `0400`/`0700` 也接受）后，与该路径精确匹配的
   `path` 规则命中的非子代理会话在下一个 step 开始时被切到 `danger-full-access`，**不经过上面的门禁**，并记一条
   `workspace_grant`（每会话首次一条；remount 后的重复授予按 key 去重）。插件只读这个文件，从不创建或修改它。
   它只对非子代理会话生效，每次挂载内每个会话至多一次；移除路径只阻止之后的授予，已提权的会话不回滚。
@@ -68,7 +68,7 @@
 | 位置 | 关注点 |
 | --- | --- |
 | `src/handoff-gate.js` | bootstrap 门禁：路径三重校验、有界读取、回执绑定与终审块解析（`index.js` 的 `verifyBootstrap` 是其薄封装） |
-| `src/full-access.js` | 宿主授权文件的读取与校验：绝对路径、精确匹配、`0600` / 属主 / 非符号链接 / 大小 / 条数上限、无效文件 fail closed |
+| `src/full-access.js` | 宿主授权文件的读取与校验：绝对路径、精确匹配、owner-only 模式（`0400`/`0600`/`0700`）/ 属主（含 root 运行）/ 非符号链接 / 大小 / 条数上限、无效文件 fail closed |
 | `index.js`（`agent/pre-step`） | 授权文件触发的授予：`enabled` / 子代理 / 未命中 / cwd 含文件的早退、每会话一次、已是完全权限时只标记、`workspace_grant` 事件 |
 | `src/http.js` | 同源门卫、请求体限制、错误脱敏 |
 | `src/zstd-frames.js`、`src/backfill.js` | 对截断 / 损坏日志的解码与只读约束 |

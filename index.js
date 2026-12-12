@@ -466,14 +466,35 @@ export function mount(ctx, config, options = {}) {
     return result
   }
 
-  /** What the panel is allowed to know about the authorisation file. */
+  /**
+   * What the panel is allowed to know about the authorisation file.
+   *
+   * The file is the user's own host-side list and may hold dormant or private
+   * paths that no configured rule can use. The unauthenticated read API must
+   * not turn into a disclosure of that list, so only paths a configured
+   * `path` rule can actually use are returned (plus the total count), never
+   * the raw file entries.
+   */
   function fullAccessView() {
     const result = loadFullAccess()
+    const visible = []
+    const matched = new Set()
+    for (const rule of get().workspaces) {
+      if (rule.match !== 'path') continue
+      const path = String(rule.path ?? '').trim()
+      if (path === '') continue
+      const normalized = resolve(path)
+      if (!result.grants.has(normalized) || matched.has(normalized)) continue
+      matched.add(normalized)
+      visible.push(path)
+    }
     return {
       file: `${DATA_DIR_NAME}/${FULL_ACCESS_FILE}`,
       status: result.status,
       error: result.error === null ? null : { code: result.error.code, message: result.error.message },
-      paths: result.paths,
+      pathCount: result.paths.length,
+      paths: visible,
+      hiddenCount: Math.max(0, result.paths.length - matched.size),
     }
   }
 

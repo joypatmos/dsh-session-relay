@@ -102,12 +102,13 @@ export function readFullAccessFile(file, options = {}) {
     return failed('too_large', `The full-access file must be at most ${FULL_ACCESS_MAX_BYTES} bytes`)
   }
   if (platform !== 'win32') {
-    if (uid !== null && uid !== 0 && typeof stat.uid === 'number' && stat.uid !== uid) {
+    if (uid !== null && typeof stat.uid === 'number' && stat.uid !== uid) {
       return failed('not_owner', 'The full-access file must be owned by the current user')
     }
     const mode = Number(stat.mode) & 0o777
-    // 0600 (owner read/write) is the documented shape; 0400 is accepted too,
-    // and 0700 is harmless. Group/other access is the part that matters.
+    // The file must be owner-only: 0400/0600/0700 are accepted, because the
+    // part that matters is that group and others have no access. A root-run
+    // Host is still held to the same owner check above.
     if ((mode & 0o077) !== 0) {
       return failed('insecure_mode', 'The full-access file must not be accessible by group or others (chmod 600)', { mode: mode.toString(8).padStart(3, '0') })
     }

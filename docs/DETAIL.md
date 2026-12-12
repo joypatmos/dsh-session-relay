@@ -8,7 +8,7 @@ A DeepSeek Harness plugin that tells the model to hand a session over to a fresh
 - **守卫**：会话的工作目录命中工作区规则、且上下文压力达到硬线时，向当前步骤注入一条接力提醒；每个会话通常只注入一次。
 - **工作区规则**：绝对路径前缀，或 `project.yaml` 里的项目标记。0.3.1 起默认没有规则，需要自己添加一条后才会有会话被监控。
   完全权限不是配置字段，而是宿主侧只读文件 `$DSH_HOME/session-relay/full-access.json`（`{"version":1,"paths":[...]}`，
-  `0600`）：路径与某条 `path` 规则精确匹配时，命中的非子代理会话在下一个 step 开始时自动获得 `danger-full-access`，
+  `0600`，属主为当前用户；root 运行同样要求属主一致，owner-only 的 `0400`/`0700` 也可）：路径与某条 `path` 规则精确匹配时，命中的非子代理会话在下一个 step 开始时自动获得 `danger-full-access`，
   并记一条 `workspace_grant` 事件。这是不经审批门禁的提权路径，**只对可信路径启用**；移除路径只阻止之后的授予，
   已提权的会话不回滚。`project-id` 规则不可授权，cwd 包含该文件的会话也不会被提权。
 - **三条阈值**：软线 / 硬线 / 紧急线均可调，保存后热生效。
@@ -50,7 +50,8 @@ A DeepSeek Harness plugin that tells the model to hand a session over to a fresh
 - **Guard**: injects one relay notice into the current step when the context pressure of a monitored session reaches the hard line.
 - **Workspace rules**: an absolute path prefix or the `project.yaml` project marker. 0.3.1 ships no default rule: add one first, or no session is monitored.
   Full access is not a configuration field but a read-only host file, `$DSH_HOME/session-relay/full-access.json`
-  (`{"version":1,"paths":[...]}`, mode `0600`): when a path matches a `path` rule exactly, a matching non-subagent session
+  (`{"version":1,"paths":[...]}`, mode `0600`, owned by the current user; a root-run Host still requires the same owner,
+  and owner-only `0400`/`0700` are accepted too): when a path matches a `path` rule exactly, a matching non-subagent session
   gets `danger-full-access` when its next step starts, recorded as one `workspace_grant` event. This is a way to full access
   that bypasses the approval gate — **enable it for trusted paths only**; removing the path only stops later grants and never
   rolls a lifted session back. `project-id` rules cannot be authorized, and a cwd containing the file is never lifted.

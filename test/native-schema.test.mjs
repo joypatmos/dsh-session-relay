@@ -313,6 +313,34 @@ test('the native schema on the real @deepseek-ai/schemastery', async (t) => {
     assert.equal(repaired.ok, true)
     assert.deepEqual(repaired.config.reviewers.candidates, JSON.parse(JSON.stringify(defaultConfig().reviewers.candidates)), 'the default candidates are back at startup')
   })
+
+  await t.test('an unknown fullAccess is kept by the real schema but sanitized before any guard reads it', () => {
+    const raw = {
+      ...defaultConfig(),
+      fullAccess: true,
+      workspaces: [{ id: 'demo', match: 'path', path: '/tmp/demo-workspace', label: 'Demo', fullAccess: true }],
+    }
+    // Layer 1: the real schemastery does not strip unknown keys, so a profile
+    // patch can carry the field into the resolved config. The security claim
+    // must not rest on the schema dropping it.
+    const resolved = Config(raw)
+    assert.equal(resolved.fullAccess, true, 'schemastery keeps the unknown top-level key')
+    assert.equal(resolved.workspaces.get()[0].fullAccess, true, '…and the unknown key on a rule')
+    // Layer 2: the mounted plugin sanitizes before any guard reads the config.
+    const clean = sanitizeConfig(raw)
+    assert.equal(clean.ok, true)
+    assert.equal('fullAccess' in clean.config, false, 'the mounted config has no top-level flag')
+    assert.equal('fullAccess' in clean.config.workspaces[0], false, 'the mounted config has no per-rule flag')
+    assert.deepEqual(
+      clean.warnings.filter(issue => issue.field.endsWith('fullAccess')).map(issue => issue.code).sort(),
+      ['unknown_field', 'unknown_field'],
+      'both leftovers are reported as unknown fields',
+    )
+    // The HTTP path drops it in the semantic validator, before the editor.
+    const merged = validateAndMerge(DEMO, { fullAccess: true, workspaces: [{ ...DEMO.workspaces[0], fullAccess: true }] })
+    assert.equal('fullAccess' in merged.config, false)
+    assert.equal('fullAccess' in merged.config.workspaces[0], false)
+  })
 })
 
 test('RELAY_REQUIRE_NATIVE_SCHEMA=1: a peer that cannot be loaded fails the run instead of skipping it', () => {
