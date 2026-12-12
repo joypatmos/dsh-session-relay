@@ -99,6 +99,7 @@ export function defaultConfig() {
       bootstrapMarker: DEFAULT_BOOTSTRAP_MARKER,
       approvalSuffix: DEFAULT_APPROVAL_SUFFIX,
     },
+    decision: { enabled: true, enforce: true },
     stats: { retentionDays: 180, maxSessions: 2_000, rescanMinutes: 5, autoBackfill: true },
     ui: { refreshMs: 15_000 },
   }
@@ -371,6 +372,22 @@ function validatePolicy(value, error, warn) {
   return { policyPath, bootstrapMarker, approvalSuffix }
 }
 
+function validateDecision(value, error, warn) {
+  const defaults = defaultConfig().decision
+  if (value === undefined) return clone(defaults)
+  if (!isPlainObject(value)) {
+    error('decision', 'invalid_type', 'decision must be an object')
+    return undefined
+  }
+  const src = mergeConfig(defaults, value, { warn })
+  const enabled = typeof src.enabled === 'boolean' ? src.enabled : undefined
+  if (enabled === undefined) error('decision.enabled', 'not_boolean', 'decision.enabled must be a boolean')
+  const enforce = typeof src.enforce === 'boolean' ? src.enforce : undefined
+  if (enforce === undefined) error('decision.enforce', 'not_boolean', 'decision.enforce must be a boolean')
+  if (enabled === undefined || enforce === undefined) return undefined
+  return { enabled, enforce }
+}
+
 function validateStats(value, error, warn) {
   const defaults = defaultConfig().stats
   if (value === undefined) return clone(defaults)
@@ -464,6 +481,8 @@ export function validateConfig(input) {
   if (reviewers !== undefined) out.reviewers = reviewers
   const policy = validatePolicy(src.policy, error, warn)
   if (policy !== undefined) out.policy = policy
+  const decision = validateDecision(src.decision, error, warn)
+  if (decision !== undefined) out.decision = decision
   const stats = validateStats(src.stats, error, warn)
   if (stats !== undefined) out.stats = stats
   const ui = validateUi(src.ui, error, warn)
@@ -573,6 +592,10 @@ export function buildConfigSchema(Schema) {
     bootstrapMarker: Schema.string().min(1).max(64).default(DEFAULT_BOOTSTRAP_MARKER),
     approvalSuffix: Schema.string().min(1).max(32).default(DEFAULT_APPROVAL_SUFFIX),
   })
+  const Decision = Schema.object({
+    enabled: Schema.boolean().default(true),
+    enforce: Schema.boolean().default(true),
+  })
   const Stats = Schema.object({
     retentionDays: Schema.number().step(1).min(LIMITS.minRetentionDays).max(LIMITS.maxRetentionDays).default(180),
     maxSessions: Schema.number().step(1).min(LIMITS.minMaxSessions).max(LIMITS.maxMaxSessions).default(2_000),
@@ -595,6 +618,7 @@ export function buildConfigSchema(Schema) {
     excludeSubagents: Schema.boolean().default(true).volatile(),
     reviewers: Reviewers.volatile(),
     policy: Policy.volatile(),
+    decision: Decision.volatile(),
     stats: Stats.volatile(),
     ui: Ui.volatile(),
   })

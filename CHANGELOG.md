@@ -12,6 +12,30 @@
 - 非 loopback 部署下的鉴权与显式放行。
 - 可配置的路由链。
 
+## [0.4.0] - 2026-12-12
+
+### 新增
+
+- **决策交互约束（decision gate）**：命中工作区规则的会话默认启用两段式决策约束：
+  1. **每回合首步规则注入（`agent/pre-step`）**：在每个回合首次见到该会话时追加一条 `[DSH-RELAY-DECISION]` 规则消息，要求凡需要用户拍板的事项必须调用 `ask_user_question` 给出 2–4 个选项，不得仅在正文列出选项后停在回合末；若确已完成或用户已明确停止，则显式声明「已完成，无需决策」。使用独立 `source.kind = 'session-relay-decision'`（`form: 'notice'`），绝不复用 `session-relay`，因此不会压制 `relay_due`。
+  2. **回合末催办（`agent/turn-stopping`）**：当本回合即将结束且从 `session.seq - 1` 向前扫描至 `turn/start` 或 `0`（安全上限 20,000 条事件）确认本回合未调用 `ask_user_question` 时，通过 `agent.steer` 至多尝试催办一次；成功时记录 `decision_nudge` 台账事件（key `decision_nudge#<sessionId>#<turn>`）。
+- **配置项 `decision: { enabled: true, enforce: true }`**：默认全开；纳入语义校验、`sanitizeConfig` 与 schemastery 原生 schema（顶层 `.volatile()`）。`decision.enabled = false` 时关闭注入与催办；`decision.enforce = false` 时仅注入规则、不催办。
+- **`relay_status` 与面板支持**：`relay_status` 输出新增 `decision: { enabled, enforce }` 并在描述末尾说明该约束；设置页「高级」卡片新增两个开关；`EVENT_KINDS` 与台账筛选新增 `decision_nudge`（中「决策催办」/ 英「Decision nudge」）。
+
+### 行为边界
+
+- **跨挂载与淘汰的幂等去重**：同一挂载内由两张 5,000 条上限的 per-session Map 快速去重（超出后按顺序淘汰最旧条目）；跨重挂载或 Map 淘汰后，动作前会再查会话面（`surfaceMessages`）是否已有本 turn 的 `decision_rule` / `decision_nudge` `relay-meta` 消息，已有则同步 Map 并跳过，不再重复注入或催办。
+- **至多一次尝试**：通过全部跳过条件后即记入本回合已尝试；`agent.steer` 缺失或抛错只写告警日志、同回合不重试、不记台账。
+- **插件在回合中途挂载时**（首次见到 `step > 1`）若会话面尚未有本 turn 的规则消息，也会为该回合注入一次，随后同回合不再重复注入。
+- **安全扫描边界（宁漏催、不误催）**：若本回合已经调用过 `ask_user_question`，回合末催办直接跳过；扫描设 20,000 条安全上限，触顶、`session.seq` 不可用或事件读取异常时均视为「未知」并写告警跳过催办（只可能漏催，不会误催）。
+- **纯问答回合也至多尝试一次**：在命中工作区且 `decision.enforce` 开启时，未调用 `ask_user_question` 的纯问答回合在回合末会被尝试催办一次，要求回复一行「已完成，无需决策」后结束；扫描未知时跳过本次、`agent.steer` 失败同回合不重试，因此不保证出现。如不需要催办，可在「设置 → 高级」关闭「回合末催办」。
+- **防御式隔离**：事件读取异常/未知跳过且告警、`agent.steer` 缺失或抛错告警不重试不记事件，均不阻断 step 或 turn；`enabled = false`、未命中工作区、被排除的子代理、已中止信号均不触发。
+
+### 升级注意
+
+- **0.4.0 默认开启决策交互约束与回合末催办**（`decision: { enabled: true, enforce: true }`），命中已配置工作区规则的会话升级后立即生效。若只想保留规则注入而不希望回合末自动 `steer`，可在「设置 → 高级」关闭「回合末催办（decision gate）」；若要完全关闭该约束，关闭「工作区决策交互约束」即可。
+- **新增事件类型 `decision_nudge`**：若回滚到 0.3.2 及更早版本，旧版本加载台账时会把这类行当作未知类型丢弃，不影响其余数据。
+
 ## [0.3.2] - 2026-12-12
 
 ### 新增

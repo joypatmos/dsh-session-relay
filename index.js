@@ -16,14 +16,16 @@
  *    read-only host authorisation file (the user's standing authorisation for
  *    a trusted directory), and folds one relay notice into the step when the
  *    context pressure reaches the hard line. A gate denial adds a separate
- *    notice and still records why. `agent/request-error` performs the bounded
- *    A → B → C failover.
+ *    notice and still records why. A matched workspace also gets one decision
+ *    rule per turn, and `agent/turn-stopping` steers one decision nudge when
+ *    a turn is about to end without asking the user. `agent/request-error`
+ *    performs the bounded A → B → C failover.
  * 3. Tools: `relay_status`, `relay_route`, `relay_stats`, `relay_reviewers`.
  * 4. HTTP API under `/api/dsh-session-relay` (same-origin guarded) for the
  *    web client, plus the backfill and handoff scans behind the statistics.
  *
  * Every observer path is defensive: a failure logs and returns the untouched
- * decision, so the plugin can never break a model step.
+ * decision, so the plugin can never break a model step or turn.
  *
  * Only Node built-ins and ./src/*.js are imported.
  */
@@ -43,8 +45,9 @@ import { evaluateBootstrap } from './src/handoff-gate.js'
 import { SCAN_CACHE_MS, handoffRoots, scanHandoffs } from './src/handoffs.js'
 import { HttpError, PREFIX, createRouter, sanitizeMessage } from './src/http.js'
 import {
-  ROUTES, alreadyInjected, bootstrapMessageOf, buildFailoverMessage, buildHandoffGateMessage,
-  buildRelayDueMessage, isRouteFailure, surfaceMessages, scheduledPrompt, textOf,
+  ROUTES, alreadyInjected, bootstrapMessageOf, buildDecisionNudgeMessage, buildDecisionRuleMessage,
+  buildFailoverMessage, buildHandoffGateMessage, buildRelayDueMessage, hasDecisionMessage, isRouteFailure,
+  surfaceMessages, scheduledPrompt, textOf,
 } from './src/protocol.js'
 import { ReviewerDirectory } from './src/reviewers.js'
 import { SESSIONS_LIMIT, StatsStore, rangeStart } from './src/stats.js'
@@ -54,9 +57,11 @@ import { WorkspaceMatcher, createdAtOf, isSubagentHeader, pathWithin } from './s
 export const name = 'session-relay'
 export const inject = ['tools', 'tokenMeter', 'llm']
 /** Keep in sync with package.json (the packaging test asserts it). */
-export const version = '0.3.2'
+export const version = '0.4.0'
 export const REPOSITORY_URL = 'https://github.com/joypatmos/dsh-session-relay'
 export const START_DELAY_MS = 30_000
+const DECISION_MAP_LIMIT = 5_000
+const TURN_SCAN_LIMIT = 20_000
 
 // ---------------------------------------------------------------------------
 // Native schema (optional peer)
@@ -225,6 +230,10 @@ export function mount(ctx, config, options = {}) {
   /** Last authorisation-file error announced, so a bad file warns once. */
   let fullAccessWarned = null
   const failoverCounts = new Map()
+  /** Per-session last turn that received the decision rule (bounded to 5000). */
+  const decisionRuleTurns = new Map()
+  /** Per-session last turn that received a turn-stopping decision nudge (bounded to 5000). */
+  const decisionNudgeTurns = new Map()
   let current = defaultConfig()
   let webServer = null
   let disposed = false
@@ -823,10 +832,84 @@ export function mount(ctx, config, options = {}) {
         folded.push(message)
       }
 
+      if (cfg.decision.enabled) {
+        const turn = typeof payload.turn === 'number' && Number.isFinite(payload.turn) ? payload.turn : 1
+        if (decisionRuleTurns.get(sessionId) !== turn) {
+          const existingRule = hasDecisionMessage(agent, 'decision_rule', turn)
+          if (existingRule === null) {
+            // A partial surface read is not evidence that the rule is absent:
+            // warn, leave the Map unmarked, and let a later step retry.
+            safeWarn(ctx, 'session-relay: decision surface unavailable; skip rule injection')
+          } else {
+            rememberTurn(decisionRuleTurns, sessionId, turn)
+            if (!existingRule) folded.push(buildDecisionRuleMessage({ turn }))
+          }
+        }
+      }
+
       return folded.length === 0 ? decision : { ...decision, messages: [...decision.messages, ...folded] }
     } catch (error) {
       safeWarn(ctx, 'session-relay: pre-step guard failed', error)
       return decision
+    }
+  })
+
+  ctx.on('agent/turn-stopping', async (payload) => {
+    try {
+      const cfg = get()
+      if (!cfg.enabled || !cfg.decision.enabled || !cfg.decision.enforce) return
+      if (payload?.signal?.aborted) return
+      const agent = payload?.agent
+      const session = agent?.session
+      const header = session?.header
+      const sessionId = session?.id
+      if (typeof sessionId !== 'string' || sessionId === '') return
+      if (cfg.excludeSubagents && isSubagentHeader(header)) return
+      const cwd = header?.cwd
+      const workspace = matcher.match(cwd)
+      if (!workspace.matched) return
+      const turn = payload?.turn
+      if (typeof turn !== 'number' || !Number.isFinite(turn)) return
+      if (decisionNudgeTurns.get(sessionId) === turn) return
+      const existingNudge = hasDecisionMessage(agent, 'decision_nudge', turn)
+      if (existingNudge === null) {
+        // Unknown is not "absent": skip this nudge rather than risk a duplicate.
+        safeWarn(ctx, 'session-relay: decision surface unavailable; skip decision nudge')
+        return
+      }
+      if (existingNudge) {
+        rememberTurn(decisionNudgeTurns, sessionId, turn)
+        return
+      }
+      const asked = turnAskedUser(session, turn)
+      if (asked === true) return
+      if (asked === null) {
+        safeWarn(ctx, 'session-relay: decision scan unavailable')
+        return
+      }
+      rememberTurn(decisionNudgeTurns, sessionId, turn)
+      if (typeof agent.steer !== 'function') {
+        safeWarn(ctx, 'session-relay: decision nudge skipped (agent.steer unavailable)')
+        return
+      }
+      const message = buildDecisionNudgeMessage({ turn })
+      try {
+        agent.steer(message)
+      } catch (error) {
+        safeWarn(ctx, 'session-relay: decision nudge steer failed', error)
+        return
+      }
+      stats.append({
+        kind: 'decision_nudge',
+        key: `decision_nudge#${sessionId}#${turn}`,
+        origin: 'live',
+        sessionId,
+        cwd,
+        workspaceId: workspace.workspaceId,
+        meta: { turn },
+      })
+    } catch (error) {
+      safeWarn(ctx, 'session-relay: turn-stopping guard failed', error)
     }
   })
 
@@ -902,8 +985,8 @@ export function mount(ctx, config, options = {}) {
       description:
         'Read this session\'s relay state: context pressure against the live soft/hard/emergency thresholds, the workspace rule that matched, '
         + 'whether the relay notice was already injected, the effective permission preset, the lead route chain, the reviewer catalog '
-        + '(catalog registration only — quota and credentials are NOT verified), and a statistics summary. Use it at turn start and after large steps; '
-        + 'exit-state mapping is in the policy document named by `policy`.',
+        + '(catalog registration only — quota and credentials are NOT verified), the decision-gate settings, and a statistics summary. Use it at turn start and after large steps; '
+        + 'exit-state mapping is in the policy document named by `policy`. When `decision.enabled` is true for a matched workspace, choices that require user sign-off must go through `ask_user_question` (and `decision.enforce` attempts at most one turn-end nudge per turn when none was called).',
       parameters: EMPTY_PARAMETERS,
       output: { schema: OPEN_OUTPUT, render: okRender },
       execute: async (_args, exec) => {
@@ -957,6 +1040,7 @@ export function mount(ctx, config, options = {}) {
           autoFullAccess: cfg.autoFullAccess,
           autoFailover: cfg.autoFailover,
           maxFailovers: cfg.maxFailovers,
+          decision: { enabled: cfg.decision.enabled, enforce: cfg.decision.enforce },
           routes: ROUTES.map(route => ({ ...route })),
           persistence: persistence().mode,
           configSource: persistence().mode === 'native' ? 'profile patch (config editor)' : 'file fallback',
@@ -1016,7 +1100,7 @@ export function mount(ctx, config, options = {}) {
       description:
         'Read the relay statistics ledger. action=summary returns the totals and the by-day / by-workspace / by-reviewer breakdown of a range '
         + '(24h | 7d | 30d | all); action=sessions lists monitored sessions; action=ledger returns the newest events (relay_due, bootstrap_grant, '
-        + 'workspace_grant, bootstrap_seen, failover, reviewer_pick). Handoffs come from the on-disk handoff scan, never from bootstrap events.',
+        + 'workspace_grant, bootstrap_seen, failover, reviewer_pick, decision_nudge). Handoffs come from the on-disk handoff scan, never from bootstrap events.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -1137,6 +1221,52 @@ export function mount(ctx, config, options = {}) {
     dataDir,
     sessionsDir,
   }
+}
+
+function rememberTurn(map, sessionId, turn) {
+  if (map.has(sessionId)) map.delete(sessionId)
+  map.set(sessionId, turn)
+  while (map.size > DECISION_MAP_LIMIT) {
+    const oldest = map.keys().next().value
+    if (oldest === undefined) break
+    map.delete(oldest)
+  }
+}
+
+/**
+ * Backward scan of `session` events from `session.seq - 1` down to `turn/start`
+ * or `0` (with a safety cap of `TURN_SCAN_LIMIT` events) to determine whether
+ * the current turn already invoked `ask_user_question`.
+ *
+ * Returns a tri-state:
+ * - `true`  — found `tool/call` for `ask_user_question` in `turn`;
+ * - `false` — reached `turn/start` or seq `0` without seeing one;
+ * - `null`  — indeterminate (`eventAt` missing or threw, `session.seq` not a
+ *             non-negative safe integer, a hole in the scanned range, or hit
+ *             `TURN_SCAN_LIMIT` before `turn/start`/seq 0).
+ */
+function turnAskedUser(session, turn) {
+  if (typeof session?.eventAt !== 'function') return null
+  const nextSeq = session.seq
+  if (!Number.isSafeInteger(nextSeq) || nextSeq < 0) return null
+  if (nextSeq === 0) return false
+  const start = nextSeq - 1
+  const floor = Math.max(0, start - TURN_SCAN_LIMIT + 1)
+  for (let seq = start; seq >= floor; seq -= 1) {
+    let event
+    try {
+      event = session.eventAt(seq)
+    } catch {
+      return null
+    }
+    // A hole means an ask could be hiding there: unknown, not "not asked".
+    if (!event) return null
+    if (event.type === 'tool/call' && event.data?.turn === turn && event.data?.name === 'ask_user_question') {
+      return true
+    }
+    if (event.type === 'turn/start') return false
+  }
+  return floor > 0 ? null : false
 }
 
 function grantFullAccess(ctx, agent) {

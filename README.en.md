@@ -30,6 +30,7 @@ configurable, with a sidebar panel that keeps the statistics and ledgers.
 - [Statistics](#statistics)
 - [Security and privacy](#security-and-privacy)
 - [Known limitations and backlog](#known-limitations-and-backlog)
+- [Upgrading from 0.3.2](#upgrading-from-032)
 - [Upgrading from 0.3.1](#upgrading-from-031)
 - [Upgrading from 0.3.0](#upgrading-from-030)
 - [Migrating from 0.1.0](#migrating-from-010)
@@ -41,6 +42,7 @@ configurable, with a sidebar panel that keeps the statistics and ledgers.
 | Capability | What it does |
 | --- | --- |
 | Workspace rules | Two ways to match: an absolute path prefix, or the project marker in `project.yaml`. 0–20 rules, matched in order, effective as soon as they are saved; a path can be authorized for "Full access" in a read-only host file |
+| Decision gate | Enabled by default for matched workspaces: injects a per-turn rule (independent `source.kind`) requiring `ask_user_question` with 2–4 options for decisions, and attempts at most one nudge on `agent/turn-stopping` (recording `decision_nudge` on success) if the turn is ending without asking |
 | Three lines | Soft / hard / emergency, all adjustable (default 430k / 450k / 480k), validated on both the client and the host |
 | Reviewer candidates | Enable, reorder and add your own provider/model entries; strategy "first available (probed)" or "fixed priority" |
 | Panel | Sidebar entry "Session Relay" with four tabs: Overview / Statistics / Settings / Ledger, in Chinese and English, following the light/dark theme |
@@ -114,6 +116,22 @@ for a **trusted directory**. It needs no bootstrap prompt and does not go throug
 > **This is a way to full access that bypasses the approval gate: enable it for trusted paths only.** From then on,
 > every non-subagent session whose cwd lies in that path (subdirectories included) runs with full access; the plugin
 > does not judge each one. See [Security and privacy](#security-and-privacy).
+
+### Decision gate
+
+Sessions matching a workspace rule enable a two-stage decision interaction gate by default (both `decision.enabled` and `decision.enforce` default to `true`, and can be toggled under Settings → Advanced):
+
+1. **First-step rule injection (`agent/pre-step`)**: on the first observed step of each turn for a session (including a mid-turn mount where the first observed step has `step > 1`), the guard appends one `[DSH-RELAY-DECISION]` rule message instructing the model to use `ask_user_question` with 2–4 mutually exclusive, actionable options whenever user sign-off is needed, or to state "已完成，无需决策" at turn end if done or stopped by the user.
+2. **Turn-end nudge (`agent/turn-stopping`)**: when `decision.enforce` is enabled and the turn is about to stop, the listener scans backward from `session.seq - 1` to `turn/start` or `0` (with a 20,000-event safety cap). Only when it confirms that no `tool/call` for `ask_user_question` occurred in this turn does it attempt `agent.steer(...)` once, appending a `decision_nudge` ledger event (`key: decision_nudge#<sessionId>#<turn>`) on success.
+
+Key boundaries:
+
+- **Independent `source.kind`**: both the rule and the nudge use `session-relay-decision` (`form: 'notice'`), never `session-relay`, so they never trigger `alreadyInjected()` and never suppress `relay_due`.
+- **Fast in-mount dedupe + cross-remount/eviction idempotency**: within one mount, two per-session maps capped at 5,000 entries (oldest evicted first) skip duplicate work; across a remount or after eviction, the guard also checks the session surface (`surfaceMessages`) for an existing `decision_rule` / `decision_nudge` `relay-meta` for the same turn before injecting or steering.
+- **At most one attempt per turn**: the turn is marked before attempting `agent.steer`; a missing or throwing `steer` logs a warning, does not retry in the same turn, and writes no ledger row.
+- **Fail-safe scan cap (may under-nudge, never false-nudge)**: if `ask_user_question` was already called during the turn, the nudge is skipped; if `eventAt` throws, `session.seq` is unavailable, or the 20,000-event safety cap is reached before `turn/start`, the result is treated as unknown — it logs a warning and skips nudging rather than falsely nudging.
+- **Plain Q&A turns also get at most one attempt**: with `decision.enforce` enabled, a plain Q&A turn without `ask_user_question` still gets at most one nudge attempt asking for a one-line "已完成，无需决策" confirmation before stopping. When the scan is indeterminate it warns and skips this attempt without marking the turn; a missing or throwing `steer` is not retried in the same turn. Either way the confirmation is not guaranteed. Turn off `decision.enforce` to keep rule injection only, or turn off `decision.enabled` to disable both.
+- **Defensive and scope-aligned**: disabled plugin, unmatched workspaces, excluded subagents and aborted signals are skipped; any unexpected failure logs a warning without interrupting the step or turn.
 
 ### The three lines
 
@@ -224,8 +242,7 @@ curl -s "<gui-url>/api/dsh-session-relay/health"
 
 ## How it works
 
-The plugin lives in the host process and listens to the `agent/pre-step` and `agent/request-error` events. Whatever
-goes wrong only reaches the host log; a model step is never broken.
+The plugin lives in the host process and listens to `agent/pre-step`, `agent/turn-stopping` and `agent/request-error`. Whatever goes wrong only reaches the host log; a model step or turn is never broken.
 
 ### Guard (`agent/pre-step`)
 
@@ -370,6 +387,7 @@ Every field has a built-in default; day to day you change them on the Settings t
     "bootstrapMarker": "[DSH-RELAY-BOOTSTRAP]",
     "approvalSuffix": ".approval.json"
   },
+  "decision": { "enabled": true, "enforce": true },
   "stats": { "retentionDays": 180, "maxSessions": 2000, "rescanMinutes": 5, "autoBackfill": true },
   "ui": { "refreshMs": 15000 }
 }
@@ -404,6 +422,8 @@ Every field has a built-in default; day to day you change them on the Settings t
 | `policy.policyPath` | `docs/SESSION_RELAY_POLICY_2b9998bd.md` | 1–500 characters | Path of the policy document quoted in the relay notice (relative to the workspace) |
 | `policy.bootstrapMarker` | `[DSH-RELAY-BOOTSTRAP]` | 1–64 characters | The opening marker of a bootstrap prompt |
 | `policy.approvalSuffix` | `.approval.json` | 1–32 characters, starting with `.` | File suffix of the approval record |
+| `decision.enabled` | `true` | boolean | Whether the workspace decision gate is enabled (`false` skips both injection and nudging) |
+| `decision.enforce` | `true` | boolean | Whether to nudge on `agent/turn-stopping` (`false` injects the rule only) |
 | `stats.retentionDays` | `180` | 7–3650 | Days to keep events; pruned at load |
 | `stats.maxSessions` | `2000` | 100–10000 | Session index limit; beyond it the least recently active sessions are evicted |
 | `stats.rescanMinutes` | `5` | 0–1440 | Automatic backfill interval in minutes. `0` means once after start only |
@@ -546,6 +566,7 @@ All under `$DSH_HOME/session-relay/` (directory `0700`, files `0600`):
 | `failover` | One route switch |
 | `reviewer_pick` | One successful `relay_reviewers pick` |
 | `handoff_seen` | **Live only**: the bootstrap approval gate denied the auto-grant (`meta.gate=deny`, `meta.code`, the `meta.reasons` count). Not counted in the handoff KPIs |
+| `decision_nudge` | **Live only**: one successful turn-end decision nudge on `agent/turn-stopping` (`key: decision_nudge#<sessionId>#<turn>`, `meta.turn` holds the turn number) |
 
 ### Definitions
 
@@ -649,7 +670,7 @@ plugin never makes a model inference call.
   is no historical "relay due".
 - Live activity is not recorded while `enabled` is off (a backfill still recovers what the logs hold).
 - `policy.*` is set by hand or through HTTP; `POST /stats/reset` has no button in the panel.
-- The injected relay notice is a fixed Chinese template.
+- The injected relay notice and decision-gate prompts are fixed Chinese templates; with `decision.enforce` enabled, plain Q&A turns without `ask_user_question` also get at most one turn-end nudge attempt (skipped when the scan is indeterminate or `steer` fails, so the confirmation is not guaranteed).
 - Development and testing were done on macOS with Node 22; Windows and Linux are untested.
 - **The UI has not been inspected in a real browser**: the development environment has no browser automation. Stub
   tests cover the sidebar and panel slot registration, the element tree of the four tabs, the locale key parity and the
@@ -668,6 +689,11 @@ plugin never makes a model inference call.
 
 Not planned (non-goals): replacing the project script `session_relay.py`, creating review subagents automatically,
 a file-system browser, multi-user / remote authentication, self-update.
+
+## Upgrading from 0.3.2
+
+- **Decision gate enabled by default (`decision: { enabled: true, enforce: true }`)**: after upgrading, sessions matching a configured workspace rule receive the `[DSH-RELAY-DECISION]` rule on the first step of each turn and at most one turn-end nudge attempt when the scan confirms a turn is stopping without calling `ask_user_question` (plain Q&A turns also get at most one attempt, not a guaranteed confirmation). Disable "Turn-end decision nudge" (`decision.enforce`) under Settings → Advanced to keep rule injection only, or disable "Workspace decision gate" (`decision.enabled`) to turn both off.
+- **New event kind `decision_nudge`**: produced only when a turn-end nudge succeeds. Should you roll back to 0.3.2, that version drops such rows from the ledger as an unknown kind without affecting other data.
 
 ## Upgrading from 0.3.1
 
@@ -722,6 +748,7 @@ schema against the real `@deepseek-ai/schemastery` when it resolves and skips ot
 | `test/workspaces.test.mjs` | Path boundaries, project markers at any depth, subagent exclusion, cache invalidation |
 | `test/full-access.test.mjs` | The host authorization file: format, path normalisation, mode / owner / symlink / size / count bounds, fail closed on invalid input |
 | `test/guard.test.mjs` | Below and above the lines, injected once, the disabled short-circuit, urgent wording, no event from the soft line, and the host-file lift: once only, never rolled back, subagents and a cwd containing the file protected |
+| `test/decision.test.mjs` | Per-turn decision rule injection & deduplication, mid-turn mount, cross-remount surface idempotency, independent `source.kind` not suppressing `relay_due`, turn-stopping nudge (at most one attempt / `ask_user_question` skip / 20,000 safety cap & scan-error skip-with-warn / 5,000-entry map cap), config & `relay_status` / native schema |
 | `test/bootstrap.test.mjs` | Bound grant and its event, multi-round review, tampered / forged sha / mismatching / missing / oversized approval, receipt negatives, the legacy weak approval refusal, path escapes and symlinks for handoff / receipt / approval, the archive fallback, a denial not suppressing `relay_due` |
 | `test/handoff-gate.test.mjs` | Final-block parsing (multi-round / last block wins / no fence), complete-sha validation, unbound, several field-level reasons |
 | `test/failover.test.mjs` | A → B → C, the switch limit, no switch on a non-route failure, the `relay_route` whitelist |

@@ -219,6 +219,8 @@ test('the native schema on the real @deepseek-ai/schemastery', async (t) => {
       [['workspaces', 0, 'match'], { workspaces: [{ match: 'glob', path: '/tmp/demo-workspace' }] }, 'workspaces[0].match'],
       [['workspaces', 0, 'id'], { workspaces: [{ id: 'bad id!', path: '/tmp/demo-workspace' }] }, 'workspaces[0].id'],
       [['policy', 'approvalSuffix'], { policy: { approvalSuffix: 'x'.repeat(33) } }, 'policy.approvalSuffix'],
+      [['decision', 'enabled'], { decision: { enabled: 'yes' } }, 'decision.enabled'],
+      [['decision', 'enforce'], { decision: { enforce: 1 } }, 'decision.enforce'],
     ]
     for (const [path, candidate, field] of refused) {
       assert.throws(() => Config(structuredClone(candidate)), (error) => {
@@ -271,6 +273,7 @@ test('the native schema on the real @deepseek-ai/schemastery', async (t) => {
       [{ ui: { refreshMs: LIMITS.minRefreshMs } }, 'the shortest refresh'],
       [{ enabled: false }, 'the plugin switched off'],
       [{ policy: { approvalSuffix: '.review.json' } }, 'a policy field'],
+      [{ decision: { enabled: false, enforce: false } }, 'the decision gate toggled off'],
     ]
     for (const [candidate, proves] of accepted) {
       // The configEditor.edit callback of §5.1, on the entry's current raw config.

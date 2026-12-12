@@ -41,7 +41,8 @@ const ORIGIN = 'http://127.0.0.1:54216'
 const JSON_HEADERS = { origin: ORIGIN, 'content-type': 'application/json' }
 const SCHEMA = '@deepseek-ai/schemastery'
 const TOOL_NAMES = ['relay_status', 'relay_route', 'relay_stats', 'relay_reviewers']
-const EVENTS = ['agent/pre-step', 'agent/request-error', 'loader/volatile-update']
+const EVENTS = ['agent/pre-step', 'agent/turn-stopping', 'agent/request-error', 'loader/volatile-update']
+const relayNotices = decision => decision.messages.filter(item => item.source?.kind === 'session-relay')
 /** The write side of a cosmokit volatile reference (what `updateVolatile` calls). */
 const WRITE = Symbol.for('cosmokit.volatile.write')
 
@@ -150,9 +151,9 @@ test('apply hands cordis a mountable plugin: route, tools and listeners on a min
   assert.deepEqual(Object.keys(made.tools.get('relay_route').parameters.properties), ['provider', 'model', 'reasoningEffort'])
   assert.deepEqual(made.tools.get('relay_route').parameters.required, ['provider', 'model'])
 
-  // The three listeners of the guard, the failover and the volatile update.
+  // The four listeners of the guard, the turn-stopping nudge, the failover and the volatile update.
   assert.deepEqual([...made.listeners.keys()], EVENTS)
-  assert.equal((await preStep(made, { agent: makeAgent({ cwd: workspace }) })).messages.length, 1, 'the guard is live')
+  assert.equal(relayNotices(await preStep(made, { agent: makeAgent({ cwd: workspace }) })).length, 1, 'the guard is live')
   assert.equal((await made.tools.get('relay_status').execute({}, { agent: makeAgent({ cwd: workspace }) })).inProject, true)
 
   // Disposal runs the effects newest first: the plugin flushes, the route goes away.
@@ -180,7 +181,7 @@ test('a web server that appears later gets the route; the plugin is usable meanw
   assert.deepEqual(made.injects.map(record => [record.names, record.scope === null]), [[['webServer'], true]], 'the injection waits for the service')
   assert.equal(made.effects.length, 1, 'only the plugin own effect exists so far')
   assert.deepEqual([...made.tools.keys()], TOOL_NAMES, 'tools do not depend on the web server')
-  assert.equal((await preStep(made, { agent: makeAgent({ cwd: workspace }) })).messages.length, 1)
+  assert.equal(relayNotices(await preStep(made, { agent: makeAgent({ cwd: workspace }) })).length, 1)
 
   const server = fakeWebServer({ origin: ORIGIN })
   made.ctx.services.webServer = server
@@ -248,7 +249,7 @@ test('native wiring: the config editor saves a complete validated config that st
   assert.deepEqual((await get('/state')).persistence, { mode: 'native', reason: 'schema+config-editor', schemaAvailable: true })
   assert.equal((await get('/config')).config.thresholdTokens, 450_000)
   const agent = id => makeAgent({ cwd: workspace, id })
-  assert.equal((await preStep(made, { agent: agent('session-fixture-before') })).messages.length, 1)
+  assert.equal(relayNotices(await preStep(made, { agent: agent('session-fixture-before') })).length, 1)
 
   const saved = await post('/config', JSON.stringify({ thresholdTokens: 200_000, softThresholdTokens: 180_000, emergencyThresholdTokens: 240_000, later: 'dropped' }))
   assert.equal(saved.status, 200, saved.text)
@@ -276,7 +277,7 @@ test('native wiring: the config editor saves a complete validated config that st
   assert.equal(made.listeners.size, EVENTS.length, 'no remount: the same listeners serve')
   const status = await made.tools.get('relay_status').execute({}, { agent: agent('session-fixture-status') })
   assert.deepEqual([status.thresholds.soft, status.thresholds.hard, status.thresholds.emergency, status.persistence], [180_000, 200_000, 240_000, 'native'])
-  assert.equal((await preStep(made, { agent: agent('session-fixture-after') })).messages.length, 1, '460k is far above the new hard line')
+  assert.equal(relayNotices(await preStep(made, { agent: agent('session-fixture-after') })).length, 1, '460k is far above the new hard line')
   assert.equal(made.tools.get('relay_status'), made.tools.get('relay_status'), 'the same tool objects serve the whole time')
 
   // A rejected candidate is a 400 before the editor is touched.
@@ -394,7 +395,7 @@ test('without the optional peer the plugin assembles in file mode and says why',
   assert.equal(statSync(file).mode & 0o777, 0o600)
   assert.equal(JSON.parse(readFileSync(file, 'utf8')).config.thresholdTokens, 250_000)
   assert.equal(made.calls.warnings.filter(line => line.includes('using the file fallback')).length, 1, '…and only once, not on every save')
-  assert.equal((await preStep(made, { agent: makeAgent({ cwd: workspace }) })).messages.length, 1)
+  assert.equal(relayNotices(await preStep(made, { agent: makeAgent({ cwd: workspace }) })).length, 1)
 
   // A new plugin instance in the same home starts from the file.
   const next = makeCtx({ webServer: fakeWebServer({ origin: ORIGIN }) })

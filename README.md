@@ -27,6 +27,7 @@
 - [统计口径](#统计口径)
 - [安全与隐私](#安全与隐私)
 - [已知限制与 Backlog](#已知限制与-backlog)
+- [从 0.3.2 升级](#从-032-升级)
 - [从 0.3.1 升级](#从-031-升级)
 - [从 0.3.0 升级](#从-030-升级)
 - [从 0.1.0 迁移](#从-010-迁移)
@@ -38,6 +39,7 @@
 | 能力 | 说明 |
 | --- | --- |
 | 工作区规则 | 两种匹配方式：绝对路径前缀、`project.yaml` 的项目标记。0–20 条，按顺序匹配，保存即生效；路径可在宿主授权文件里获得「完全权限」（只读） |
+| 决策交互约束 | 命中工作区的会话默认每回合首步注入约束（独立 `source.kind`），要求拍板事项调用 `ask_user_question` 给 2–4 个选项；未提问且回合将结束时至多尝试催办一次，成功记 `decision_nudge` |
 | 三条阈值 | 软线 / 硬线 / 紧急线均可调（默认 430k / 450k / 480k），前后端双重校验 |
 | 复核方候选 | 多选、排序、自定义 provider/model；策略「任意已注册（自动探测）」或「固定优先级」 |
 | 面板 | 侧边栏「会话接力」：概览 / 统计 / 设置 / 台账四个页签，中英双语，跟随亮暗主题 |
@@ -98,6 +100,22 @@ project:
 
 > **这是不经审批门禁的提权路径，只对可信目录启用。** 此后凡是 cwd 落在该路径（含子目录）下的非子代理会话都以完全权限运行，
 > 插件不再逐个判断它是否值得信任。详见[安全与隐私](#安全与隐私)。
+
+### 决策交互约束（decision gate）
+
+命中工作区规则的会话默认开启两段式决策交互约束（可在「设置 → 高级」分别调整 `decision.enabled` 与 `decision.enforce`，默认全开）：
+
+1. **每回合首步注入规则（`agent/pre-step`）**：在每个回合首次见到该会话时（含插件在回合中途挂载时首次见到 `step > 1`），向本步追加一条 `[DSH-RELAY-DECISION]` 规则消息，要求凡需要用户拍板的事项必须调用 `ask_user_question` 给出 2–4 个选项，不得只在正文列出选项后结束回合；若确已完成或用户已明确停止，则显式回复「已完成，无需决策」。
+2. **回合末催办（`agent/turn-stopping`）**：当 `decision.enforce` 开启、本回合即将结束且从 `session.seq - 1` 向前扫描至 `turn/start` 或 `0`（安全上限 20,000 条事件）确认本回合未调用 `ask_user_question` 时，通过 `agent.steer` 至多尝试催办一次；成功时在事件台账记一条 `decision_nudge`（key `decision_nudge#<sessionId>#<turn>`）。
+
+关键约束与边界：
+
+- **独立 `source.kind`**：规则与催办消息使用 `session-relay-decision`（`form: 'notice'`），绝不复用 `session-relay`，不会污染「已注入」判定，也不压制 `relay_due`。
+- **同挂载快速去重 + 跨挂载/淘汰幂等**：同一挂载内由两张 5,000 条上限的 per-session Map 快速去重（超出后按顺序淘汰最旧条目）；跨重挂载或 Map 淘汰后，动作前会再查会话面的 `relay-meta` 标记（`decision_rule` / `decision_nudge` + 同 turn），已有则同步 Map 并跳过，不再重复注入或催办。
+- **至多一次尝试**：通过全部跳过条件后即记录本回合已尝试；`agent.steer` 缺失或抛错只写告警日志、同回合不重试、不记台账。
+- **安全扫描上限（只可能漏催、不会误催）**：本回合已调用 `ask_user_question` 时跳过催办；若事件读取异常、`session.seq` 不可用或在到达 `turn/start` 前触及 20,000 条安全上限，均判为未知并告警跳过（不 `steer`、不记台账）。
+- **纯问答回合也至多尝试一次**：开启 `decision.enforce` 时，未调用 `ask_user_question` 的纯问答回合在回合末会被尝试催办一次；成功时模型回复一行「已完成，无需决策」后结束。扫描未知时只告警跳过本次（不记已尝试）；`steer` 缺失或抛错时同回合不重试。因此不保证一定出现这次确认。不需要催办时可关闭 `decision.enforce`（仅保留规则注入），或关闭 `decision.enabled` 整体停用。
+- **防御式与作用域一致**：`enabled` 关闭、未命中工作区、被排除的子代理或已中止的回合不触发；任何异常均只写告警日志、不中断 step 或 turn。
 
 ### 三条阈值
 
@@ -195,7 +213,7 @@ curl -s "<gui-url>/api/dsh-session-relay/health"
 
 ## 工作原理
 
-插件挂在宿主进程里，监听 `agent/pre-step` 与 `agent/request-error` 两个事件。任一环节出错都只写宿主日志，不影响模型的 step。
+插件挂在宿主进程里，监听 `agent/pre-step`、`agent/turn-stopping` 与 `agent/request-error` 三个事件。任一环节出错都只写宿主日志，不影响模型的 step 或 turn。
 
 ### 守卫（`agent/pre-step`）
 
@@ -330,6 +348,7 @@ p0: 0
     "bootstrapMarker": "[DSH-RELAY-BOOTSTRAP]",
     "approvalSuffix": ".approval.json"
   },
+  "decision": { "enabled": true, "enforce": true },
   "stats": { "retentionDays": 180, "maxSessions": 2000, "rescanMinutes": 5, "autoBackfill": true },
   "ui": { "refreshMs": 15000 }
 }
@@ -368,6 +387,8 @@ p0: 0
 | `policy.policyPath` | `docs/SESSION_RELAY_POLICY_2b9998bd.md` | 1–500 字符 | 接力提醒里引用的策略文档路径（工作区相对） |
 | `policy.bootstrapMarker` | `[DSH-RELAY-BOOTSTRAP]` | 1–64 字符 | bootstrap 提示词的起始标记 |
 | `policy.approvalSuffix` | `.approval.json` | 1–32 字符，以 `.` 开头 | 审批记录的文件后缀 |
+| `decision.enabled` | `true` | 布尔 | 是否启用工作区决策交互约束（`false` 时不注入也不催办） |
+| `decision.enforce` | `true` | 布尔 | 是否启用回合末催办（`false` 时仅注入规则、不催办） |
 | `stats.retentionDays` | `180` | 7–3650 | 事件保留天数，加载时裁剪 |
 | `stats.maxSessions` | `2000` | 100–10000 | 会话索引上限，超出按最近活跃时间淘汰 |
 | `stats.rescanMinutes` | `5` | 0–1440 | 自动回填间隔（分钟）。`0` 表示只在启动后回填一次 |
@@ -504,6 +525,7 @@ curl -s -X POST -H 'content-type: application/json' -H "Origin: <gui-url>" \
 | `failover` | 一次路由切换 |
 | `reviewer_pick` | `relay_reviewers pick` 成功一次 |
 | `handoff_seen` | **仅实时**：bootstrap 审批门禁拒绝自动提权（`meta.gate=deny`、`meta.code`、`meta.reasons` 计数）。不参与交接 KPI |
+| `decision_nudge` | **仅实时**：`agent/turn-stopping` 回合末催办成功一次（key `decision_nudge#<sessionId>#<turn>`，`meta.turn` 为回合号） |
 
 ### 口径
 
@@ -579,7 +601,7 @@ sha256 只覆盖前 512 KB（超出时标为「部分哈希」）。同目录的
 - 历史回填只能还原日志里有的内容：旧日志里若没有插件注入的提醒，就没有历史的「接力触发」。
 - `enabled` 关闭期间不记录实时活动（回填仍可补上日志里的历史）。
 - `policy.*` 只能手写或走 HTTP；`POST /stats/reset` 没有面板按钮。
-- 注入的接力提醒是固定的中文模板。
+- 注入的接力提醒与决策交互约束均为固定中文模板；开启回合末催办（`decision.enforce`）时，未调用 `ask_user_question` 的纯问答回合也会至多尝试一次「已完成，无需决策」确认（扫描未知时跳过本次、`steer` 失败同回合不重试，均不保证出现）。
 - 开发与测试在 macOS + Node 22 上完成，Windows / Linux 未实测。
 - **界面未经真实浏览器目检**：开发环境没有浏览器自动化。侧边栏与面板的 slot 注册、四个页签的元素树、
   文案键一致性、样式只使用主题 token 等由桩测试覆盖，但图标、亮暗主题与窄屏下的实际观感仍待用户确认，文档也暂无截图。
@@ -594,6 +616,11 @@ sha256 只覆盖前 512 KB（超出时标为「部分哈希」）。同目录的
 - `handoff_seen` 的界面呈现与筛选；界面截图与亮暗主题细节的进一步打磨。
 
 不会做（非目标）：替代项目脚本 `session_relay.py`、自动创建复核子代理、文件系统浏览器、多用户 / 远程鉴权、自更新。
+
+## 从 0.3.2 升级
+
+- **新增默认开启的决策交互约束（`decision: { enabled: true, enforce: true }`）**：升级后，命中已配置工作区规则的会话会在每回合首步注入 `[DSH-RELAY-DECISION]` 规则，并在回合末确认未调用 `ask_user_question` 时至多尝试催办一次（纯问答回合也同样至多尝试一次，不保证出现）。若只想要规则注入而不想要回合末自动催办，可在「设置 → 高级」关闭「回合末催办（decision gate）」；若要完全关闭，关闭「工作区决策交互约束」即可。
+- **新增事件类型 `decision_nudge`**：只在回合末催办成功时产生。若之后回滚到 0.3.2，旧版本加载台账时会把这类行当作未知类型丢弃，不影响其余统计与配置。
 
 ## 从 0.3.1 升级
 
@@ -642,6 +669,7 @@ npm test        # 只跑测试：node --test test/*.test.mjs
 | `test/workspaces.test.mjs` | 路径边界、项目标记任意深度、子代理排除、缓存失效 |
 | `test/full-access.test.mjs` | 宿主授权文件的格式、路径规范化、权限 / 属主 / 符号链接 / 大小 / 条数边界，无效文件 fail closed |
 | `test/guard.test.mjs` | 阈值上下、只注入一次、停用短路、紧急文案、软线不产生事件、宿主授权文件的授予 / 不重复 / 不回滚 / 子代理与包含文件 cwd 的保护 |
+| `test/decision.test.mjs` | 决策约束每回合首步注入与去重、中途挂载、跨挂载会话面幂等、独立 `source.kind` 不压制 `relay_due`、回合末催办（至多一次尝试 / 已有 `ask_user_question` 跳过 / 20,000 安全上限与异常跳过告警 / 5,000 Map 淘汰）、配置与 `relay_status` / 原生 schema |
 | `test/bootstrap.test.mjs` | 绑定提权与事件、多轮复核、篡改 / 伪造 sha / 审批不符 / 缺失 / 超大、回执负例、旧弱审批拒绝、handoff / 回执 / 审批的路径越界与 symlink、归档回退、deny 不抑制 `relay_due` |
 | `test/handoff-gate.test.mjs` | 终审块解析（多轮 / 末块优先 / 无 fence）、完整 sha 校验、unbound、字段级多原因 |
 | `test/failover.test.mjs` | A → B → C、次数上限、非路由错误不切换、`relay_route` 白名单 |

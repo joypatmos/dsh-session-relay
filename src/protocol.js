@@ -15,9 +15,12 @@ import { randomUUID } from 'node:crypto'
 export const RELAY_SOURCE = 'session-relay'
 /** Distinct source kind of the bootstrap gate notice: it must not suppress `relay_due`. */
 export const GATE_SOURCE = 'session-relay-gate'
+/** Distinct source kind of the decision-gate rule and nudge: must not suppress `relay_due`. */
+export const DECISION_SOURCE = 'session-relay-decision'
 export const RELAY_DUE_MARKER = '[SESSION-RELAY]'
 export const FAILOVER_MARKER = '[DSH-RELAY-FAILOVER]'
 export const HANDOFF_GATE_MARKER = '[DSH-RELAY-GATE]'
+export const DECISION_MARKER = '[DSH-RELAY-DECISION]'
 export const DEFAULT_BOOTSTRAP_MARKER = '[DSH-RELAY-BOOTSTRAP]'
 export const META_PREFIX = '[relay-meta '
 
@@ -127,23 +130,59 @@ export function isRouteFailure(failure) {
   return /quota|rate limit|unauthor|forbidden|credit|balance/i.test(message)
 }
 
-/** Every `user/message` currently on the session surface (newest last). */
-export function surfaceMessages(agent) {
-  const out = []
+/**
+ * Every `user/message` on the session surface (newest last) plus whether the
+ * whole read completed. An incomplete read (`complete: false`) may be a subset
+ * with holes, not proof that a message is absent: decision-gate queries must
+ * treat it as unknown instead of "not found", or a remount could inject a
+ * duplicate.
+ */
+function readSurface(agent) {
+  const messages = []
+  let complete = true
   try {
     const nodes = agent?.session?.surface?.nodes
-    if (!nodes || typeof nodes[Symbol.iterator] !== 'function') return out
+    if (!nodes || typeof nodes[Symbol.iterator] !== 'function') return { messages, complete: false }
     for (const seq of nodes) {
       const event = agent.session.eventAt(seq)
-      if (event && event.type === 'user/message') out.push(event.data)
+      if (!event) {
+        // Keep reading so relay/bootstrap callers still see the readable suffix;
+        // only the decision tri-state treats the gap as unknown.
+        complete = false
+        continue
+      }
+      if (event.type === 'user/message') messages.push(event.data)
     }
-  } catch { /* keep what we have */ }
-  return out
+  } catch {
+    return { messages, complete: false }
+  }
+  return { messages, complete }
+}
+
+/** Every `user/message` currently on the session surface (newest last). */
+export function surfaceMessages(agent) {
+  return readSurface(agent).messages
 }
 
 /** The session surface already carries a plugin-injected notice. */
 export function alreadyInjected(agent) {
   return surfaceMessages(agent).some(message => message?.source?.kind === RELAY_SOURCE)
+}
+
+/**
+ * Whether the session surface already carries a decision-gate message of
+ * `kind` for `turn`. Tri-state: `true` / `false` when the surface was read
+ * completely, `null` when a partial read makes absence unknowable. Callers
+ * must skip injection/nudging on `null` (warn instead of assuming "not found").
+ */
+export function hasDecisionMessage(agent, kind, turn) {
+  const { messages, complete } = readSurface(agent)
+  if (!complete) return null
+  return messages.some(message => {
+    if (message?.source?.kind !== DECISION_SOURCE) return false
+    const meta = parseMeta(textOf(message))
+    return meta?.kind === kind && meta?.turn === turn
+  })
 }
 
 /** The scheduled bootstrap delivery among `messages`, when present. */
@@ -245,5 +284,41 @@ export function buildHandoffGateMessage({ handoff, sha, reasons }) {
     role: 'user',
     content: [{ type: 'text', text }],
     source: { kind: GATE_SOURCE, form: 'gate', summary: 'Bootstrap auto-grant denied by the handoff gate' },
+  }
+}
+
+/**
+ * The per-turn decision interaction rule folded into the first step of a turn
+ * for matched workspaces. Uses `DECISION_SOURCE` so `alreadyInjected()` never
+ * mistakes it for `RELAY_SOURCE` and never suppresses `relay_due`.
+ */
+export function buildDecisionRuleMessage({ turn, id } = {}) {
+  const text = `${DECISION_MARKER} 工作区决策约束（命中本工作区的所有会话强制生效）：\n`
+    + '1) 凡需要用户拍板的事项（方案取舍、范围/预算/权限、发布/删除/覆盖等不可逆动作、是否继续），必须调用 ask_user_question 给出 2–4 个明确、互斥、可执行的选项，标明推荐项与后果；不得把选项写在正文里然后结束回合。\n'
+    + '2) 除用户已明确下达停止/结束指令外，不得停在「只输出文本」的状态：要么用 ask_user_question 把下一步交给用户，要么在回合末明确声明「已完成，无需决策」。\n'
+    + '3) 一次只问一个决策点；自己能判断的不要问。'
+    + `\n${formatMeta({ kind: 'decision_rule', turn })}`
+  return {
+    id: id ?? randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: { kind: DECISION_SOURCE, form: 'notice', summary: 'Workspace decision rule' },
+  }
+}
+
+/**
+ * The turn-stopping nudge steered once per turn when a monitored session is
+ * about to stop without having called `ask_user_question` in this turn.
+ */
+export function buildDecisionNudgeMessage({ turn, id } = {}) {
+  const text = `${DECISION_MARKER} 本回合即将结束，但本回合没有向用户提出任何决策。按工作区规则：\n`
+    + '- 若还有需要用户拍板的事项：立即调用 ask_user_question，给出 2–4 个选项（含推荐项与后果），不要只写在正文里；\n'
+    + '- 若用户已明确要求停止，或本轮确已完成：只回复一行「已完成，无需决策」，然后结束。'
+    + `\n${formatMeta({ kind: 'decision_nudge', turn })}`
+  return {
+    id: id ?? randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: { kind: DECISION_SOURCE, form: 'notice', summary: 'Decision gate nudge' },
   }
 }

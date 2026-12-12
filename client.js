@@ -66,7 +66,7 @@ window.__ModuleLoader__.load({
     const EFFORTS = ['off', 'low', 'medium', 'high', 'max']
     const STRATEGIES = ['first-available', 'priority']
     const MATCH_KINDS = ['path', 'project-id']
-    const EVENT_KINDS = ['relay_due', 'bootstrap_grant', 'workspace_grant', 'bootstrap_seen', 'failover', 'reviewer_pick', 'handoff_seen']
+    const EVENT_KINDS = ['relay_due', 'bootstrap_grant', 'workspace_grant', 'bootstrap_seen', 'failover', 'reviewer_pick', 'handoff_seen', 'decision_nudge']
     const THRESHOLD_KEYS = ['softThresholdTokens', 'thresholdTokens', 'emergencyThresholdTokens']
 
     /** Bounds mirrored from the host (src/config.js `LIMITS`). */
@@ -124,6 +124,7 @@ window.__ModuleLoader__.load({
           { id: 'kimi-c/k3.1-pro', provider: 'kimi-c', model: 'k3.1-pro', label: 'Kimi C · K3.1 Pro', enabled: true },
         ],
       },
+      decision: { enabled: true, enforce: true },
       stats: { retentionDays: 180, maxSessions: 2_000, rescanMinutes: 5, autoBackfill: true },
       ui: { refreshMs: 15_000 },
     })
@@ -136,6 +137,7 @@ window.__ModuleLoader__.load({
     /** Nested groups the panel edits, with the keys inside each group. */
     const EDIT_GROUPS = Object.freeze({
       reviewers: ['strategy', 'effort', 'candidates'],
+      decision: ['enabled', 'enforce'],
       stats: ['retentionDays', 'maxSessions', 'rescanMinutes', 'autoBackfill'],
       ui: ['refreshMs'],
     })
@@ -799,6 +801,7 @@ window.__ModuleLoader__.load({
       'kind.failover': '故障转移',
       'kind.reviewer_pick': '选定复核方',
       'kind.handoff_seen': '交接记录',
+      'kind.decision_nudge': '决策催办',
       'event.relayDue': '压力 {pressure} ≥ 硬线 {hard}',
       'event.relayDueEmergency': '压力 {pressure} ≥ 紧急线（硬线 {hard}）',
       'event.bootstrapGrant': '已授予完全访问：{handoff} · 复核 {reviewer} · 结论 {verdict}',
@@ -807,6 +810,7 @@ window.__ModuleLoader__.load({
       'event.failover': '路由 {from} → {to}（{code}）',
       'event.reviewerPick': '选定复核方 {route}（策略 {strategy}）',
       'event.handoffSeen': '交接文件 {handoff}',
+      'event.decisionNudge': '第 {turn} 回合未向用户提出决策，已催办',
       'event.session': '会话 {id}',
       'event.originBackfill': '回填',
 
@@ -956,6 +960,10 @@ window.__ModuleLoader__.load({
       'settings.excludeSubagentsHint': '子代理会话既不注入也不切换',
       'settings.autoBackfillTitle': '自动回填历史会话',
       'settings.autoBackfillHint': '启动 30 秒后首次回填，之后按重扫间隔增量执行',
+      'settings.decisionTitle': '工作区决策交互约束',
+      'settings.decisionHint': '命中工作区的会话每回合首步注入约束：需拍板事项必须调用 ask_user_question 给选项',
+      'settings.decisionEnforceTitle': '回合末催办（decision gate）',
+      'settings.decisionEnforceHint': '本回合未提问且即将结束时催办一次；关闭后仅注入规则，不催办',
       'settings.rescanMinutes': '重扫间隔（分钟）',
       'settings.rescanHint': '0 表示只在启动后回填一次',
       'settings.retentionDays': '保留天数',
@@ -1153,6 +1161,7 @@ window.__ModuleLoader__.load({
       'kind.failover': 'Failover',
       'kind.reviewer_pick': 'Reviewer pick',
       'kind.handoff_seen': 'Handoff',
+      'kind.decision_nudge': 'Decision nudge',
       'event.relayDue': 'Pressure {pressure} ≥ hard line {hard}',
       'event.relayDueEmergency': 'Pressure {pressure} ≥ emergency line (hard line {hard})',
       'event.bootstrapGrant': 'Full access granted: {handoff} · reviewer {reviewer} · verdict {verdict}',
@@ -1161,6 +1170,7 @@ window.__ModuleLoader__.load({
       'event.failover': 'Route {from} → {to} ({code})',
       'event.reviewerPick': 'Reviewer picked: {route} (strategy {strategy})',
       'event.handoffSeen': 'Handoff {handoff}',
+      'event.decisionNudge': 'Turn {turn} ended without a user decision; nudge sent',
       'event.session': 'session {id}',
       'event.originBackfill': 'backfill',
 
@@ -1310,6 +1320,10 @@ window.__ModuleLoader__.load({
       'settings.excludeSubagentsHint': 'Subagent sessions are neither injected nor failed over',
       'settings.autoBackfillTitle': 'Backfill history automatically',
       'settings.autoBackfillHint': 'First pass 30 s after start, then incremental on the rescan interval',
+      'settings.decisionTitle': 'Workspace decision gate',
+      'settings.decisionHint': 'Injects a rule on the first step of each turn in matched workspaces: decisions must use ask_user_question',
+      'settings.decisionEnforceTitle': 'Turn-end decision nudge',
+      'settings.decisionEnforceHint': 'Nudges once when a turn is about to stop without asking the user; when off, only injects the rule',
       'settings.rescanMinutes': 'Rescan interval (minutes)',
       'settings.rescanHint': '0 means once after start only',
       'settings.retentionDays': 'Retention (days)',
@@ -2666,7 +2680,7 @@ window.__ModuleLoader__.load({
               columns.map(column => h('td', { key: column.key, className: column.num === true ? 'sr-cell-num' : undefined }, column.render ? column.render(row, index) : null)))))))
     }
 
-    const KIND_TONES = { relay_due: 'warn', bootstrap_grant: 'ok', workspace_grant: 'ok', bootstrap_seen: 'idle', failover: 'err', reviewer_pick: 'brand', handoff_seen: 'idle' }
+    const KIND_TONES = { relay_due: 'warn', bootstrap_grant: 'ok', workspace_grant: 'ok', bootstrap_seen: 'idle', failover: 'err', reviewer_pick: 'brand', handoff_seen: 'idle', decision_nudge: 'warn' }
 
     function kindTag(kind, t) {
       const known = EVENT_KINDS.includes(kind)
@@ -2694,6 +2708,8 @@ window.__ModuleLoader__.load({
           return t('event.reviewerPick', { route: `${event.provider ?? '?'}/${event.model ?? '?'}`, strategy: event.strategy ?? '—' })
         case 'handoff_seen':
           return t('event.handoffSeen', { handoff: event.handoff ?? t('common.unknown') })
+        case 'decision_nudge':
+          return t('event.decisionNudge', { turn: typeof event.meta?.turn === 'number' ? n(event.meta.turn) : '—' })
         default:
           return typeof event?.kind === 'string' ? event.kind : ''
       }
@@ -3491,6 +3507,20 @@ window.__ModuleLoader__.load({
             onChange: value => onGroup('stats', 'autoBackfill', value),
             title: t('settings.autoBackfillTitle'),
             hint: t('settings.autoBackfillHint'),
+          }),
+          h(SwitchRow, {
+            id: 'sr-decision-enabled',
+            checked: draft.decision.enabled === true,
+            onChange: value => onGroup('decision', 'enabled', value),
+            title: t('settings.decisionTitle'),
+            hint: t('settings.decisionHint'),
+          }),
+          h(SwitchRow, {
+            id: 'sr-decision-enforce',
+            checked: draft.decision.enforce === true,
+            onChange: value => onGroup('decision', 'enforce', value),
+            title: t('settings.decisionEnforceTitle'),
+            hint: t('settings.decisionEnforceHint'),
           })),
         h('div', { className: 'sr-grid2' },
           h(NumberRow, { name: 'maxFailovers', label: t('settings.maxFailovers'), value: draft.maxFailovers, min: 0, max: LIMITS.maxFailovers, error: issues.fields.maxFailovers, hint: t('settings.maxFailoversHint'), onChange: value => onField('maxFailovers', value), t, locale }),

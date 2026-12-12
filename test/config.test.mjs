@@ -38,6 +38,7 @@ test('defaults match the documented v0.2.0 values', () => {
       { id: 'kimi-c/k3.1-pro', provider: 'kimi-c', model: 'k3.1-pro', label: 'Kimi C · K3.1 Pro', enabled: true },
     ],
   })
+  assert.deepEqual(config.decision, { enabled: true, enforce: true })
   assert.deepEqual(config.stats, { retentionDays: 180, maxSessions: 2_000, rescanMinutes: 5, autoBackfill: true })
   assert.deepEqual(config.ui, { refreshMs: 15_000 })
   // Every call returns a fresh object: callers may never share defaults.
@@ -143,6 +144,7 @@ test('unknown fields are dropped with a warning at every depth', () => {
     bogus: 1,
     reviewers: { nonsense: true, candidates: [{ provider: 'kimi-a', model: 'k3.1-pro', extra: 'x' }] },
     policy: { typo: 1 },
+    decision: { typo: 1 },
     stats: { later: 1 },
     ui: { colour: 'red' },
     workspaces: [{ path: '/srv/a', colour: 'red' }],
@@ -152,7 +154,7 @@ test('unknown fields are dropped with a warning at every depth', () => {
   assert.equal('nonsense' in result.config.reviewers, false)
   assert.equal('extra' in result.config.reviewers.candidates[0], false)
   const fields = result.warnings.map(issue => issue.field)
-  for (const field of ['bogus', 'reviewers.nonsense', 'reviewers.candidates[0].extra', 'policy.typo', 'stats.later', 'ui.colour', 'workspaces[0].colour']) {
+  for (const field of ['bogus', 'reviewers.nonsense', 'reviewers.candidates[0].extra', 'policy.typo', 'decision.typo', 'stats.later', 'ui.colour', 'workspaces[0].colour']) {
     assert.ok(fields.includes(field), `warning for ${field}`)
   }
   assert.ok(result.warnings.every(issue => issue.code === 'unknown_field'))
@@ -409,7 +411,7 @@ test('buildConfigSchema mirrors the semantic bounds (verified against the real s
   })
   const schema = buildConfigSchema(Schema)
   assert.equal(typeof schema, 'object')
-  assert.equal(calls.filter(call => call === 'volatile()').length, 14, 'every top-level field is volatile')
+  assert.equal(calls.filter(call => call === 'volatile()').length, 15, 'every top-level field is volatile')
   assert.ok(calls.includes('step(1000)') && calls.includes('min(10000)') && calls.includes('max(1048576)'))
   assert.ok(calls.includes('pattern(^[A-Za-z0-9._-]{1,64}$)'))
 })

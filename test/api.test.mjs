@@ -514,7 +514,8 @@ test('a saved configuration is persisted, hot and read back; reset returns to th
   const { plugin, made } = env
   const file = join(env.home, 'session-relay', 'config.json')
   const agent = (id) => makeAgent({ cwd: env.workspace, id })
-  assert.equal((await preStep(made, { agent: agent('session-fixture-before') })).messages.length, 1, '460k is above the default hard line')
+  const relayNotices = decision => decision.messages.filter(item => item.source?.kind === 'session-relay')
+  assert.equal(relayNotices(await preStep(made, { agent: agent('session-fixture-before') })).length, 1, '460k is above the default hard line')
 
   const saved = await env.post('/config', JSON.stringify({ thresholdTokens: 470_000, softThresholdTokens: 460_000, emergencyThresholdTokens: 490_000, later: 'ignored' }))
   assert.equal(saved.status, 200)
@@ -527,7 +528,7 @@ test('a saved configuration is persisted, hot and read back; reset returns to th
   assert.equal(stored.v, 1)
   assert.equal(stored.config.thresholdTokens, 470_000)
   assert.equal((await env.get('/config')).json().config.thresholdTokens, 470_000, 'read back')
-  assert.equal((await preStep(made, { agent: agent('session-fixture-after') })).messages.length, 0, 'the new hard line is live without a remount')
+  assert.equal(relayNotices(await preStep(made, { agent: agent('session-fixture-after') })).length, 0, 'the new hard line is live without a remount')
   assert.equal((await made.tools.get('relay_status').execute({}, { agent: agent('session-fixture-status') })).state, 'SOFT')
 
   const reset = await env.post('/config/reset', '{"confirm":true}')

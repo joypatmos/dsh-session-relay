@@ -92,6 +92,7 @@ function defaultConfig() {
       ],
     },
     policy: { policyPath: 'docs/SESSION_RELAY_POLICY_demo.md', bootstrapMarker: '[DSH-RELAY-BOOTSTRAP]', approvalSuffix: '.approval.json' },
+    decision: { enabled: true, enforce: true },
     stats: { retentionDays: 180, maxSessions: 2_000, rescanMinutes: 5, autoBackfill: true },
     ui: { refreshMs: 15_000 },
   }
@@ -613,6 +614,7 @@ function createBackend({ transport = 'browser' } = {}) {
         ...state.config,
         ...clone(body),
         reviewers: { ...state.config.reviewers, ...(body.reviewers ?? {}) },
+        decision: { ...state.config.decision, ...(body.decision ?? {}) },
         stats: { ...state.config.stats, ...(body.stats ?? {}) },
         ui: { ...state.config.ui, ...(body.ui ?? {}) },
       }
@@ -1051,14 +1053,14 @@ describe('client.js: locale dictionaries', () => {
     const literal = [...code.matchAll(/\bt\('([^']+)'/g)].map(match => match[1])
     const groups = {
       'range.': ['24h', '7d', '30d', 'all'],
-      'kind.': ['relay_due', 'bootstrap_grant', 'workspace_grant', 'bootstrap_seen', 'failover', 'reviewer_pick', 'handoff_seen'],
+      'kind.': ['relay_due', 'bootstrap_grant', 'workspace_grant', 'bootstrap_seen', 'failover', 'reviewer_pick', 'handoff_seen', 'decision_nudge'],
       'v.': ['required', 'integer', 'range', 'step', 'softBelowHard', 'hardBelowEmergency', 'tooMany', 'absolutePath', 'duplicate', 'pattern', 'tooLong', 'enum', 'atLeastOne', 'noneEnabled'],
       'threshold.preset.': ['default', 'early', 'late'],
       'refresh.': ['off', '5000', '15000', '30000', '60000', 'custom'],
       'effort.': ['off', 'low', 'medium', 'high', 'max'],
       'tab.': ['overview', 'stats', 'settings', 'ledger'],
       'threshold.': ['soft', 'hard', 'emergency'],
-      'settings.': ['matchPath', 'matchProjectId'],
+      'settings.': ['matchPath', 'matchProjectId', 'decisionTitle', 'decisionHint', 'decisionEnforceTitle', 'decisionEnforceHint'],
       'reviewers.': ['strategyFirstAvailable', 'strategyPriority'],
     }
     const dynamic = Object.entries(groups).flatMap(([prefix, names]) => names.map(name => prefix + name))
@@ -1960,7 +1962,7 @@ describe('client.js: full access (read-only host authorization)', () => {
     try {
       let tree = await openTab(own, 'ledger')
       const filter = byProp(tree, 'name', 'ledger.kind')[0]
-      assert.deepEqual(filter.children.map(text), ['全部类型', '接力触发', '提权', '工作区提权', 'bootstrap（日志）', '故障转移', '选定复核方', '交接记录'])
+      assert.deepEqual(filter.children.map(text), ['全部类型', '接力触发', '提权', '工作区提权', 'bootstrap（日志）', '故障转移', '选定复核方', '交接记录', '决策催办'])
       const rows = byType(byClass(tree, 'sr-table')[1], 'tbody')[0].children
       assert.equal(rows.length, 8)
       const row = rows.find(node => flatText(node).includes('工作区提权'))
@@ -2016,6 +2018,50 @@ describe('client.js: full access (read-only host authorization)', () => {
       click(byId(tree, 'sr-tab-overview'))
       tree = await own.settle()
       assert.equal(byType(byClass(tree, 'sr-events')[0], 'li').length, 8)
+    } finally {
+      events.pop()
+    }
+    own.renderer.unmount()
+  })
+
+  it('advanced settings expose the two decision-gate switches and ledger renders decision_nudge in zh and en', async () => {
+    const own = createWorld()
+    let tree = await openSettings(own)
+    const enabledSwitch = byProp(tree, 'aria-labelledby', 'sr-decision-enabled-label')[0]
+    const enforceSwitch = byProp(tree, 'aria-labelledby', 'sr-decision-enforce-label')[0]
+    assert.ok(enabledSwitch && enforceSwitch, 'both decision switches are rendered in AdvancedCard')
+    assert.equal(enabledSwitch.props['aria-checked'], 'true')
+    assert.equal(enforceSwitch.props['aria-checked'], 'true')
+    assert.equal(text(byId(tree, 'sr-decision-enabled-label')), '工作区决策交互约束')
+    assert.equal(text(byId(tree, 'sr-decision-enforce-label')), '回合末催办（decision gate）')
+
+    click(enforceSwitch)
+    tree = await own.settle()
+    assert.equal(byProp(tree, 'aria-labelledby', 'sr-decision-enforce-label')[0].props['aria-checked'], 'false')
+    click(saveButton(tree))
+    tree = await own.settle()
+    const savedBody = posts(own, '/config').at(-1).body
+    assert.deepEqual(savedBody.decision, { enabled: true, enforce: false })
+    assert.deepEqual(own.backend.state.config.decision, { enabled: true, enforce: false })
+
+    // Ledger renders and filters decision_nudge in both zh and en.
+    events.push({
+      v: 1, id: 'evt-dn', at: NOW - 20_000, kind: 'decision_nudge', sessionId: SESSION_ALPHA, cwd: '/workspace/demo', workspaceId: 'ws-demo-path',
+      key: `decision_nudge#${SESSION_ALPHA}#3`, origin: 'live', meta: { turn: 3 },
+    })
+    try {
+      tree = await openTab(own, 'ledger')
+      const filter = byProp(tree, 'name', 'ledger.kind')[0]
+      change(filter, 'decision_nudge')
+      tree = await own.settle()
+      const filtered = byType(byClass(tree, 'sr-table')[1], 'tbody')[0].children
+      assert.equal(filtered.length, 1)
+      assert.match(text(filtered[0]), /决策催办.*第 3 回合未向用户提出决策，已催办/)
+
+      own.host.setLanguage('en')
+      tree = await own.settle()
+      assert.match(text(byType(byClass(tree, 'sr-table')[1], 'tbody')[0].children[0]), /Decision nudge.*Turn 3 ended without a user decision; nudge sent/)
+      assert.deepEqual([...new Set(own.host.missingKeys)], [])
     } finally {
       events.pop()
     }

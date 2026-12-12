@@ -395,20 +395,41 @@ export function fakeWebServer({ origin = null } = {}) {
 
 // --- fake agent ------------------------------------------------------------
 
-/** A fake agent bound to one session. `surface` holds session-log events. */
-export function makeAgent({ cwd, surface = [], selected, header = {}, id = 'session-fixture-1', createdAt } = {}) {
-  const events = new Map(surface.map((event, index) => [index + 1, event]))
+/** A fake agent bound to one session. `surface` holds session-log events; `events` appends extra events (e.g. tool/call, turn/start). */
+export function makeAgent({ cwd, surface = [], events: extraEvents, seq, steer, selected, header = {}, id = 'session-fixture-1', createdAt } = {}) {
+  const eventMap = new Map()
+  const surfaceNodes = []
+  surface.forEach((event, index) => {
+    eventMap.set(index, event)
+    surfaceNodes.push(index)
+  })
+  let nextSeq = surface.length
+  if (Array.isArray(extraEvents)) {
+    extraEvents.forEach((event) => {
+      const eventSeq = typeof event?.seq === 'number' && Number.isInteger(event.seq) ? event.seq : nextSeq
+      eventMap.set(eventSeq, event)
+      if (eventSeq >= nextSeq) nextSeq = eventSeq + 1
+    })
+  }
   const selections = selected ? [...selected] : []
   const followups = []
+  const steers = []
   const session = {
     id,
+    seq: seq ?? nextSeq,
     header: { cwd, ...(createdAt === undefined ? {} : { createdAt }), ...header },
-    surface: { nodes: surface.map((_event, index) => index + 1) },
-    eventAt(seq) {
-      return events.get(seq)
+    surface: { nodes: surfaceNodes },
+    eventAt(index) {
+      return eventMap.get(index)
+    },
+    pushEvent(event) {
+      const eventSeq = typeof event?.seq === 'number' && Number.isInteger(event.seq) ? event.seq : session.seq
+      eventMap.set(eventSeq, event)
+      if (eventSeq >= session.seq) session.seq = eventSeq + 1
+      return eventSeq
     },
   }
-  return {
+  const agent = {
     session,
     model: {
       select(selection) {
@@ -423,7 +444,18 @@ export function makeAgent({ cwd, surface = [], selected, header = {}, id = 'sess
     },
     selections,
     followups,
+    steers,
   }
+  if (steer === null) {
+    // Deliberately absent: tests an agent without a steer method.
+  } else if (typeof steer === 'function') {
+    agent.steer = steer
+  } else {
+    agent.steer = (message) => {
+      steers.push(message)
+    }
+  }
+  return agent
 }
 
 export function message(text, sourceKind = 'user', id) {
@@ -445,6 +477,13 @@ export async function preStep(made, { agent, messages = [], turn = 1, step = 1, 
   const handler = made.listeners.get('agent/pre-step')
   assert.ok(handler, 'the plugin registered agent/pre-step')
   return handler({ agent, messages, turn, step }, next ?? (async () => enter(messages)))
+}
+
+/** Run the plugin's `agent/turn-stopping` listener the way the loop does. */
+export async function turnStopping(made, { agent, turn = 1, signal } = {}) {
+  const handler = made.listeners.get('agent/turn-stopping')
+  assert.ok(handler, 'the plugin registered agent/turn-stopping')
+  return handler({ agent, turn, signal })
 }
 
 /**

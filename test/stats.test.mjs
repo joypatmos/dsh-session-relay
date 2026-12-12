@@ -155,6 +155,39 @@ test('workspace_grant is a known kind: one row per session, only the documented 
   assert.equal(totals.relayDue, 0)
 })
 
+test('decision_nudge is a known kind: deduplicated by session+turn key, carries meta.turn, and does not alter relay/handoff KPIs', () => {
+  assert.equal(EVENT_KINDS.includes('decision_nudge'), true)
+  const stats = store()
+  const nudge = {
+    kind: 'decision_nudge',
+    key: 'decision_nudge#session-fixture-1#2',
+    at: NOW,
+    sessionId: 'session-fixture-1',
+    cwd: '/ws/alpha',
+    workspaceId: 'alpha',
+    origin: 'live',
+    meta: { turn: 2, apiKey: 'sk-fixture' },
+  }
+  assert.equal(stats.append(nudge), true)
+  assert.equal(stats.append({ ...nudge, at: NOW + MINUTE }), false, 'same key deduplicates')
+  const [stored] = stats.recent({ kind: 'decision_nudge' })
+  assert.deepEqual(stored, {
+    v: 1,
+    id: stored.id,
+    at: NOW,
+    kind: 'decision_nudge',
+    key: 'decision_nudge#session-fixture-1#2',
+    origin: 'live',
+    sessionId: 'session-fixture-1',
+    cwd: '/ws/alpha',
+    workspaceId: 'alpha',
+    meta: { turn: 2 },
+  })
+  const totals = stats.aggregate({ range: 'all' }).totals
+  assert.equal(totals.relayDue, 0)
+  assert.equal(totals.handoffs, 0)
+})
+
 test('a new store instance reloads the ledger, the keys and the session index', () => {
   const first = store()
   first.append(relayDue('relay_due#msg-fixture-a', NOW - HOUR))

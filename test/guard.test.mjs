@@ -43,12 +43,14 @@ function setup({ pressure = 100_000, config, ...ctxOptions } = {}) {
 }
 
 const textOf = target => target.content.filter(block => block.type === 'text').map(block => block.text).join('\n')
+const relayNotices = decision => decision.messages.filter(item => item.source?.kind === 'session-relay')
+const nonDecisionMessages = decision => decision.messages.filter(item => item.source?.kind !== 'session-relay-decision')
 const relayEvents = plugin => plugin.stats.recent({ limit: 100, kind: 'relay_due' })
 
 test('below the hard line nothing is injected or counted; at and above it exactly one notice is folded in', async () => {
   const low = setup({ pressure: 449_000 })
   const untouched = await preStep(low.made, { agent: low.agent(), messages: [message('continue')] })
-  assert.equal(untouched.messages.length, 1, 'the entering batch is returned as it is')
+  assert.equal(nonDecisionMessages(untouched).length, 1, 'no relay notice is folded below the hard line')
   assert.equal(untouched.messages[0].content[0].text, 'continue')
   assert.deepEqual(relayEvents(low.plugin), [], 'no relay_due below the hard line')
 
@@ -58,9 +60,9 @@ test('below the hard line nothing is injected or counted; at and above it exactl
     const session = agent({ id: `session-fixture-${pressure}` })
     const decision = await preStep(made, { agent: session, messages: [own] })
     assert.equal(decision.kind, 'enter')
-    assert.equal(decision.messages.length, 2, 'the original message is kept and one notice is appended')
+    assert.equal(nonDecisionMessages(decision).length, 2, 'the original message is kept and one relay notice is appended')
     assert.equal(decision.messages[0], own)
-    const notice = decision.messages[1]
+    const notice = relayNotices(decision)[0]
     assert.match(notice.id, UUID, 'the plugin generates the message id itself')
     assert.equal(notice.role, 'user')
     assert.equal(notice.source.kind, 'session-relay')
@@ -88,7 +90,7 @@ test('crossing the soft line produces no event and no count; it only shows in re
   const { made, plugin, agent } = setup({ pressure: 435_000 })
   const own = agent()
   const decision = await preStep(made, { agent: own })
-  assert.equal(decision.messages.length, 0, 'the soft line injects nothing')
+  assert.equal(relayNotices(decision).length, 0, 'the soft line injects no relay notice')
   assert.deepEqual(plugin.stats.recent({ limit: 100 }), [], 'no event of any kind')
   assert.equal(plugin.stats.aggregate({ range: 'all' }).totals.relayDue, 0)
   assert.equal(plugin.stats.session(own.session.id).relayDue, 0)
@@ -110,16 +112,16 @@ test('crossing the soft line produces no event and no count; it only shows in re
 test('the notice is injected once per session: a notice already on the durable surface suppresses the next one', async () => {
   const { made, plugin, agent } = setup({ pressure: 460_000 })
   const first = await preStep(made, { agent: agent() })
-  assert.equal(first.messages.length, 1)
+  assert.equal(relayNotices(first).length, 1)
   // DSH has committed the notice as a user/message event of the session log.
-  const persisted = logEventOf(first.messages[0], { seq: 7, time: T0 })
+  const persisted = logEventOf(relayNotices(first)[0], { seq: 7, time: T0 })
   const again = await preStep(made, { agent: agent({ surface: [persisted] }) })
-  assert.equal(again.messages.length, 0, 'no second notice')
+  assert.equal(relayNotices(again).length, 0, 'no second notice')
   assert.equal(relayEvents(plugin).length, 1, 'and no second relay_due')
   // A notice of the previous plugin version (no message id) counts as well.
   const legacy = message(`${RELAY_DUE_MARKER} 上下文已达 451,234 tokens（阈值 450,000）。`, 'session-relay')
   const afterLegacy = await preStep(made, { agent: agent({ id: 'session-fixture-legacy', surface: [{ type: 'user/message', seq: 3, time: T0, data: legacy }] }) })
-  assert.equal(afterLegacy.messages.length, 0)
+  assert.equal(relayNotices(afterLegacy).length, 0)
   assert.equal(relayEvents(plugin).length, 1)
 })
 
@@ -209,7 +211,7 @@ test('a cwd outside every workspace rule is left alone', async () => {
   assert.equal(decision.messages.length, 0)
   assert.deepEqual(plugin.stats.recent({ limit: 100 }), [])
   // …while the same session inside the workspace is monitored.
-  assert.equal((await preStep(made, { agent: agent() })).messages.length, 1)
+  assert.equal(relayNotices(await preStep(made, { agent: agent() })).length, 1)
 })
 
 test('subagent sessions neither inject nor get tracked, unless they are explicitly included', async () => {
@@ -220,7 +222,7 @@ test('subagent sessions neither inject nor get tracked, unless they are explicit
     assert.deepEqual(plugin.stats.recent({ limit: 100 }), [])
   }
   const open = setup({ pressure: 490_000, config: { excludeSubagents: false } })
-  assert.equal((await preStep(open.made, { agent: open.agent({ header: { origin: 'subagent' } }) })).messages.length, 1)
+  assert.equal(relayNotices(await preStep(open.made, { agent: open.agent({ header: { origin: 'subagent' } }) })).length, 1)
 })
 
 test('a rejected step and a step without pressure pass through untouched', async () => {
@@ -231,19 +233,19 @@ test('a rejected step and a step without pressure pass through untouched', async
 
   const blind = setup({ pressure: () => null })
   const unknown = blind.agent()
-  assert.equal((await preStep(blind.made, { agent: unknown })).messages.length, 0, 'an unknown pressure never injects')
+  assert.equal(relayNotices(await preStep(blind.made, { agent: unknown })).length, 0, 'an unknown pressure never injects a relay notice')
   // The session is still monitored — the pressure is simply not known.
   assert.equal(blind.plugin.stats.session(unknown.session.id).matched, true)
   assert.equal(blind.plugin.stats.session(unknown.session.id).pressurePeak, 0)
   assert.equal(relayEvents(blind.plugin).length, 0)
   const thrown = setup({ pressure: () => { throw new Error('meter offline') } })
-  assert.equal((await preStep(thrown.made, { agent: thrown.agent() })).messages.length, 0)
+  assert.equal(relayNotices(await preStep(thrown.made, { agent: thrown.agent() })).length, 0)
   assert.equal(thrown.made.calls.warnings.some(line => line.includes('guard failed')), false, 'a meter failure is an ordinary "unknown", not a plugin error')
 })
 
 test('injectOnThreshold=false and the session index: activity is still recorded', async () => {
   const quiet = setup({ pressure: 490_000, config: { injectOnThreshold: false } })
-  assert.equal((await preStep(quiet.made, { agent: quiet.agent() })).messages.length, 0)
+  assert.equal(relayNotices(await preStep(quiet.made, { agent: quiet.agent() })).length, 0)
   assert.deepEqual(quiet.plugin.stats.recent({ limit: 100 }), [])
   assert.equal(quiet.plugin.stats.session(quiet.agent().session.id).matched, true)
 
@@ -277,12 +279,12 @@ test('a guard failure never breaks the step', async () => {
 
 test('thresholds are read on every step: a saved change applies without a remount', async () => {
   const { made, plugin, agent } = setup({ pressure: 460_000 })
-  assert.equal((await preStep(made, { agent: agent({ id: 'session-fixture-before' }) })).messages.length, 1)
+  assert.equal(relayNotices(await preStep(made, { agent: agent({ id: 'session-fixture-before' }) })).length, 1)
   const saved = await plugin.saveConfig({ thresholdTokens: 470_000, softThresholdTokens: 460_000, emergencyThresholdTokens: 490_000 })
   assert.equal(saved.ok, true)
   assert.equal(plugin.get().thresholdTokens, 470_000, 'the new hard line is live at once')
   const after = await preStep(made, { agent: agent({ id: 'session-fixture-after' }) })
-  assert.equal(after.messages.length, 0, '460k no longer reaches the hard line')
+  assert.equal(relayNotices(after).length, 0, '460k no longer reaches the hard line')
   const status = await made.tools.get('relay_status').execute({}, { agent: agent({ id: 'session-fixture-status' }) })
   assert.equal(status.state, 'SOFT', 'the same pressure now reads as SOFT')
   assert.deepEqual(status.thresholds, { soft: 460_000, hard: 470_000, emergency: 490_000, emergencyActive: false })
@@ -340,7 +342,7 @@ test('a project-id rule matches the guard through the marker file, not a configu
   const made = makeCtx({ pressure: 460_000 })
   const plugin = mountPlugin(made.ctx, { ...demoConfig(root), workspaces: [projectIdRule()] })
   const decision = await preStep(made, { agent: makeAgent({ cwd: join(root, 'a', 'b') }) })
-  assert.equal(decision.messages.length, 1)
+  assert.equal(relayNotices(decision).length, 1)
   const event = relayEvents(plugin)[0]
   assert.equal(event.workspaceId, 'legacy-project')
   assert.equal(plugin.stats.session('session-fixture-1').root, root)
@@ -357,7 +359,7 @@ test('an authorized path rule lifts the session before its step and records exac
   writeFullAccess(run.home, [run.workspace])
   const own = run.agent({ id: 'session-fixture-lift' })
   const decision = await preStep(run.made, { agent: own })
-  assert.equal(decision.messages.length, 0, 'the lift adds nothing to the step')
+  assert.equal(nonDecisionMessages(decision).length, 0, 'the lift adds nothing to the step')
   assert.equal(run.made.calls.fullAccess, 1, 'the preset was switched exactly once')
   assert.deepEqual(run.made.calls.selects, ['danger-full-access'])
   assert.equal(run.made.calls.preset, 'danger-full-access')
@@ -498,7 +500,7 @@ test('a lift the host refuses records nothing and is retried on the next step', 
   for (const step of [1, 2, 3]) {
     const decision = await preStep(refused.made, { agent: own, step })
     assert.equal(decision.kind, 'enter', 'the step itself is never affected')
-    assert.equal(decision.messages.length, 0)
+    assert.equal(nonDecisionMessages(decision).length, 0)
   }
   assert.equal(refused.made.calls.fullAccess, 0)
   assert.deepEqual(refused.plugin.stats.recent({ limit: 100 }), [], 'nothing is recorded for a lift that did not happen')
