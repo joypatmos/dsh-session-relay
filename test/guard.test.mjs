@@ -1,7 +1,8 @@
 /**
  * The `agent/pre-step` guard: threshold boundaries, one notice per session,
  * the short-circuits (disabled, non-workspace, subagent), the wording of the
- * notice and the fact that the soft line is display-only.
+ * notice, the fact that the soft line is display-only, and the full-access
+ * lift of a path rule authorized by the read-only host file.
  */
 
 import assert from 'node:assert/strict'
@@ -11,13 +12,19 @@ import { test } from 'node:test'
 
 import { RELAY_DUE_MARKER, parseMeta } from '../src/protocol.js'
 import {
-  clock, demoConfig, logEventOf, makeAgent, makeCtx, message, mountPlugin, preStep, PROJECT_ID, projectIdRule, tempHome,
+  clock, demoConfig, logEventOf, makeAgent, makeCtx, message, mountPlugin, pathRule, preStep, PROJECT_ID, projectIdRule,
+  tempHome, writeFullAccess,
 } from './helpers.mjs'
 
 const T0 = 1_766_000_000_000
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
-/** A mounted plugin with one `path` workspace and a controllable clock. */
+/**
+ * A mounted plugin with one `path` workspace and a controllable clock.
+ * `config.workspaces` replaces the rule list (the default is one path rule
+ * for `workspace`). The host authorization file is written by each test that
+ * needs a lift, so its timing stays visible.
+ */
 function setup({ pressure = 100_000, config, ...ctxOptions } = {}) {
   const home = tempHome('guard')
   const workspace = join(home, 'ws')
@@ -337,6 +344,253 @@ test('a project-id rule matches the guard through the marker file, not a configu
   const event = relayEvents(plugin)[0]
   assert.equal(event.workspaceId, 'legacy-project')
   assert.equal(plugin.stats.session('session-fixture-1').root, root)
+})
+
+// --- full access by an authorized workspace path ---------------------------
+
+const workspaceGrants = plugin => plugin.stats.recent({ limit: 100, kind: 'workspace_grant' })
+const LIFT_FAILED = 'full-access grant failed'
+const FILE_IGNORED = 'full-access file ignored'
+
+test('an authorized path rule lifts the session before its step and records exactly one workspace_grant', async () => {
+  const run = setup()
+  writeFullAccess(run.home, [run.workspace])
+  const own = run.agent({ id: 'session-fixture-lift' })
+  const decision = await preStep(run.made, { agent: own })
+  assert.equal(decision.messages.length, 0, 'the lift adds nothing to the step')
+  assert.equal(run.made.calls.fullAccess, 1, 'the preset was switched exactly once')
+  assert.deepEqual(run.made.calls.selects, ['danger-full-access'])
+  assert.equal(run.made.calls.preset, 'danger-full-access')
+  assert.equal(run.made.calls.warnings.some(line => line.includes(LIFT_FAILED)), false)
+
+  const events = workspaceGrants(run.plugin)
+  assert.equal(events.length, 1)
+  assert.deepEqual(events[0], {
+    v: 1,
+    id: events[0].id,
+    at: T0,
+    kind: 'workspace_grant',
+    key: 'workspace_grant#session-fixture-lift',
+    origin: 'live',
+    sessionId: 'session-fixture-lift',
+    cwd: own.session.header.cwd,
+    workspaceId: 'demo',
+    meta: { ruleId: 'demo' },
+  })
+  assert.deepEqual(run.plugin.stats.recent({ limit: 100 }), events, 'no other kind was recorded: neither bootstrap_grant nor relay_due')
+  assert.equal(run.plugin.stats.session(own.session.id).bootstrap, null, 'a lift by rule is not a bootstrap grant')
+  const status = await run.made.tools.get('relay_status').execute({}, { agent: own })
+  assert.equal(status.permissionPreset, 'danger-full-access')
+  assert.equal(status.bootstrapSession, false)
+  // …and the row is what the ledger filter of the panel asks for.
+  const ledger = await new Promise(resolve => run.plugin.router({ url: '/api/dsh-session-relay/ledger?limit=100&kind=workspace_grant', method: 'GET', headers: {} }, fakeResponse(resolve)))
+  assert.deepEqual(ledger.json().events, events)
+
+  // The steps after — of any turn — neither switch again nor write a second row.
+  for (const [turn, step] of [[1, 2], [2, 1], [3, 4]]) {
+    await preStep(run.made, { agent: own, turn, step })
+  }
+  assert.equal(run.made.calls.fullAccess, 1, 'one switch per session')
+  assert.equal(workspaceGrants(run.plugin).length, 1, 'one row per session')
+
+  // Another session of the same rule gets its own lift, on whatever step it is.
+  const other = run.agent({ id: 'session-fixture-lift-2' })
+  await preStep(run.made, { agent: other, turn: 5, step: 3 })
+  assert.equal(run.made.calls.fullAccess, 2)
+  assert.deepEqual(workspaceGrants(run.plugin).map(event => [event.key, event.meta.ruleId]), [
+    ['workspace_grant#session-fixture-lift-2', 'demo'],
+    ['workspace_grant#session-fixture-lift', 'demo'],
+  ], 'newest first')
+})
+
+test('no file, a different path, or a non-path rule: none of them lifts, and a config flag cannot substitute', async () => {
+  // No file at all.
+  const absent = setup()
+  await preStep(absent.made, { agent: absent.agent() })
+  assert.equal(absent.made.calls.fullAccess, 0)
+  assert.deepEqual(absent.plugin.stats.recent({ limit: 100 }), [])
+
+  // The file lists another directory: this rule's path is not authorized.
+  const other = setup()
+  writeFullAccess(other.home, [join(other.home, 'elsewhere')])
+  await preStep(other.made, { agent: other.agent() })
+  assert.equal(other.made.calls.fullAccess, 0)
+  assert.deepEqual(other.plugin.stats.recent({ limit: 100 }), [])
+
+  // A project-id rule is never authorisable, even when the root path is listed:
+  // the project.yaml that matches it is writable from inside the workspace.
+  const home = tempHome('guard-project-auth')
+  const root = join(home, 'clone', 'project')
+  mkdirSync(join(root, 'a', 'b'), { recursive: true })
+  writeFileSync(join(root, 'project.yaml'), `project:\n  id: ${PROJECT_ID}\n`)
+  const made = makeCtx()
+  const plugin = mountPlugin(made.ctx, { ...demoConfig(root), workspaces: [projectIdRule()] }, { home })
+  writeFullAccess(home, [root])
+  await preStep(made, { agent: makeAgent({ cwd: join(root, 'a', 'b') }) })
+  assert.equal(made.calls.fullAccess, 0)
+  assert.deepEqual(plugin.stats.recent({ limit: 100 }), [])
+  plugin.dispose()
+})
+
+test('an invalid authorization file grants nothing and warns once, not on every step', async () => {
+  const run = setup()
+  writeFullAccess(run.home, [run.workspace], { mode: 0o644 })
+  for (const step of [1, 2, 3]) await preStep(run.made, { agent: run.agent(), step })
+  assert.equal(run.made.calls.fullAccess, 0)
+  assert.deepEqual(run.plugin.stats.recent({ limit: 100 }), [])
+  assert.equal(run.made.calls.warnings.filter(line => line.includes(FILE_IGNORED)).length, 1, 'one warning for a bad file, whatever the step count')
+
+  const broken = setup()
+  writeFullAccess(broken.home, [], { raw: '{ not json' })
+  await preStep(broken.made, { agent: broken.agent() })
+  assert.equal(broken.made.calls.fullAccess, 0)
+  assert.equal(broken.made.calls.warnings.filter(line => line.includes(FILE_IGNORED)).length, 1)
+})
+
+test('subagents are never lifted by the file, even when subagents are included; a disabled plugin and a rejected step do not lift either', async () => {
+  for (const header of [{ parentSession: 'session-fixture-parent' }, { origin: 'subagent', delegationDepth: 1 }]) {
+    const run = setup()
+    writeFullAccess(run.home, [run.workspace])
+    await preStep(run.made, { agent: run.agent({ header }) })
+    assert.equal(run.made.calls.fullAccess, 0, JSON.stringify(header))
+    assert.deepEqual(run.plugin.stats.recent({ limit: 100 }), [])
+  }
+  const open = setup({ config: { excludeSubagents: false } })
+  writeFullAccess(open.home, [open.workspace])
+  await preStep(open.made, { agent: open.agent({ header: { origin: 'subagent' } }) })
+  assert.equal(open.made.calls.fullAccess, 0, 'the lift is for non-subagent sessions regardless of excludeSubagents')
+  assert.deepEqual(open.plugin.stats.recent({ limit: 100 }), [])
+
+  const off = setup({ config: { enabled: false } })
+  writeFullAccess(off.home, [off.workspace])
+  await preStep(off.made, { agent: off.agent() })
+  assert.equal(off.made.calls.fullAccess, 0)
+
+  const rejected = setup()
+  writeFullAccess(rejected.home, [rejected.workspace])
+  const reject = { kind: 'reject' }
+  assert.equal(await preStep(rejected.made, { agent: rejected.agent(), next: async () => reject }), reject)
+  assert.equal(rejected.made.calls.fullAccess, 0)
+  assert.deepEqual(rejected.plugin.stats.recent({ limit: 100 }), [])
+})
+
+test('a session that already runs at danger-full-access is only marked: no switch, no row, and a manual lowering is not undone', async () => {
+  const run = setup({ preset: 'danger-full-access' })
+  writeFullAccess(run.home, [run.workspace])
+  const own = run.agent()
+  await preStep(run.made, { agent: own })
+  assert.equal(run.made.calls.fullAccess, 0, 'nothing to switch')
+  assert.deepEqual(run.plugin.stats.recent({ limit: 100 }), [], 'no lift happened, so nothing is recorded')
+
+  // The host/user lowers the preset by hand afterwards: the session was
+  // already dealt with by this mount, so the file does not raise it again.
+  run.made.calls.presets.set(own.session.id, 'workspace-write')
+  for (const [turn, step] of [[1, 2], [2, 1]]) await preStep(run.made, { agent: own, turn, step })
+  assert.equal(run.made.calls.fullAccess, 0, 'not lifted after the manual lowering')
+  assert.equal(run.made.calls.presets.get(own.session.id), 'workspace-write', 'the manual choice stands')
+  assert.deepEqual(run.plugin.stats.recent({ limit: 100 }), [])
+})
+
+test('a lift the host refuses records nothing and is retried on the next step', async () => {
+  const refused = setup({ grantFails: true })
+  writeFullAccess(refused.home, [refused.workspace])
+  const own = refused.agent()
+  for (const step of [1, 2, 3]) {
+    const decision = await preStep(refused.made, { agent: own, step })
+    assert.equal(decision.kind, 'enter', 'the step itself is never affected')
+    assert.equal(decision.messages.length, 0)
+  }
+  assert.equal(refused.made.calls.fullAccess, 0)
+  assert.deepEqual(refused.plugin.stats.recent({ limit: 100 }), [], 'nothing is recorded for a lift that did not happen')
+  assert.equal(refused.made.calls.warnings.filter(line => line.includes(LIFT_FAILED)).length, 3, 'every attempt is logged')
+
+  // Without the permission-presets service the outcome is the same, silently;
+  // once the service answers, the next step succeeds.
+  const late = setup()
+  writeFullAccess(late.home, [late.workspace])
+  const realGet = late.made.ctx.get
+  late.made.ctx.get = () => undefined
+  await preStep(late.made, { agent: late.agent() })
+  assert.equal(late.made.calls.fullAccess, 0)
+  assert.deepEqual(late.plugin.stats.recent({ limit: 100 }), [])
+  late.made.ctx.get = realGet
+  await preStep(late.made, { agent: late.agent(), turn: 1, step: 2 })
+  assert.equal(late.made.calls.fullAccess, 1)
+  assert.equal(workspaceGrants(late.plugin).length, 1)
+})
+
+test('a preset service whose current() throws is treated as a failed grant: no switch, no row, retried', async () => {
+  const run = setup()
+  writeFullAccess(run.home, [run.workspace])
+  const realGet = run.made.ctx.get
+  let setCalls = 0
+  run.made.ctx.get = (name) => (name === 'permissionPresets'
+    ? { current() { throw new Error('preset service is not ready') }, set() { setCalls += 1 } }
+    : realGet(name))
+  for (const step of [1, 2]) await preStep(run.made, { agent: run.agent(), step })
+  assert.equal(setCalls, 0, 'the failing current() is not bypassed by calling set()')
+  assert.deepEqual(run.plugin.stats.recent({ limit: 100 }), [])
+  assert.equal(run.made.calls.warnings.filter(line => line.includes(LIFT_FAILED)).length, 2, 'each step retries and logs')
+})
+
+test('the file is read on every step: adding the path lifts, removing it stops future lifts and rolls nothing back', async () => {
+  const run = setup()
+  const first = run.agent({ id: 'session-fixture-file-on' })
+  await preStep(run.made, { agent: first })
+  assert.equal(run.made.calls.fullAccess, 0, 'no file yet')
+
+  writeFullAccess(run.home, [run.workspace])
+  await preStep(run.made, { agent: first, turn: 2 })
+  assert.equal(run.made.calls.fullAccess, 1, 'the next step sees the file')
+
+  // Remove the path: the lifted session keeps its preset, a new session is
+  // not lifted and nothing is rolled back.
+  writeFullAccess(run.home, [join(run.home, 'elsewhere')])
+  await preStep(run.made, { agent: first, turn: 3 })
+  const second = run.agent({ id: 'session-fixture-file-off' })
+  await preStep(run.made, { agent: second })
+  assert.equal(run.made.calls.fullAccess, 1, 'no further switch')
+  assert.deepEqual(run.made.calls.selects, ['danger-full-access'], '…and none back: a lift is never rolled back')
+  assert.equal(run.made.calls.presets.get(first.session.id), 'danger-full-access', 'the lifted session keeps its preset')
+  assert.equal(workspaceGrants(run.plugin).length, 1)
+
+  // Re-adding it lifts a session that has not been dealt with yet.
+  writeFullAccess(run.home, [run.workspace])
+  await preStep(run.made, { agent: second, turn: 3, step: 2 })
+  assert.equal(run.made.calls.fullAccess, 2)
+  assert.deepEqual(workspaceGrants(run.plugin).map(event => event.key), ['workspace_grant#session-fixture-file-off', 'workspace_grant#session-fixture-file-on'])
+})
+
+test('a session whose cwd contains the authorization file is never lifted by it', async () => {
+  // The file lives in <home>/session-relay. A session opened at <home> (or any
+  // ancestor) could write it, so its own rule — even an authorized one — must
+  // not lift it.
+  const home = tempHome('guard-containment')
+  mkdirSync(join(home, 'ws'), { recursive: true })
+  const made = makeCtx()
+  const plugin = mountPlugin(made.ctx, demoConfig(home), { home })
+  writeFullAccess(home, [home])
+  await preStep(made, { agent: makeAgent({ cwd: home }) })
+  assert.equal(made.calls.fullAccess, 0, 'the cwd that contains the authorization file is excluded')
+  assert.deepEqual(plugin.stats.recent({ limit: 100 }), [])
+  plugin.dispose()
+})
+
+test('a remount lifts again when the preset was reset; the ledger keeps one row per session', async () => {
+  const run = setup()
+  writeFullAccess(run.home, [run.workspace])
+  const own = makeAgent({ cwd: join(run.workspace, 'sub') })
+  await preStep(run.made, { agent: own })
+  assert.equal(workspaceGrants(run.plugin).length, 1)
+  run.plugin.dispose()
+
+  // A new mount in the same home, facing a preset service that has forgotten the lift.
+  const again = makeCtx()
+  const remounted = mountPlugin(again.ctx, demoConfig(run.workspace), { home: run.home })
+  await preStep(again, { agent: makeAgent({ cwd: join(run.workspace, 'sub') }) })
+  assert.equal(again.calls.fullAccess, 1, 'the file is still in force, so the session is lifted again')
+  assert.deepEqual(remounted.stats.recent({ limit: 100, kind: 'workspace_grant' }).map(event => event.key), ['workspace_grant#session-fixture-1'], 'the key keeps it at one row')
+  remounted.dispose()
 })
 
 /** A minimal `ServerResponse` that hands the JSON body to `resolve`. */

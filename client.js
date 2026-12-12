@@ -66,7 +66,7 @@ window.__ModuleLoader__.load({
     const EFFORTS = ['off', 'low', 'medium', 'high', 'max']
     const STRATEGIES = ['first-available', 'priority']
     const MATCH_KINDS = ['path', 'project-id']
-    const EVENT_KINDS = ['relay_due', 'bootstrap_grant', 'bootstrap_seen', 'failover', 'reviewer_pick', 'handoff_seen']
+    const EVENT_KINDS = ['relay_due', 'bootstrap_grant', 'workspace_grant', 'bootstrap_seen', 'failover', 'reviewer_pick', 'handoff_seen']
     const THRESHOLD_KEYS = ['softThresholdTokens', 'thresholdTokens', 'emergencyThresholdTokens']
 
     /** Bounds mirrored from the host (src/config.js `LIMITS`). */
@@ -308,6 +308,8 @@ window.__ModuleLoader__.load({
       else out.path = String(src.path ?? '').trim()
       const label = String(src.label ?? '').trim()
       if (label !== '') out.label = label
+      // `fullAccess` is deliberately absent: the host does not accept it from
+      // the HTTP configuration, and the settings page cannot arm the lift.
       return out
     }
 
@@ -767,6 +769,7 @@ window.__ModuleLoader__.load({
       'bootstrap.seenHint': '只在会话日志中看到 bootstrap 标记，未据此提权',
       'kind.relay_due': '接力触发',
       'kind.bootstrap_grant': '提权',
+      'kind.workspace_grant': '工作区提权',
       'kind.bootstrap_seen': 'bootstrap（日志）',
       'kind.failover': '故障转移',
       'kind.reviewer_pick': '选定复核方',
@@ -774,6 +777,7 @@ window.__ModuleLoader__.load({
       'event.relayDue': '压力 {pressure} ≥ 硬线 {hard}',
       'event.relayDueEmergency': '压力 {pressure} ≥ 紧急线（硬线 {hard}）',
       'event.bootstrapGrant': '已授予完全访问：{handoff} · 复核 {reviewer} · 结论 {verdict}',
+      'event.workspaceGrant': '按工作区规则「{rule}」自动授予完全访问',
       'event.bootstrapSeen': '日志中出现 bootstrap 标记（仅记录，不推断提权）',
       'event.failover': '路由 {from} → {to}（{code}）',
       'event.reviewerPick': '选定复核方 {route}（策略 {strategy}）',
@@ -852,6 +856,20 @@ window.__ModuleLoader__.load({
       'settings.projectIdHint': 'project.yaml 中 project.id 的值',
       'settings.label': '显示名称',
       'settings.labelPlaceholder': '可选',
+      'settings.fullAccessTitle': '完全权限（宿主授权文件）',
+      'settings.fullAccessHint': '只有路径恰好列在授权文件中的路径规则，才会在 step 开始时把命中的非子代理会话切到 danger-full-access。文件默认位于 ~/.dsh/session-relay/full-access.json（或 $DSH_HOME/session-relay/full-access.json），只能由你在宿主侧维护，本页和 HTTP 配置都不能修改它。',
+      'settings.fullAccessFile': '授权文件：',
+      'settings.fullAccessFileExample': '{\n  "version": 1,\n  "paths": ["/absolute/path/to/trusted"]\n}',
+      'settings.fullAccessMissing': '文件不存在：当前没有任何规则被授权。',
+      'settings.fullAccessInvalid': '文件不可用（{code}）：内容被忽略，当前没有任何规则被授权。',
+      'settings.fullAccessUnknown': '授权状态尚未加载。',
+      'settings.fullAccessPaths': '已授权路径（{n}）',
+      'settings.fullAccessRuleOn': '已授权',
+      'settings.fullAccessRuleOff': '未授权',
+      'settings.fullAccessRuleProject': '项目标记规则不可授权',
+      'settings.fullAccessRuleProjectHint': '项目标记来自工作区可写的 project.yaml，不能作为完全权限的授权凭据；请改用路径规则。',
+      'settings.fullAccessActive': '有 {n} 条规则已获完全权限：命中它们的会话会在 step 开始时切到 danger-full-access，且已授予的不会回滚；只对可信目录启用。',
+      'settings.fullAccessSessionGuard': '工作目录包含授权文件的会话不会被提权；文件须由你创建并设为 0600（owner 读写，group/other 无权限）。',
       'settings.workspacesEmpty': '还没有工作区规则：没有规则时不会有会话被监控。',
       'settings.addPath': '添加路径规则',
       'settings.addProject': '添加项目标记规则',
@@ -1104,6 +1122,7 @@ window.__ModuleLoader__.load({
       'bootstrap.seenHint': 'The bootstrap marker was only seen in the session log; nothing was granted from it',
       'kind.relay_due': 'Relay due',
       'kind.bootstrap_grant': 'Grant',
+      'kind.workspace_grant': 'Workspace grant',
       'kind.bootstrap_seen': 'Bootstrap (log)',
       'kind.failover': 'Failover',
       'kind.reviewer_pick': 'Reviewer pick',
@@ -1111,6 +1130,7 @@ window.__ModuleLoader__.load({
       'event.relayDue': 'Pressure {pressure} ≥ hard line {hard}',
       'event.relayDueEmergency': 'Pressure {pressure} ≥ emergency line (hard line {hard})',
       'event.bootstrapGrant': 'Full access granted: {handoff} · reviewer {reviewer} · verdict {verdict}',
+      'event.workspaceGrant': 'Full access granted by workspace rule "{rule}"',
       'event.bootstrapSeen': 'Bootstrap marker found in the log (recorded only, no grant inferred)',
       'event.failover': 'Route {from} → {to} ({code})',
       'event.reviewerPick': 'Reviewer picked: {route} (strategy {strategy})',
@@ -1189,6 +1209,20 @@ window.__ModuleLoader__.load({
       'settings.projectIdHint': 'Value of project.id in project.yaml',
       'settings.label': 'Label',
       'settings.labelPlaceholder': 'Optional',
+      'settings.fullAccessTitle': 'Full access (host authorization file)',
+      'settings.fullAccessHint': 'Only a path rule whose path is listed exactly in the authorization file lifts a matching non-subagent session to danger-full-access when its step starts. The file defaults to ~/.dsh/session-relay/full-access.json (or $DSH_HOME/session-relay/full-access.json); only you can maintain it on the host side, and neither this page nor the HTTP config can modify it.',
+      'settings.fullAccessFile': 'Authorization file: ',
+      'settings.fullAccessFileExample': '{\n  "version": 1,\n  "paths": ["/absolute/path/to/trusted"]\n}',
+      'settings.fullAccessMissing': 'The file does not exist: no rule is authorized.',
+      'settings.fullAccessInvalid': 'The file is unusable ({code}): its content is ignored and no rule is authorized.',
+      'settings.fullAccessUnknown': 'The authorization state has not loaded yet.',
+      'settings.fullAccessPaths': 'Authorized paths ({n})',
+      'settings.fullAccessRuleOn': 'Authorized',
+      'settings.fullAccessRuleOff': 'Not authorized',
+      'settings.fullAccessRuleProject': 'Project rules cannot be authorized',
+      'settings.fullAccessRuleProjectHint': 'A project id comes from a project.yaml inside the workspace, so it cannot authorize full access; use a path rule instead.',
+      'settings.fullAccessActive': '{n} rule(s) have full access: matching sessions switch to danger-full-access when their step starts, and a granted session is not rolled back; trusted directories only.',
+      'settings.fullAccessSessionGuard': 'A session whose working directory contains the authorization file is never lifted. The file must be created by you with mode 0600 (owner read/write, no group/other access).',
       'settings.workspacesEmpty': 'No workspace rule yet: without a rule no session is monitored.',
       'settings.addPath': 'Add path rule',
       'settings.addProject': 'Add project-id rule',
@@ -2362,6 +2396,46 @@ window.__ModuleLoader__.load({
   padding-top: 7px;
   cursor: pointer;
 }
+/* 完全权限：只读的宿主授权状态，与可编辑的规则字段在视觉上分开 */
+.sr-fullaccess {
+  display: grid;
+  gap: 6px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--dsw-alias-border-l2);
+}
+.sr-fullaccess-title {
+  margin: 0;
+  font-size: 13px;
+}
+.sr-fullaccess code {
+  font-family: var(--ds-font-family-code, var(--dsh-font-family-code-default, ui-monospace, SFMono-Regular, Menlo, monospace));
+  font-size: 12px;
+}
+.sr-fullaccess-example {
+  margin: 0;
+  padding: 8px 10px;
+  overflow-x: auto;
+  border-radius: 6px;
+  background: var(--dsw-alias-bg-layer-1);
+  font-family: var(--ds-font-family-code, var(--dsh-font-family-code-default, ui-monospace, SFMono-Regular, Menlo, monospace));
+  font-size: 12px;
+  white-space: pre;
+}
+.sr-fullaccess-paths {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12px;
+}
+.sr-rule-note {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+.sr-rule-note .sr-hint {
+  margin: 0;
+}
 .sr-visually-hidden {
   position: absolute;
   width: 1px;
@@ -2565,7 +2639,7 @@ window.__ModuleLoader__.load({
               columns.map(column => h('td', { key: column.key, className: column.num === true ? 'sr-cell-num' : undefined }, column.render ? column.render(row, index) : null)))))))
     }
 
-    const KIND_TONES = { relay_due: 'warn', bootstrap_grant: 'ok', bootstrap_seen: 'idle', failover: 'err', reviewer_pick: 'brand', handoff_seen: 'idle' }
+    const KIND_TONES = { relay_due: 'warn', bootstrap_grant: 'ok', workspace_grant: 'ok', bootstrap_seen: 'idle', failover: 'err', reviewer_pick: 'brand', handoff_seen: 'idle' }
 
     function kindTag(kind, t) {
       const known = EVENT_KINDS.includes(kind)
@@ -2581,6 +2655,10 @@ window.__ModuleLoader__.load({
         }
         case 'bootstrap_grant':
           return t('event.bootstrapGrant', { handoff: event.handoff ?? t('common.unknown'), reviewer: event.reviewer ?? t('common.unknown'), verdict: event.verdict ?? '—' })
+        // The rule a session was lifted by is the whole evidence of this
+        // grant: there is no handoff behind it, so the row names the rule id.
+        case 'workspace_grant':
+          return t('event.workspaceGrant', { rule: event.meta?.ruleId ?? t('common.unknown') })
         case 'bootstrap_seen':
           return t('event.bootstrapSeen')
         case 'failover':
@@ -3117,9 +3195,11 @@ window.__ModuleLoader__.load({
         }))
     }
 
-    function WorkspaceCard({ rules, groupIssues, seen, canAdd, t, locale, onPatch, onRemove, onMove, onAdd, onAddSeen }) {
+    function WorkspaceCard({ rules, groupIssues, seen, canAdd, fullAccess, t, locale, onPatch, onRemove, onMove, onAdd, onAddSeen }) {
       const rowIssue = index => groupIssues.rows.find(row => row.index === index) ?? null
       const unmatched = seen.filter(row => row.matched !== true && !rules.some(rule => rule.match !== 'project-id' && String(rule.path ?? '').trim() === row.cwd))
+      const authorizedPaths = new Set(Array.isArray(fullAccess?.paths) ? fullAccess.paths : [])
+      const authorizedCount = rules.filter(rule => rule.match !== 'project-id' && authorizedPaths.has(String(rule.path ?? '').trim())).length
       return h('section', { className: 'sr-card', 'aria-labelledby': 'sr-workspaces-title' },
         h('h3', { className: 'sr-card-title', id: 'sr-workspaces-title' }, t('settings.workspaces'), ` (${formatInt(rules.length, locale)}/${formatInt(LIMITS.maxWorkspaces, locale)})`),
         h('p', { className: 'sr-card-hint' }, t('settings.workspacesHint')),
@@ -3169,12 +3249,44 @@ window.__ModuleLoader__.load({
                     onChange: value => onPatch(index, { label: value }),
                   }),
                 }),
-              issue !== null && issue.key !== 'path' && issue.key !== 'projectId' && issue.key !== 'label' ? h('span', { className: 'sr-error' }, issue.text) : null)),
+              issue !== null && issue.key !== 'path' && issue.key !== 'projectId' && issue.key !== 'label' ? h('span', { className: 'sr-error' }, issue.text) : null),
+              // Read-only: the flag lives in the host authorization file, not
+              // in the config this page saves. A project rule is never
+              // authorisable; a path rule is authorised only when its exact
+              // path is listed.
+              h('div', { className: 'sr-rule-note' },
+                projectId
+                  ? h(Tag, { tone: 'idle', title: t('settings.fullAccessRuleProjectHint') }, t('settings.fullAccessRuleProject'))
+                  : h(Tag, { tone: authorizedPaths.has(String(rule.path ?? '').trim()) ? 'ok' : 'idle' },
+                    authorizedPaths.has(String(rule.path ?? '').trim()) ? t('settings.fullAccessRuleOn') : t('settings.fullAccessRuleOff')))),
             h('div', { className: 'sr-row-actions' },
               h(Btn, { icon: true, 'aria-label': t('common.moveUp'), title: t('common.moveUp'), disabled: index === 0, onClick: () => onMove(index, -1) }, '↑'),
               h(Btn, { icon: true, 'aria-label': t('common.moveDown'), title: t('common.moveDown'), disabled: index === rules.length - 1, onClick: () => onMove(index, 1) }, '↓'),
               h(Btn, { icon: true, danger: true, 'aria-label': t('common.remove'), title: t('common.remove'), onClick: () => onRemove(index) }, '×')))
         })),
+        // Read-only authorization state: the page can explain and display it,
+        // but nothing here can write it. Shown even when no rule exists yet.
+        h('div', { className: 'sr-fullaccess' },
+          h('h4', { className: 'sr-fullaccess-title' }, t('settings.fullAccessTitle')),
+          h('p', { className: 'sr-hint' }, t('settings.fullAccessHint')),
+          h('p', { className: 'sr-hint' }, t('settings.fullAccessFile'), h('code', null, fullAccess?.file ?? 'session-relay/full-access.json')),
+          fullAccess === null || fullAccess === undefined
+            ? h('p', { className: 'sr-hint' }, t('settings.fullAccessUnknown'))
+            : null,
+          fullAccess?.status === 'absent' ? h('p', { className: 'sr-hint' }, t('settings.fullAccessMissing')) : null,
+          fullAccess?.status === 'invalid'
+            ? h('p', { className: 'sr-warn', role: 'alert' }, t('settings.fullAccessInvalid', { code: fullAccess.error?.code ?? 'unknown' }))
+            : null,
+          fullAccess?.status === 'ok'
+            ? h('div', null,
+              h('p', { className: 'sr-hint' }, t('settings.fullAccessPaths', { n: formatInt(Array.isArray(fullAccess.paths) ? fullAccess.paths.length : 0, locale) })),
+              Array.isArray(fullAccess.paths) && fullAccess.paths.length > 0
+                ? h('ul', { className: 'sr-fullaccess-paths' }, fullAccess.paths.map(path => h('li', { key: path }, h('code', null, path))))
+                : null)
+            : null,
+          h('pre', { className: 'sr-fullaccess-example' }, t('settings.fullAccessFileExample')),
+          authorizedCount > 0 ? h('p', { className: 'sr-warn', role: 'status' }, t('settings.fullAccessActive', { n: formatInt(authorizedCount, locale) })) : null,
+          h('p', { className: 'sr-hint' }, t('settings.fullAccessSessionGuard'))),
         rules.length === 0 ? h('p', { className: 'sr-hint' }, t('settings.workspacesEmpty')) : null,
         h('div', { className: 'sr-addbar' },
           h('div', { className: 'sr-addbar-actions' },
@@ -4486,6 +4598,7 @@ window.__ModuleLoader__.load({
               groupIssues: { rows: issues.workspaceRows, group: issues.workspaceGroup },
               seen,
               canAdd: draft.workspaces.length < LIMITS.maxWorkspaces,
+              fullAccess: state?.fullAccess ?? null,
               t,
               locale,
               onPatch: patchRule,

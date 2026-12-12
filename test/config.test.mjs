@@ -158,6 +158,46 @@ test('unknown fields are dropped with a warning at every depth', () => {
   assert.ok(result.warnings.every(issue => issue.code === 'unknown_field'))
 })
 
+test('fullAccess is not a config field: the HTTP write path drops it and cannot arm a lift', () => {
+  const rule = { id: 'demo', match: 'path', path: '/srv/a', label: 'Demo' }
+  for (const fullAccess of [true, false, 'true', 1, 0, null, {}, []]) {
+    const result = validateConfig({ workspaces: [{ ...rule, fullAccess }] })
+    assert.equal(result.ok, true, `${JSON.stringify(fullAccess)}: an unknown field is a warning, not a way to fail closed`)
+    assert.deepEqual(result.config.workspaces, [rule], 'the stored rule never carries a fullAccess flag')
+    assert.ok(
+      result.warnings.some(issue => issue.field === 'workspaces[0].fullAccess' && issue.code === 'unknown_field'),
+      `${JSON.stringify(fullAccess)}: the dropped field is reported`,
+    )
+  }
+  const merged = validateAndMerge({}, { workspaces: [{ ...rule, fullAccess: true }] })
+  assert.deepEqual(merged.config.workspaces, [rule], 'a POST /config body cannot persist the flag')
+  assert.ok(merged.warnings.some(issue => issue.field === 'workspaces[0].fullAccess' && issue.code === 'unknown_field'))
+
+  // The native schema does not declare it either, so a profile patch is
+  // dropped by the Loader just like the HTTP path drops it.
+  const seen = new Map()
+  const node = (name) => {
+    const api = {}
+    for (const method of ['default', 'volatile', 'description', 'pattern', 'min', 'max', 'step']) {
+      api[method] = () => api
+    }
+    return api
+  }
+  const Schema = {
+    string: () => node('string'),
+    number: () => node('number'),
+    boolean: () => node('boolean'),
+    union: () => node('union'),
+    array: () => node('array'),
+    object: (dict) => {
+      for (const key of Object.keys(dict)) seen.set(key, true)
+      return node('object')
+    },
+  }
+  buildConfigSchema(Schema)
+  assert.equal(seen.has('fullAccess'), false, 'no schema property can carry the flag')
+})
+
 test('a non-object configuration is rejected', () => {
   for (const value of [null, undefined, 42, 'x', []]) {
     const result = validateConfig(value)

@@ -537,6 +537,8 @@ function createBackend({ transport = 'browser' } = {}) {
     // Electron shell, whose `forwardWebRequest` strips Origin and
     // Sec-Fetch-Site before fetching this server.
     transport,
+    // The read-only host authorization file, as `/state` reports it.
+    fullAccess: { file: 'session-relay/full-access.json', status: 'absent', error: null, paths: [] },
   }
   /** index.js `stateView()`; `empty` is a host that has not seen anything yet. */
   function stateView() {
@@ -545,7 +547,7 @@ function createBackend({ transport = 'browser' } = {}) {
       return {
         ok: true, version: VERSION, uptimeMs: HOUR, generatedAt: NOW, enabled: cfg.enabled, persistence: NATIVE, config: clone(cfg),
         thresholds: { soft: cfg.softThresholdTokens, hard: cfg.thresholdTokens, emergency: cfg.emergencyThresholdTokens },
-        warnings: [], workspace: { rules: cfg.workspaces.length, seen: [] },
+        warnings: [], fullAccess: clone(state.fullAccess), workspace: { rules: cfg.workspaces.length, seen: [] },
         reviewers: { strategy: cfg.reviewers.strategy, effort: cfg.reviewers.effort, candidates: [] },
         kpi: { monitoredSessions: 0, activeSessions: 0, relayDue: 0, handoffs: 0, failovers: 0, reviewerPicks: 0, avgActiveMs: 0, totalActiveMs: 0, peakPressure: 0 },
         recentSessions: [], recentEvents: [],
@@ -563,6 +565,7 @@ function createBackend({ transport = 'browser' } = {}) {
       config: clone(cfg),
       thresholds: { soft: cfg.softThresholdTokens, hard: cfg.thresholdTokens, emergency: cfg.emergencyThresholdTokens },
       warnings: [],
+      fullAccess: clone(state.fullAccess),
       workspace: {
         rules: cfg.workspaces.length,
         seen: [
@@ -1035,7 +1038,7 @@ describe('client.js: locale dictionaries', () => {
     const literal = [...code.matchAll(/\bt\('([^']+)'/g)].map(match => match[1])
     const groups = {
       'range.': ['24h', '7d', '30d', 'all'],
-      'kind.': ['relay_due', 'bootstrap_grant', 'bootstrap_seen', 'failover', 'reviewer_pick', 'handoff_seen'],
+      'kind.': ['relay_due', 'bootstrap_grant', 'workspace_grant', 'bootstrap_seen', 'failover', 'reviewer_pick', 'handoff_seen'],
       'v.': ['required', 'integer', 'range', 'step', 'softBelowHard', 'hardBelowEmergency', 'tooMany', 'absolutePath', 'duplicate', 'pattern', 'tooLong', 'enum', 'atLeastOne', 'noneEnabled'],
       'threshold.preset.': ['default', 'early', 'late'],
       'refresh.': ['off', '5000', '15000', '30000', '60000', 'custom'],
@@ -1738,6 +1741,173 @@ describe('client.js: settings form and writes', () => {
     assert.deepEqual(limited.backend.state.updateForces, [false, true], 'the retry bypasses the host failure cache')
     limited.renderer.unmount()
     limited.host.disposeAll()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Full access: the read-only host authorization file
+// ---------------------------------------------------------------------------
+
+const fullAccessState = (paths = [], extra = {}) => ({
+  file: 'session-relay/full-access.json',
+  status: 'ok',
+  error: null,
+  paths,
+  ...extra,
+})
+
+describe('client.js: full access (read-only host authorization)', () => {
+  it('no rule checkbox: the page explains the host file, shows read-only tags, and never sends the flag', async () => {
+    const world = createWorld()
+    const tree = await openSettings(world)
+
+    assert.deepEqual(byProp(tree, 'name', 'workspaces.0.fullAccess'), [], 'the flag is not a form control any more')
+    assert.deepEqual(byProp(tree, 'name', 'workspaces.1.fullAccess'), [])
+    assert.equal(byClass(tree, 'sr-rule-note').length, 2, 'one read-only note per rule')
+    const projectTag = byClass(byClass(tree, 'sr-rule-note')[0], 'sr-tag')[0]
+    const pathTag = byClass(byClass(tree, 'sr-rule-note')[1], 'sr-tag')[0]
+    assert.equal(text(projectTag), '项目标记规则不可授权')
+    assert.equal(projectTag.props['data-tone'], 'idle')
+    assert.equal(text(pathTag), '未授权')
+    assert.equal(pathTag.props['data-tone'], 'idle')
+
+    const card = flatText(tree)
+    assert.match(card, /完全权限（宿主授权文件）/)
+    assert.match(card, /文件不存在：当前没有任何规则被授权/)
+    assert.match(card, /session-relay\/full-access\.json/)
+    assert.match(text(byClass(tree, 'sr-fullaccess-example')[0]), /"version": 1/)
+    assert.match(text(byClass(tree, 'sr-fullaccess-example')[0]), /"paths"/)
+
+    // Saving the rest of the form never sends a fullAccess field.
+    change(byId(tree, 'sr-maxFailovers'), '3')
+    const afterEdit = await world.settle()
+    click(saveButton(afterEdit))
+    const afterSave = await world.settle()
+    assert.match(statusText(afterSave), /所有更改均已保存/)
+    for (const rule of posts(world, '/config').at(-1).body.workspaces) {
+      assert.equal('fullAccess' in rule, false, 'the client cannot arm the lift over HTTP')
+    }
+    world.renderer.unmount()
+  })
+
+  it('an authorized path is shown as such, with the active warning and the listed paths', async () => {
+    const world = createWorld()
+    world.backend.state.fullAccess = fullAccessState(['/workspace/demo', '/workspace/other'])
+    const tree = await openSettings(world)
+
+    const notes = byClass(tree, 'sr-rule-note')
+    assert.equal(text(byClass(notes[0], 'sr-tag')[0]), '项目标记规则不可授权')
+    assert.equal(text(byClass(notes[1], 'sr-tag')[0]), '已授权')
+    assert.equal(byClass(notes[1], 'sr-tag')[0].props['data-tone'], 'ok')
+
+    const card = flatText(tree)
+    assert.match(card, /已授权路径（2）/)
+    assert.match(card, /\/workspace\/demo/)
+    assert.match(card, /有 1 条规则已获完全权限/)
+    assert.match(card, /工作目录包含授权文件的会话不会被提权/)
+    world.renderer.unmount()
+  })
+
+  it('an invalid file is reported with its code, and grants nothing on the page', async () => {
+    const world = createWorld()
+    world.backend.state.fullAccess = fullAccessState([], { status: 'invalid', error: { code: 'insecure_mode', message: 'The full-access file must not be accessible by group or others' } })
+    const tree = await openSettings(world)
+    assert.match(flatText(tree), /文件不可用（insecure_mode）/)
+    assert.equal(text(byClass(byClass(tree, 'sr-rule-note')[1], 'sr-tag')[0]), '未授权')
+    world.renderer.unmount()
+  })
+
+  it('the read-only block speaks English too, and a missing state does not crash the page', async () => {
+    const world = createWorld()
+    world.backend.state.fullAccess = fullAccessState(['/workspace/demo'])
+    await openSettings(world)
+    world.host.setLanguage('en')
+    let tree = await world.settle()
+    assert.match(flatText(tree), /Full access \(host authorization file\)/)
+    assert.match(flatText(tree), /Authorized paths \(1\)/)
+    assert.equal(text(byClass(byClass(tree, 'sr-rule-note')[1], 'sr-tag')[0]), 'Authorized')
+    assert.deepEqual([...new Set(world.host.missingKeys)], [])
+
+    world.renderer.unmount()
+
+    // An old host that does not report the field yet: the page says the
+    // state is unknown instead of crashing.
+    const unknown = createWorld()
+    delete unknown.backend.state.fullAccess
+    const oldTree = await openSettings(unknown)
+    assert.match(flatText(oldTree), /授权状态尚未加载/)
+    unknown.renderer.unmount()
+  })
+
+  it('the ledger lists workspace_grant with its tag, the rule it was granted by, and a working filter', async () => {
+    const own = createWorld()
+    events.push({
+      v: 1, id: 'evt-wg', at: NOW - 30_000, kind: 'workspace_grant', sessionId: SESSION_ALPHA, cwd: '/workspace/demo', workspaceId: 'ws-demo-path',
+      key: `workspace_grant#${SESSION_ALPHA}`, origin: 'live', meta: { ruleId: 'ws-demo-path' },
+    })
+    try {
+      let tree = await openTab(own, 'ledger')
+      const filter = byProp(tree, 'name', 'ledger.kind')[0]
+      assert.deepEqual(filter.children.map(text), ['全部类型', '接力触发', '提权', '工作区提权', 'bootstrap（日志）', '故障转移', '选定复核方', '交接记录'])
+      const rows = byType(byClass(tree, 'sr-table')[1], 'tbody')[0].children
+      assert.equal(rows.length, 8)
+      const row = rows.find(node => flatText(node).includes('工作区提权'))
+      assert.ok(row, 'the row of the lift')
+      assert.equal(byClass(row, 'sr-tag')[0].props['data-tone'], 'ok', 'a grant reads as a grant')
+      assert.match(text(row), /按工作区规则「ws-demo-path」自动授予完全访问/)
+      assert.match(flatText(row), /Demo path/, 'the workspace column still names the rule label')
+
+      change(filter, 'workspace_grant')
+      tree = await own.settle()
+      assert.ok(gets(own, '/ledger').some(call => call.search === '?limit=100&kind=workspace_grant'))
+      const filtered = byType(byClass(tree, 'sr-table')[1], 'tbody')[0].children
+      assert.equal(filtered.length, 1)
+      assert.match(text(filtered[0]), /工作区提权.*按工作区规则「ws-demo-path」自动授予完全访问/)
+
+      // In English, on the ledger and with the same detail on the overview event list.
+      own.host.setLanguage('en')
+      tree = await own.settle()
+      assert.match(text(byType(byClass(tree, 'sr-table')[1], 'tbody')[0].children[0]), /Workspace grant.*Full access granted by workspace rule "ws-demo-path"/)
+      click(byId(tree, 'sr-tab-overview'))
+      tree = await own.settle()
+      const item = byType(byClass(tree, 'sr-events')[0], 'li').find(node => flatText(node).includes('Workspace grant'))
+      assert.match(text(item), /Full access granted by workspace rule "ws-demo-path"/)
+      assert.deepEqual([...new Set(own.host.missingKeys)], [])
+    } finally {
+      events.pop()
+    }
+    own.renderer.unmount()
+  })
+
+  it('a malicious ruleId in a workspace_grant row is rendered as text, never as markup', async () => {
+    const own = createWorld()
+    const payload = '<img src=x onerror=alert(1)>'
+    events.push({ v: 1, id: 'evt-wg-xss', at: NOW - 30_000, kind: 'workspace_grant', sessionId: SESSION_ALPHA, meta: { ruleId: payload } })
+    try {
+      const tree = await openTab(own, 'ledger')
+      const row = byType(byClass(tree, 'sr-table')[1], 'tbody')[0].children.find(node => flatText(node).includes('工作区提权'))
+      assert.equal(byType(row, 'img').length, 0, 'no element is created from the rule id')
+      assert.match(text(row), /按工作区规则「<img src=x onerror=alert\(1\)>」自动授予完全访问/)
+    } finally {
+      events.pop()
+    }
+    own.renderer.unmount()
+  })
+
+  it('a workspace_grant row without a rule id still renders', async () => {
+    const own = createWorld()
+    events.push({ v: 1, id: 'evt-wg-anon', at: NOW - 30_000, kind: 'workspace_grant', sessionId: SESSION_ALPHA })
+    try {
+      let tree = await openTab(own, 'ledger')
+      const row = byType(byClass(tree, 'sr-table')[1], 'tbody')[0].children.find(node => flatText(node).includes('工作区提权'))
+      assert.match(text(row), /按工作区规则「未知」自动授予完全访问/)
+      click(byId(tree, 'sr-tab-overview'))
+      tree = await own.settle()
+      assert.equal(byType(byClass(tree, 'sr-events')[0], 'li').length, 8)
+    } finally {
+      events.pop()
+    }
+    own.renderer.unmount()
   })
 })
 

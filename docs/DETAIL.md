@@ -7,6 +7,10 @@ A DeepSeek Harness plugin that tells the model to hand a session over to a fresh
 
 - **守卫**：会话的工作目录命中工作区规则、且上下文压力达到硬线时，向当前步骤注入一条接力提醒；每个会话通常只注入一次。
 - **工作区规则**：绝对路径前缀，或 `project.yaml` 里的项目标记。0.3.1 起默认没有规则，需要自己添加一条后才会有会话被监控。
+  完全权限不是配置字段，而是宿主侧只读文件 `$DSH_HOME/session-relay/full-access.json`（`{"version":1,"paths":[...]}`，
+  `0600`）：路径与某条 `path` 规则精确匹配时，命中的非子代理会话在下一个 step 开始时自动获得 `danger-full-access`，
+  并记一条 `workspace_grant` 事件。这是不经审批门禁的提权路径，**只对可信路径启用**；移除路径只阻止之后的授予，
+  已提权的会话不回滚。`project-id` 规则不可授权，cwd 包含该文件的会话也不会被提权。
 - **三条阈值**：软线 / 硬线 / 紧急线均可调，保存后热生效。
 - **复核方候选**：可选、可排序、可自定义 provider / model；支持「任意已注册（自动探测）」与「固定优先级」两种策略。
 - **bootstrap 提权**：由 schedule 投递、且 handoff 文件、审批记录与复核回执按 sha256 完整绑定的会话，才会自动授予完全访问。
@@ -33,6 +37,7 @@ A DeepSeek Harness plugin that tells the model to hand a session over to a fresh
 
 - 复核方的「探测」只表示模型目录里登记了该模型，**不代表额度或凭据可用**；插件从不发起真实调用来验证。
 - 0.2.x 的旧审批没有回执绑定，不再自动提权（`approval-review-unbound`）：重新复核并写入带绑定的审批，或由用户手工授权。
+- 「完全权限」只认宿主授权文件里的精确路径，且只能授权 `path` 规则；HTTP 配置不接受 `fullAccess`。它不经审批门禁，且文件必须由用户维护。只对可信路径启用。
 - 路由链 A / B / C 是内置常量，不能修改。软线只用于状态展示。故障转移只对已校验的 bootstrap 会话生效。
 - 「累计交接」来自工作区里 `docs` 下的 `HANDOFF_*.md` 文件扫描，没有这些文件时为 0。
 - 接口没有鉴权，只适用于本机回环地址的部署；写请求需带同源 `Origin` 或经服务端自己的回环地址到达
@@ -44,6 +49,11 @@ A DeepSeek Harness plugin that tells the model to hand a session over to a fresh
 
 - **Guard**: injects one relay notice into the current step when the context pressure of a monitored session reaches the hard line.
 - **Workspace rules**: an absolute path prefix or the `project.yaml` project marker. 0.3.1 ships no default rule: add one first, or no session is monitored.
+  Full access is not a configuration field but a read-only host file, `$DSH_HOME/session-relay/full-access.json`
+  (`{"version":1,"paths":[...]}`, mode `0600`): when a path matches a `path` rule exactly, a matching non-subagent session
+  gets `danger-full-access` when its next step starts, recorded as one `workspace_grant` event. This is a way to full access
+  that bypasses the approval gate — **enable it for trusted paths only**; removing the path only stops later grants and never
+  rolls a lifted session back. `project-id` rules cannot be authorized, and a cwd containing the file is never lifted.
 - **Three lines**: soft / hard / emergency, adjustable, applied without a restart.
 - **Reviewer candidates**: enable, reorder, add your own provider / model; strategies "first available (probed)" and "fixed priority".
 - **Bootstrap grant**: a scheduled bootstrap whose handoff, approval record and reviewer receipt bind completely by
@@ -67,6 +77,8 @@ A DeepSeek Harness plugin that tells the model to hand a session over to a fresh
 - "Probe" only shows that the model is listed in the provider catalog; quota and credentials are **not** verified.
 - A legacy 0.2.x approval carries no receipt binding and no longer auto-grants (`approval-review-unbound`): re-run the
   review with a bound approval, or let the user grant access by hand.
+- Full access only honours exact paths in the host authorization file and only for `path` rules; the HTTP config does not
+  accept `fullAccess`. It bypasses the approval gate, and the file must be maintained by the user. Trusted paths only.
 - The route chain A / B / C is a built-in constant. The soft line is display only. The failover applies to verified bootstrap sessions only.
 - "Handoffs" comes from a scan of `HANDOFF_*.md` files under `docs` in the workspace; without them it is 0.
 - The API has no authentication and is meant for a loopback deployment; writes are refused on a non-loopback address.

@@ -3,6 +3,8 @@
  * is granted only to a *scheduled* bootstrap whose handoff, approval record and
  * reviewer receipt bind by sha256. A gate denial records a `handoff_seen` row,
  * folds an explanatory notice into the step, and never arms the failover.
+ * A path rule authorized in the host file is the second, independent way to
+ * full access; how the two meet is pinned here too.
  */
 
 import assert from 'node:assert/strict'
@@ -13,22 +15,27 @@ import { test } from 'node:test'
 import { verifyBootstrap } from '../index.js'
 import { evaluateBootstrap } from '../src/handoff-gate.js'
 import {
-  boundApproval, bootstrapText, demoConfig, makeAgent, makeCtx, message, mountPlugin, preStep, prepareProject,
-  projectIdRule, requestError, scheduleMessage, sha256, tempHome, writeApproval, writeReviewFile,
+  boundApproval, bootstrapText, demoConfig, makeAgent, makeCtx, message, mountPlugin, pathRule, preStep, prepareProject,
+  projectIdRule, requestError, scheduleMessage, sha256, tempHome, writeApproval, writeFullAccess, writeReviewFile,
 } from './helpers.mjs'
 
 const HANDOFF = 'docs/relay/HANDOFF.md'
 const REVIEW = 'docs/relay/HANDOFF_K3_REVIEW.md'
 
-/** A fictional relay project and a plugin whose `path` workspace is its root. */
-function setup({ approve = true, bound = true, record, ctxOptions = {}, config } = {}) {
+/**
+ * A fictional relay project and a plugin whose `path` workspace is its root.
+ * `authorize` lists the root in the host full-access file (the independent
+ * rule lift) unless `config.workspaces` replaces the rule list.
+ */
+function setup({ approve = true, bound = true, record, ctxOptions = {}, config, authorize = false } = {}) {
   const home = tempHome('bootstrap')
   const root = join(home, 'project')
   mkdirSync(root, { recursive: true })
   const digest = prepareProject(root, { approve, bound })
   if (record !== undefined) writeApproval(root, HANDOFF, record)
   const made = makeCtx(ctxOptions)
-  const plugin = mountPlugin(made.ctx, demoConfig(root, config), { home })
+  const plugin = mountPlugin(made.ctx, demoConfig(root, { ...(config ?? {}), workspaces: config?.workspaces ?? [pathRule(root)] }), { home })
+  if (authorize) writeFullAccess(home, [root])
   return {
     home,
     root,
@@ -401,6 +408,50 @@ test('the grant is recorded once per session', async () => {
   await preStep(made, { agent: own, messages: [delivery()] })
   assert.equal(made.calls.fullAccess, 1)
   assert.equal(grants(plugin).length, 1)
+})
+
+// --- meeting an authorized workspace path ------------------------------------
+
+const ruleGrants = plugin => plugin.stats.recent({ limit: 100, kind: 'workspace_grant' })
+
+test('a verified bootstrap under an authorized path is lifted once and recorded as bootstrap_grant only', async () => {
+  const run = setup({ authorize: true })
+  const own = run.agent({ id: 'session-fixture-bootstrap-rule' })
+  const decision = await preStep(run.made, { agent: own, messages: [run.delivery()] })
+  assert.equal(decision.messages.length, 1, 'the delivery is preserved and nothing else is folded in')
+  assert.equal(run.made.calls.fullAccess, 1, 'one switch for the whole step')
+  assert.deepEqual(run.made.calls.selects, ['danger-full-access'])
+  assert.deepEqual(grants(run.plugin).map(event => event.key), ['bootstrap_grant#session-fixture-bootstrap-rule'], 'the bootstrap grant is the row that is recorded')
+  assert.deepEqual(ruleGrants(run.plugin), [], 'the session is already at full access when the rule is applied: marked, not recorded again')
+  assert.equal(run.plugin.stats.session(own.session.id).bootstrap, 'granted')
+})
+
+test('a gate denial does not cancel an authorized path: the file lifts the session and each row names its own source', async () => {
+  const run = setup({ bound: false, authorize: true })
+  const own = run.agent({ id: 'session-fixture-denied-rule' })
+  const decision = await preStep(run.made, { agent: own, messages: [run.delivery()] })
+  assert.ok(noticeOf(decision), 'the gate still explains its denial')
+  assert.equal(run.made.calls.fullAccess, 1, 'lifted by the rule — the user\'s own authorisation — not by the denied bootstrap')
+  assert.deepEqual(grants(run.plugin), [], 'no bootstrap grant happened')
+  const [denial] = gateEvents(run.plugin)
+  assert.equal(denial.meta.code, 'approval-review-unbound')
+  const [lift] = ruleGrants(run.plugin)
+  assert.equal(lift.sessionId, 'session-fixture-denied-rule')
+  assert.equal(lift.meta.ruleId, 'demo')
+  assert.equal(run.plugin.stats.session(own.session.id).bootstrap, null, 'a denied bootstrap is no grant, and the lift by rule does not turn it into one')
+})
+
+test('a session lifted by the file alone is not a bootstrap session: a route failure does not fail over', async () => {
+  const run = setup({ authorize: true })
+  const own = run.agent({ id: 'session-fixture-rule-only' })
+  await preStep(run.made, { agent: own, messages: [message('continue')] })
+  assert.equal(run.made.calls.fullAccess, 1)
+  await requestError(run.made, { agent: own })
+  assert.deepEqual(own.selections, [], 'the rule lifts the preset; it does not arm the failover')
+  const status = await run.made.tools.get('relay_status').execute({}, { agent: own })
+  assert.equal(status.bootstrapSession, false)
+  assert.equal(status.permissionPreset, 'danger-full-access')
+  assert.deepEqual(gateEvents(run.plugin), [], 'nothing was denied: there was no bootstrap to evaluate')
 })
 
 test('the default project marker rule works the same way', async () => {

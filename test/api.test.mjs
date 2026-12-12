@@ -20,7 +20,7 @@ import {
   BODY_LIMIT, HttpError, PREFIX, checkRequestGuard, createRouter, hostnameOfHostHeader, isLoopbackHost, originOfHost, resolveOrigin,
   sameOrigin, sanitizeError, sanitizeMessage,
 } from '../src/http.js'
-import { demoConfig, fakeWebServer, makeAgent, makeCtx, mountPlugin, preStep, tempHome } from './helpers.mjs'
+import { demoConfig, fakeWebServer, makeAgent, makeCtx, mountPlugin, preStep, tempHome, writeFullAccess } from './helpers.mjs'
 
 /** A fixed local "now": 2026-12-10 12:00:00 local time. */
 const NOW = new Date(2026, 11, 10, 12, 0, 0).getTime()
@@ -542,6 +542,48 @@ test('a saved configuration is persisted, hot and read back; reset returns to th
   assert.deepEqual([status.inProject, status.state, status.thresholds.hard], [false, 'RELAY_DUE', 450_000], 'the default thresholds are live again')
   assert.equal((await preStep(made, { agent: agent('session-fixture-reset') })).messages.length, 0)
   assert.equal(JSON.parse(readFileSync(file, 'utf8')).config.thresholdTokens, 450_000)
+  plugin.dispose()
+})
+
+test('fullAccess is read-only over HTTP: POST /config drops it, /state points at the host file, and only an authorized path rule lifts', async () => {
+  const env = setup()
+  const { plugin, made, workspace, home } = env
+  const own = makeAgent({ cwd: workspace })
+  await preStep(made, { agent: own })
+  assert.equal(made.calls.fullAccess, 0, 'no authorization file: no lift')
+
+  const response = await env.post(
+    '/config',
+    JSON.stringify({ workspaces: [{ id: 'demo', match: 'path', path: workspace, label: 'Demo', fullAccess: true }] }),
+    { 'content-type': 'application/json' },
+  )
+  assert.equal(response.status, 200, 'the rest of the configuration is still writable')
+  assert.equal('fullAccess' in response.json().config.workspaces[0], false, 'the flag is not a config field')
+  assert.ok(response.json().warnings.some(issue => issue.field === 'workspaces[0].fullAccess' && issue.code === 'unknown_field'), 'the drop is reported')
+  await preStep(made, { agent: own, step: 2 })
+  assert.equal(made.calls.fullAccess, 0, 'the very session that sent the write is not lifted')
+  assert.deepEqual(plugin.stats.recent({ limit: 100 }), [])
+
+  const absent = (await env.get('/state')).json().fullAccess
+  assert.deepEqual(absent, { file: 'session-relay/full-access.json', status: 'absent', error: null, paths: [] })
+
+  // The host-side file is the only source of the lift; no route writes it.
+  writeFullAccess(home, [workspace])
+  const ok = (await env.get('/state')).json().fullAccess
+  assert.equal(ok.status, 'ok')
+  assert.deepEqual(ok.paths, [workspace])
+  await preStep(made, { agent: own, step: 3 })
+  assert.equal(made.calls.fullAccess, 1, 'the authorized path lifts at the next step')
+  assert.deepEqual(plugin.stats.recent({ limit: 100 }).map(event => [event.kind, event.meta]), [['workspace_grant', { ruleId: 'demo' }]])
+
+  // An invalid file fails closed and says why; it is never repaired over HTTP.
+  writeFullAccess(home, [workspace], { mode: 0o644 })
+  const invalid = (await env.get('/state')).json().fullAccess
+  assert.equal(invalid.status, 'invalid')
+  assert.equal(invalid.error.code, 'insecure_mode')
+  assert.deepEqual(invalid.paths, [])
+  assert.equal((await env.post('/config', JSON.stringify({ workspaces: [] }))).status, 200, 'config writes are still answered')
+  assert.equal(statSync(join(home, 'session-relay', 'full-access.json')).mode & 0o777, 0o644, 'the plugin did not touch the file')
   plugin.dispose()
 })
 

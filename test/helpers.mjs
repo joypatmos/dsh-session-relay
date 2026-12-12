@@ -18,7 +18,7 @@
 
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -168,6 +168,21 @@ export function demoConfig(root, extra = {}) {
   return { ...defaultConfig(), workspaces: [pathRule(root)], ...extra }
 }
 
+/**
+ * Write the host-side full-access authorization file of a temp home.
+ * `paths` are passed through verbatim; `raw` replaces the whole body for
+ * malformed-file tests. Mode 0600 is the documented shape.
+ */
+export function writeFullAccess(home, paths = [], options = {}) {
+  const dir = join(home, 'session-relay')
+  mkdirSync(dir, { recursive: true })
+  const file = join(dir, 'full-access.json')
+  const body = options.raw ?? JSON.stringify({ version: 1, ...(options.version !== undefined ? { version: options.version } : {}), paths })
+  writeFileSync(file, body, { mode: options.mode ?? 0o600 })
+  chmodSync(file, options.mode ?? 0o600)
+  return file
+}
+
 /** A manually advanced clock, for everything that has a TTL or a retention. */
 export function clock(start = Date.now()) {
   const state = { now: start }
@@ -228,7 +243,11 @@ export function makeCtx(options = {}) {
   const effects = []
   const injected = []
   const injects = []
-  const calls = { fullAccess: 0, listModels: [], warnings: [], errors: [], selects: [], follows: [], preset, listModelsCalls: 0 }
+  const calls = { fullAccess: 0, listModels: [], warnings: [], errors: [], selects: [], follows: [], preset, presets: new Map(), listModelsCalls: 0 }
+  // The host keeps one permission preset per session. `calls.preset` stays
+  // what it always was — the initial value, then the last one that was set —
+  // and `calls.presets` is the per-session truth `current()` answers from.
+  const initialPreset = preset
   const ctx = {
     logger: {
       info() {},
@@ -285,12 +304,13 @@ export function makeCtx(options = {}) {
     get(name) {
       if (name === 'permissionPresets') {
         return {
-          current: () => calls.preset,
-          set(_session, next) {
+          current: (session) => calls.presets.get(session?.id) ?? initialPreset,
+          set(session, next) {
             if (grantFails) throw new Error('preset service rejected the switch')
             calls.fullAccess += 1
             calls.selects.push(next)
             calls.preset = next
+            calls.presets.set(session?.id, next)
           },
         }
       }

@@ -16,6 +16,10 @@
  * in-memory key set is what makes a forced backfill of a session that already
  * recorded its live event a no-op.
  *
+ * `workspace_grant` is live only and keyed by the session
+ * (`workspace_grant#<sessionId>`): the key set — reloaded from the ledger —
+ * keeps it at one row per session, whatever plugin remounts happen in between.
+ *
  * Only session metadata is stored (cwd, timestamps, token counts, model
  * names) — never conversation text, and never secret-shaped fields.
  *
@@ -32,7 +36,7 @@ import { join } from 'node:path'
 import { ensureDataDir, writeFileAtomic } from './config.js'
 import { resolveReviewer } from './reviewers.js'
 
-export const EVENT_KINDS = Object.freeze(['relay_due', 'bootstrap_grant', 'bootstrap_seen', 'failover', 'reviewer_pick', 'handoff_seen'])
+export const EVENT_KINDS = Object.freeze(['relay_due', 'bootstrap_grant', 'workspace_grant', 'bootstrap_seen', 'failover', 'reviewer_pick', 'handoff_seen'])
 export const LEDGER_VERSION = 1
 export const ROTATE_BYTES = 8 * 1024 * 1024
 export const ROTATE_KEEP = 2
@@ -276,6 +280,9 @@ export function normalizeEvent(event, now) {
     }
   }
   if (kind === 'reviewer_pick' && typeof event.strategy === 'string') record.strategy = event.strategy.slice(0, 40)
+  // `workspace_grant` has no field of its own: the rule the session was
+  // lifted by travels in `meta.ruleId`, bounded and secret-filtered like any
+  // meta value, and everything else about the event is dropped above.
   const meta = sanitizeMeta(event.meta)
   if (Object.keys(meta).length > 0) record.meta = meta
   return record

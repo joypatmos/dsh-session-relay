@@ -9,7 +9,7 @@
 并把生效范围、三条阈值与复核方候选做成可配置项，配一个带统计与台账的侧边栏面板。
 
 - **守卫**：达到硬线时注入一条接力提醒；bootstrap 会话经 handoff、审批记录与复核回执的 sha256 绑定校验后
-  自动授予完全访问；路由失败时按 A → B → C 做有界故障转移。
+  自动授予完全访问，宿主授权文件里列出的工作区路径也可直接授予；路由失败时按 A → B → C 做有界故障转移。
 - **一切可调**：生效工作区（路径前缀 / `project.yaml` 项目标记）、软线 / 硬线 / 紧急线、复核方候选与选择策略。
   保存后热生效，不用重启。
 - **有据可查**：按日 / 会话 / 工作区 / 复核方的统计、事件台账、HANDOFF 文件台账，
@@ -27,6 +27,7 @@
 - [统计口径](#统计口径)
 - [安全与隐私](#安全与隐私)
 - [已知限制与 Backlog](#已知限制与-backlog)
+- [从 0.3.1 升级](#从-031-升级)
 - [从 0.3.0 升级](#从-030-升级)
 - [从 0.1.0 迁移](#从-010-迁移)
 - [开发](#开发)
@@ -36,7 +37,7 @@
 
 | 能力 | 说明 |
 | --- | --- |
-| 工作区规则 | 两种匹配方式：绝对路径前缀、`project.yaml` 的项目标记。0–20 条，按顺序匹配，保存即生效 |
+| 工作区规则 | 两种匹配方式：绝对路径前缀、`project.yaml` 的项目标记。0–20 条，按顺序匹配，保存即生效；路径可在宿主授权文件里获得「完全权限」（只读） |
 | 三条阈值 | 软线 / 硬线 / 紧急线均可调（默认 430k / 450k / 480k），前后端双重校验 |
 | 复核方候选 | 多选、排序、自定义 provider/model；策略「任意已注册（自动探测）」或「固定优先级」 |
 | 面板 | 侧边栏「会话接力」：概览 / 统计 / 设置 / 台账四个页签，中英双语，跟随亮暗主题 |
@@ -66,6 +67,37 @@ project:
 
 规则按顺序匹配：先看路径规则，再看项目标记；最近的祖先目录优先，同一目录下以规则顺序为准。
 没有命中任何规则的会话不受插件影响，只会出现在设置页「从最近会话添加」的下拉候选里。
+
+#### 「完全权限」（宿主授权文件）
+
+完全权限**不是配置项**：`workspaces[].fullAccess` 不会从面板或 `POST /config` 接收，写了也会作为未知字段丢弃并告警。
+授权只来自宿主侧一个只读文件：
+
+```json
+// $DSH_HOME/session-relay/full-access.json     默认 ~/.dsh/session-relay/full-access.json
+{
+  "version": 1,
+  "paths": ["/absolute/path/of/a/trusted/workspace"]
+}
+```
+
+文件由你在宿主侧创建，`chmod 600`，属主为当前用户；插件只读，从不创建或修改它。`paths` 里的**绝对路径**与某条
+`match: path` 规则的 `path` 完全一致时，cwd 命中该规则的**非子代理**会话会在**下一个 step 开始时**被切到
+`danger-full-access`——这是你为一个可信目录给出的常设授权，不需要 bootstrap 提示词，也不走审批门禁。约束：
+
+- 只有 `path` 规则可以授权；`project-id` 规则永远不授权（它的 `project.yaml` 在工作区内可写，不能作为凭据）。
+- **精确匹配**：授权的是规则自己的 `path`，不是它的父目录或子目录。
+- 只对非子代理会话生效（不受 `excludeSubagents` 影响）；`enabled` 关闭时整个守卫短路，同样不授予。
+- 同一次插件挂载内每个会话至多提权一次；会话已经是 `danger-full-access` 时只做标记，不重复记事件。
+- **不回滚**：从文件移除路径只阻止之后的授予，已经提权的会话保持不变（需要时在宿主里手工调低）。
+- 只切换权限预设：不注入消息，也不会让该会话获得 bootstrap 会话的路由故障转移。
+- 工作目录包含授权文件的会话不会被提权：它可能自己写得了这份文件。
+- 文件缺失 = 没有授权（正常状态）。非普通文件、符号链接、group/other 可访问、非当前用户属主、超大、JSON 或字段非法
+  都 fail closed：不授予任何路径，设置页显示错误码。
+- 修改文件后**下一个 step 生效**，不需要重载插件；设置页只展示状态与指引，不能修改文件。
+
+> **这是不经审批门禁的提权路径，只对可信目录启用。** 此后凡是 cwd 落在该路径（含子目录）下的非子代理会话都以完全权限运行，
+> 插件不再逐个判断它是否值得信任。详见[安全与隐私](#安全与隐私)。
 
 ### 三条阈值
 
@@ -174,7 +206,10 @@ curl -s "<gui-url>/api/dsh-session-relay/health"
    有则交给审批门禁校验 handoff、审批记录与复核回执的绑定，通过后才授予 `danger-full-access` 并记
    `bootstrap_grant`。门禁拒绝时记一条 `handoff_seen`（`meta.gate=deny`）、追加一条独立通知，
    **不阻断执行**：会话仍按默认权限运行。
-3. 若开启了 `injectOnThreshold`、会话表面还没有插件注入的消息、且上下文压力 ≥ 硬线：
+3. 若本次挂载还没处理过这个会话，且命中的 `path` 规则精确列在宿主授权文件里：把权限预设切到
+   `danger-full-access` 并记 `workspace_grant`。会话已经是 `danger-full-access`（例如上一步刚由 bootstrap 提权）时只做标记，
+   不重复记事件；授权文件无效或授予失败时不记事件，下一个 step 重试。这一步不追加任何消息。
+4. 若开启了 `injectOnThreshold`、会话表面还没有插件注入的消息、且上下文压力 ≥ 硬线：
    追加一条接力提醒，记 `relay_due`。压力 ≥ 紧急线时用紧急措辞。门禁通知的 `source.kind` 不同，
    不参与「已注入」判定，因此同一 step 里即使门禁先拒绝，也不会吞掉 `relay_due`。
 
@@ -319,6 +354,9 @@ p0: 0
 | `autoFailover` | `true` | 布尔 | 路由失败时是否自动切换 |
 | `maxFailovers` | `2` | 0–5 的整数 | 每个会话最多切换次数 |
 | `excludeSubagents` | `true` | 布尔 | 子代理会话不注入、不切换、不统计 |
+
+`fullAccess` **不是**配置字段：HTTP 写入与 schemastery schema 都会把它当作未知字段丢弃。完全权限只由
+`$DSH_HOME/session-relay/full-access.json` 产生，格式与约束见[「完全权限」（宿主授权文件）](#完全权限宿主授权文件)。
 | `reviewers.strategy` | `first-available` | `first-available` \| `priority` | 复核方选择策略 |
 | `reviewers.effort` | `high` | `off` \| `low` \| `medium` \| `high` \| `max` | 写入接力提醒与 `relay_reviewers` 建议的思考档位 |
 | `reviewers.candidates` | 3 个示例候选 | 1–8 项，至少 1 项启用 | 有序候选列表 |
@@ -460,6 +498,7 @@ curl -s -X POST -H 'content-type: application/json' -H "Origin: <gui-url>" \
 | --- | --- |
 | `relay_due` | 注入了一条接力提醒（`origin: live` 或 `backfill`） |
 | `bootstrap_grant` | **仅实时**：handoff、审批记录与复核回执按 sha256 完整绑定，并已授予完全访问 |
+| `workspace_grant` | **仅实时**：命中的规则路径列在宿主授权文件里，会话被切到 `danger-full-access`。每会话首次一条（key `workspace_grant#<sessionId>`；remount 后再次授予会被同一 key 去重），`meta.ruleId` 是授予所依据的规则 id。会话已是完全权限时只标记、不记这一条 |
 | `bootstrap_seen` | **仅回填**：日志里出现了 bootstrap 提示词。日志无法证明提权发生过，所以只记「看到」 |
 | `failover` | 一次路由切换 |
 | `reviewer_pick` | `relay_reviewers pick` 成功一次 |
@@ -505,6 +544,16 @@ sha256 只覆盖前 512 KB（超出时标为「部分哈希」）。同目录的
 - **提权有门槛**：只有 schedule 投递、且 handoff、审批记录与复核回执按 sha256 完整绑定的 bootstrap 会话才会被授予完全访问。
   路径做词法 + realpath 双重 containment 并拒绝符号链接，三类文件都有大小上限且读取时校验 size / mtime 不变。
   **门禁拒绝的是自动提权，不是执行**：会话保持默认权限，只多一条说明原因的通知，台账记 `handoff_seen`。
+- **第二条提权路径由你在宿主侧显式开启**：把可信目录的绝对路径写进 `$DSH_HOME/session-relay/full-access.json`
+  （`0600`，属主为当前用户）后，该路径规则命中的非子代理会话在下一个 step 开始时被切到 `danger-full-access`，
+  **不经过上面的门禁**——这是你写下的常设授权，而不是插件替你做的判断。每个会话每次挂载至多授予一次，每次授予记一条
+  `workspace_grant`。移除路径**只阻止之后的授予，不回滚**已经提权的会话；`enabled` 关闭后这条路也一并停止。
+- **这条路径的信任边界是「谁能改这个文件」。** 插件从不写它，HTTP 配置也不接受 `fullAccess`，所以受限会话不能像改配置那样
+  在下一 step 给自己提权。文件默认位于 `$DSH_HOME`（通常不在任何工作区内），沙箱内的工作区写权限够不到它；如果某个会话的
+  工作目录包含该文件（例如以 `$HOME` 为 cwd），实现会拒绝给这个会话提权。`project-id` 规则永不授权，因为匹配用的
+  `project.yaml` 在工作区内可写。文件无效时 fail closed：不授予任何路径，并在设置页给出错误码。
+- **写接口没有自己的鉴权这一点没有改变。** 本机能向回环端口发写请求的进程仍可修改其他配置，但不能再从 HTTP 打开完全权限；
+  唯一能授权的是宿主侧文件。Web 服务绑定在非回环地址时所有写请求都被拒绝。
 - **联网情况**：插件默认不发起网络请求。唯一的联网功能是设置页的「检查更新」：点击后宿主向
   `api.github.com` 请求本仓库的最新 Release（不带凭据、Cookie 或会话数据，失败不自动重试，结果缓存 10 分钟，
   受 GitHub 每小时 60 次的匿名限额约束）；不点击就不会有任何请求。其他联网只发生在「探测」调用宿主的
@@ -519,6 +568,8 @@ sha256 只覆盖前 512 KB（超出时标为「部分哈希」）。同目录的
 - 路由链 A / B / C 与各自的档位是内置常量，不能通过面板修改。
 - 软线只用于 `relay_status` 的状态展示。
 - 故障转移只对已校验的 bootstrap 会话生效。
+- 工作区「完全权限」只认宿主授权文件里的**精确路径**，且只能授权 `path` 规则；文件必须由用户维护，插件不提供
+  创建或修改它的入口。它同样不经审批门禁，见[安全与隐私](#安全与隐私)。
 - **0.2.x 的弱审批不再自动提权**：没有 `review_file` / `review_sha256` 的旧审批会以 `approval-review-unbound`
   被拒绝。重新复核并写入带绑定的审批，或由用户手工授权；插件不会为了兼容旧数据而放宽校验。
 - 「累计交接」依赖工作区里有符合命名约定的 `HANDOFF_*.md`（及其审批记录），没有这些文件时为 0。
@@ -540,6 +591,17 @@ sha256 只覆盖前 512 KB（超出时标为「部分哈希」）。同目录的
 - `handoff_seen` 的界面呈现与筛选；界面截图与亮暗主题细节的进一步打磨。
 
 不会做（非目标）：替代项目脚本 `session_relay.py`、自动创建复核子代理、文件系统浏览器、多用户 / 远程鉴权、自更新。
+
+## 从 0.3.1 升级
+
+- **新增宿主授权文件 `full-access.json`**：默认不存在 = 不授权，升级后行为与 0.3.1 完全一致。需要时创建
+  `~/.dsh/session-relay/full-access.json`（或 `$DSH_HOME/session-relay/full-access.json`），写入
+  `{"version":1,"paths":["/absolute/trusted/path"]}`，并 `chmod 600`；设置页只展示状态与指引。语义见
+  [「完全权限」（宿主授权文件）](#完全权限宿主授权文件)与[安全与隐私](#安全与隐私)。
+- **`workspaces[].fullAccess` 不是配置字段**：如果你的 profile 或 `config.json` 里残留这个字段，它会被当作未知字段丢弃并
+  给出 warning；它不会产生授权。授权只看上面的文件。
+- **新增事件类型 `workspace_grant`**：只在宿主授权文件触发提权时产生。若之后回滚到 0.3.1，旧版本加载台账时会把这类行当作
+  未知类型丢弃；已经被授予的会话权限不受插件版本影响。
 
 ## 从 0.3.0 升级
 
@@ -575,7 +637,8 @@ npm test        # 只跑测试：node --test test/*.test.mjs
 | --- | --- |
 | `test/config.test.mjs` | 默认值、逐字段与跨字段校验、合并、两种持久化模式的写入与拒绝路径 |
 | `test/workspaces.test.mjs` | 路径边界、项目标记任意深度、子代理排除、缓存失效 |
-| `test/guard.test.mjs` | 阈值上下、只注入一次、停用短路、紧急文案、软线不产生事件 |
+| `test/full-access.test.mjs` | 宿主授权文件的格式、路径规范化、权限 / 属主 / 符号链接 / 大小 / 条数边界，无效文件 fail closed |
+| `test/guard.test.mjs` | 阈值上下、只注入一次、停用短路、紧急文案、软线不产生事件、宿主授权文件的授予 / 不重复 / 不回滚 / 子代理与包含文件 cwd 的保护 |
 | `test/bootstrap.test.mjs` | 绑定提权与事件、多轮复核、篡改 / 伪造 sha / 审批不符 / 缺失 / 超大、回执负例、旧弱审批拒绝、handoff / 回执 / 审批的路径越界与 symlink、归档回退、deny 不抑制 `relay_due` |
 | `test/handoff-gate.test.mjs` | 终审块解析（多轮 / 末块优先 / 无 fence）、完整 sha 校验、unbound、字段级多原因 |
 | `test/failover.test.mjs` | A → B → C、次数上限、非路由错误不切换、`relay_route` 白名单 |
@@ -584,10 +647,10 @@ npm test        # 只跑测试：node --test test/*.test.mjs
 | `test/backfill.test.mjs` | 多帧日志解析、水位、重复回填、`bootstrap_seen`、真实会话库只读抽样（没有时跳过） |
 | `test/handoffs.test.mjs` | 台账扫描、审批解析、sha 去重、扫描边界 |
 | `test/reviewers.test.mjs` | 两种策略、目录探测缓存、`catalogAvailable` / `probed` 语义 |
-| `test/api.test.mjs` | 每条路由的状态码、同源门卫、请求体规则、错误脱敏 |
+| `test/api.test.mjs` | 每条路由的状态码、同源门卫、请求体规则、错误脱敏、`fullAccess` 只读（HTTP 丢弃该字段，`/state` 报告宿主文件） |
 | `test/host-wiring.test.mjs` | 路由注册与注销、config editor 接线、两种持久化模式的装配 |
 | `test/native-schema.test.mjs` | 用真实 schemastery 校验 schema 的默认值、volatile 与取值范围 |
-| `test/client.test.mjs` | 桩环境驱动客户端：slot 注册、四个页签、保存失败保留草稿、导出转义、文案键一致 |
+| `test/client.test.mjs` | 桩环境驱动客户端：slot 注册、四个页签、保存失败保留草稿、导出转义、文案键一致、「完全权限」只读状态与 `workspace_grant` 的呈现 |
 | `test/helpers.mjs`、`test/fixtures/` | 共享的假 ctx、临时目录、会话日志与 handoff 样例 |
 
 `node scripts/sample-backfill.mjs --limit 20` 可以只读抽样真实的会话日志并打印解析统计，

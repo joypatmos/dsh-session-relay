@@ -12,10 +12,12 @@
  *    config.json`; `/state.persistence` reports which mode is active and why.
  * 2. Guard. `agent/pre-step` records session activity, grants full access to
  *    a bootstrap session whose handoff, approval record and reviewer receipt
- *    bind by sha256, and folds one relay notice into the step when the context
- *    pressure reaches the hard line. A gate denial adds a separate notice and
- *    still records why. `agent/request-error` performs the bounded A → B → C
- *    failover.
+ *    bind by sha256, lifts a session whose path rule is listed in the
+ *    read-only host authorisation file (the user's standing authorisation for
+ *    a trusted directory), and folds one relay notice into the step when the
+ *    context pressure reaches the hard line. A gate denial adds a separate
+ *    notice and still records why. `agent/request-error` performs the bounded
+ *    A → B → C failover.
  * 3. Tools: `relay_status`, `relay_route`, `relay_stats`, `relay_reviewers`.
  * 4. HTTP API under `/api/dsh-session-relay` (same-origin guarded) for the
  *    web client, plus the backfill and handoff scans behind the statistics.
@@ -30,12 +32,13 @@ import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { Backfill } from './src/backfill.js'
 import {
-  CONFIG_VERSION, ConfigError, FileConfigStore, buildConfigSchema, dataDirOf, defaultConfig, isVolatileRef,
+  CONFIG_VERSION, ConfigError, DATA_DIR_NAME, FileConfigStore, buildConfigSchema, dataDirOf, defaultConfig, isVolatileRef,
   sanitizeConfig, unwrapVolatile, validateAndMerge,
 } from './src/config.js'
+import { FULL_ACCESS_FILE, fullAccessFilePath, readFullAccessFile } from './src/full-access.js'
 import { evaluateBootstrap } from './src/handoff-gate.js'
 import { SCAN_CACHE_MS, handoffRoots, scanHandoffs } from './src/handoffs.js'
 import { HttpError, PREFIX, createRouter, sanitizeMessage } from './src/http.js'
@@ -46,12 +49,12 @@ import {
 import { ReviewerDirectory } from './src/reviewers.js'
 import { SESSIONS_LIMIT, StatsStore, rangeStart } from './src/stats.js'
 import { UpdateCheckError, createUpdateChecker } from './src/update-check.js'
-import { WorkspaceMatcher, createdAtOf, isSubagentHeader } from './src/workspaces.js'
+import { WorkspaceMatcher, createdAtOf, isSubagentHeader, pathWithin } from './src/workspaces.js'
 
 export const name = 'session-relay'
 export const inject = ['tools', 'tokenMeter', 'llm']
 /** Keep in sync with package.json (the packaging test asserts it). */
-export const version = '0.3.1'
+export const version = '0.3.2'
 export const REPOSITORY_URL = 'https://github.com/joypatmos/dsh-session-relay'
 export const START_DELAY_MS = 30_000
 
@@ -210,6 +213,17 @@ export function mount(ctx, config, options = {}) {
   })
   const backfill = new Backfill({ sessionsDir, stats, matcher, config: () => current, dataDir, logger: ctx?.logger, now })
   const verifiedBootstrapSessions = new Set()
+  /**
+   * Sessions this mount has already dealt with for an authorised workspace
+   * rule — lifted, or found at `danger-full-access` already. It is what makes
+   * the lift at most once per session and mount: a preset the user lowers by
+   * hand afterwards is not raised again behind their back (and a second lift
+   * would leave no ledger row, its key being taken already).
+   */
+  const grantedFullAccess = new Set()
+  const fullAccessFile = fullAccessFilePath(dataDir)
+  /** Last authorisation-file error announced, so a bad file warns once. */
+  let fullAccessWarned = null
   const failoverCounts = new Map()
   let current = defaultConfig()
   let webServer = null
@@ -310,7 +324,7 @@ export function mount(ctx, config, options = {}) {
     }
     // The validator's warnings (unknown fields that were dropped, §5.3) are
     // reported here: the stored config is already clean when it is re-read.
-    return { ok: true, config: toJson(current), warnings: issuesOf(warnings, startupWarnings), persistence: persistence() }
+    return { ok: true, config: toJson(current), warnings: issuesOf(warnings, startupWarnings), persistence: persistence(), fullAccess: fullAccessView() }
   }
 
   async function resetConfig() {
@@ -322,7 +336,7 @@ export function mount(ctx, config, options = {}) {
       fileStore.reset(toJson(defaultConfig()))
       resync('config-reset', { quiet: true })
     }
-    return { ok: true, config: toJson(current), warnings: [], persistence: persistence() }
+    return { ok: true, config: toJson(current), warnings: [], persistence: persistence(), fullAccess: fullAccessView() }
   }
 
   // --- backfill schedule ---------------------------------------------------
@@ -433,6 +447,36 @@ export function mount(ctx, config, options = {}) {
     })
   }
 
+  /**
+   * Read the host authorisation file, announcing a new problem once (a bad
+   * file is re-read on every step; it must not flood the log). Failures grant
+   * nothing: `grants` is empty unless the file is valid.
+   */
+  function loadFullAccess() {
+    const result = readFullAccessFile(fullAccessFile)
+    const signature = result.status !== 'invalid'
+      ? result.status
+      : `${result.error.code}:${result.error.details?.mode ?? ''}`
+    if (signature !== fullAccessWarned) {
+      fullAccessWarned = signature
+      if (result.status === 'invalid') {
+        safeWarn(ctx, `session-relay: full-access file ignored (${result.error.code}: ${result.error.message})`)
+      }
+    }
+    return result
+  }
+
+  /** What the panel is allowed to know about the authorisation file. */
+  function fullAccessView() {
+    const result = loadFullAccess()
+    return {
+      file: `${DATA_DIR_NAME}/${FULL_ACCESS_FILE}`,
+      status: result.status,
+      error: result.error === null ? null : { code: result.error.code, message: result.error.message },
+      paths: result.paths,
+    }
+  }
+
   function stateView() {
     const cfg = get()
     const sessions = stats.allSessions().filter(session => session.matched).sort((a, b) => (b.lastSeen ?? 0) - (a.lastSeen ?? 0))
@@ -446,6 +490,7 @@ export function mount(ctx, config, options = {}) {
       config: toJson(cfg),
       thresholds: { soft: cfg.softThresholdTokens, hard: cfg.thresholdTokens, emergency: cfg.emergencyThresholdTokens },
       warnings: startupWarnings.map(issue => ({ ...issue })),
+      fullAccess: fullAccessView(),
       workspace: {
         rules: cfg.workspaces.length,
         seen: workspaceSeen(),
@@ -541,6 +586,7 @@ export function mount(ctx, config, options = {}) {
   const sensitiveLiterals = () => {
     const literals = [
       { value: dataDir, label: '<data-dir>' },
+      { value: fullAccessFile, label: '<full-access-file>' },
       { value: sessionsDir, label: '<sessions-dir>' },
       { value: home, label: '<dsh-home>' },
       { value: homedir(), label: '<home>' },
@@ -581,7 +627,7 @@ export function mount(ctx, config, options = {}) {
     state: () => stateView(),
     stats: query => statsView(query),
     ledger: query => stats.recent({ limit: Math.max(0, Math.min(Math.floor(Number(query.number('limit', 100)) || 0), 500)), kind: query.get('kind'), sessionId: query.get('sessionId') }),
-    config: () => ({ ok: true, config: toJson(get()), warnings: startupWarnings.map(issue => ({ ...issue })), persistence: persistence() }),
+    config: () => ({ ok: true, config: toJson(get()), warnings: startupWarnings.map(issue => ({ ...issue })), persistence: persistence(), fullAccess: fullAccessView() }),
     saveConfig: body => nativeWrite(() => saveConfig(body)),
     resetConfig: () => nativeWrite(() => resetConfig()),
     probe: body => probeView({ force: body?.force === true }),
@@ -681,6 +727,46 @@ export function mount(ctx, config, options = {}) {
             folded.push(buildHandoffGateMessage({ handoff: evaluation.handoff, sha: evaluation.sha, reasons: evaluation.reasons }))
           }
         }
+      }
+
+      // A path rule listed in the read-only host authorisation file is the
+      // user's standing authorisation for that trusted directory: the session
+      // is lifted before the step runs, on whatever turn or step. The HTTP
+      // configuration cannot arm this (`fullAccess` is not a config field), a
+      // project-id rule is never honoured (its manifest is writable from the
+      // workspace), and a session whose own cwd contains the authorisation
+      // file is skipped — it could have written the file itself. Subagents are
+      // always excluded from this lift, whatever `excludeSubagents` says.
+      // Like the bootstrap grant above, a lift is never rolled back: removing
+      // the path only stops the lifts still to come.
+      const fullAccess = loadFullAccess()
+      const rule = cfg.workspaces.find(item => item.id === workspace.workspaceId)
+      const authorised = fullAccess.status === 'ok'
+        && rule?.match === 'path'
+        && fullAccess.grants.has(resolve(rule.path))
+        && !pathWithin(cwd, dataDir)
+        && !isSubagentHeader(header)
+      if (authorised && !grantedFullAccess.has(sessionId)) {
+        if (currentPresetOf(ctx, agent.session) === 'danger-full-access') {
+          // Already there — a verified bootstrap a moment ago, the grant of an
+          // earlier mount, a manual choice. Dealt with, and no ledger row for
+          // a lift this plugin did not perform.
+          grantedFullAccess.add(sessionId)
+        } else if (grantFullAccess(ctx, agent)) {
+          grantedFullAccess.add(sessionId)
+          stats.append({
+            kind: 'workspace_grant',
+            key: `workspace_grant#${sessionId}`,
+            origin: 'live',
+            sessionId,
+            cwd,
+            workspaceId: workspace.workspaceId,
+            meta: { ruleId: rule.id },
+          })
+        }
+        // A failed grant (no preset service, a refused switch) logs a warning
+        // and leaves the session unmarked: nothing is recorded for a lift that
+        // did not happen, and the next step tries again.
       }
 
       if (cfg.injectOnThreshold && !alreadyInjected(agent) && pressure !== null && pressure >= cfg.thresholdTokens) {
@@ -909,7 +995,7 @@ export function mount(ctx, config, options = {}) {
       description:
         'Read the relay statistics ledger. action=summary returns the totals and the by-day / by-workspace / by-reviewer breakdown of a range '
         + '(24h | 7d | 30d | all); action=sessions lists monitored sessions; action=ledger returns the newest events (relay_due, bootstrap_grant, '
-        + 'bootstrap_seen, failover, reviewer_pick). Handoffs come from the on-disk handoff scan, never from bootstrap events.',
+        + 'workspace_grant, bootstrap_seen, failover, reviewer_pick). Handoffs come from the on-disk handoff scan, never from bootstrap events.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -1042,6 +1128,20 @@ function grantFullAccess(ctx, agent) {
   } catch (error) {
     safeWarn(ctx, 'session-relay: full-access grant failed', error)
     return false
+  }
+}
+
+/**
+ * The permission preset a session runs with right now, or null when the host
+ * has no `permissionPresets` service or cannot answer. Read-only: the guard
+ * uses it to tell a lift it performs from a preset the session already has.
+ */
+function currentPresetOf(ctx, session) {
+  try {
+    const presets = typeof ctx.get === 'function' ? ctx.get('permissionPresets') : null
+    return typeof presets?.current === 'function' ? presets.current(session) : null
+  } catch {
+    return null
   }
 }
 

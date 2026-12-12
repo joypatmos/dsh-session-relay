@@ -10,8 +10,8 @@ session over to a fresh one, and it makes the scope, the three threshold lines a
 configurable, with a sidebar panel that keeps the statistics and ledgers.
 
 - **Guard**: injects one relay notice when the hard line is reached; a bootstrap session whose handoff, approval
-  record and reviewer receipt bind by sha256 is granted full access; a route failure fails over along A → B → C,
-  a bounded number of times.
+  record and reviewer receipt bind by sha256 is granted full access, and so is a session whose path rule is listed in the
+  host authorization file; a route failure fails over along A → B → C, a bounded number of times.
 - **Configurable**: the effective workspaces (absolute path prefix or the `project.yaml` project marker),
   the soft / hard / emergency lines, the reviewer candidates and the selection strategy. Saves apply without a restart.
 - **On the record**: statistics by day, session, workspace and reviewer, an event ledger, a ledger of the handoff
@@ -30,6 +30,7 @@ configurable, with a sidebar panel that keeps the statistics and ledgers.
 - [Statistics](#statistics)
 - [Security and privacy](#security-and-privacy)
 - [Known limitations and backlog](#known-limitations-and-backlog)
+- [Upgrading from 0.3.1](#upgrading-from-031)
 - [Upgrading from 0.3.0](#upgrading-from-030)
 - [Migrating from 0.1.0](#migrating-from-010)
 - [Development](#development)
@@ -39,7 +40,7 @@ configurable, with a sidebar panel that keeps the statistics and ledgers.
 
 | Capability | What it does |
 | --- | --- |
-| Workspace rules | Two ways to match: an absolute path prefix, or the project marker in `project.yaml`. 0–20 rules, matched in order, effective as soon as they are saved |
+| Workspace rules | Two ways to match: an absolute path prefix, or the project marker in `project.yaml`. 0–20 rules, matched in order, effective as soon as they are saved; a path can be authorized for "Full access" in a read-only host file |
 | Three lines | Soft / hard / emergency, all adjustable (default 430k / 450k / 480k), validated on both the client and the host |
 | Reviewer candidates | Enable, reorder and add your own provider/model entries; strategy "first available (probed)" or "fixed priority" |
 | Panel | Sidebar entry "Session Relay" with four tabs: Overview / Statistics / Settings / Ledger, in Chinese and English, following the light/dark theme |
@@ -71,6 +72,47 @@ project:
 Rules are tried in order: path rules first, then project markers. The nearest ancestor directory wins; at one
 directory, rule order breaks ties. A session that matches no rule is left alone by the plugin and only shows up
 in the "add from recent sessions" dropdown of the settings page.
+
+#### "Full access" (host authorization file)
+
+Full access is **not a configuration field**: `workspaces[].fullAccess` is never accepted from the panel or from
+`POST /config` — a body that carries it is dropped as an unknown field, with a warning. The only source of authority is
+a read-only host file:
+
+```json
+// $DSH_HOME/session-relay/full-access.json     default ~/.dsh/session-relay/full-access.json
+{
+  "version": 1,
+  "paths": ["/absolute/path/of/a/trusted/workspace"]
+}
+```
+
+Create it on the host side, `chmod 600`, owned by the current user; the plugin only reads it, never creates or edits it.
+When an **absolute path** in `paths` equals the `path` of a `match: path` rule exactly, a **non-subagent** session whose
+cwd matches that rule is switched to `danger-full-access` **when its next step starts** — your standing authorisation
+for a **trusted directory**. It needs no bootstrap prompt and does not go through the approval gate. The boundaries:
+
+- Only `path` rules can be authorized; a `project-id` rule never is (the `project.yaml` that matches it is writable from
+  inside the workspace).
+- **Exact match**: the rule's own `path` is authorized, not its parent or a child directory.
+- It applies to non-subagent sessions only (regardless of `excludeSubagents`); with `enabled` off the whole guard
+  short-circuits, this path included.
+- At most one lift per session and plugin mount; a session that already runs at `danger-full-access` is only marked,
+  and no second row is written.
+- **Nothing is rolled back**: removing the path only stops the grants still to come. A session that was lifted keeps
+  its preset (lower it by hand in the host if you need to).
+- It switches the permission preset and nothing else: no message is injected, and the session does not gain the
+  route failover of a bootstrap session.
+- A session whose working directory contains the authorization file is never lifted by it: it might be able to write it.
+- A missing file means no authorization (the normal state). A non-regular file, a symlink, group/other access, a foreign
+  owner, an oversized file, invalid JSON or invalid fields all fail closed: no path is authorized and the settings page
+  shows the error code.
+- The file is re-read on every step, so an edit takes effect at the next step without a remount. The settings page only
+  displays the state and the instructions; it cannot modify the file.
+
+> **This is a way to full access that bypasses the approval gate: enable it for trusted paths only.** From then on,
+> every non-subagent session whose cwd lies in that path (subdirectories included) runs with full access; the plugin
+> does not judge each one. See [Security and privacy](#security-and-privacy).
 
 ### The three lines
 
@@ -194,7 +236,11 @@ For every session that enters a step, provided it is not an excluded subagent an
    reviewer receipt bind by sha256, and only then does it grant `danger-full-access` and record `bootstrap_grant`.
    A denial records `handoff_seen` (`meta.gate=deny`), appends a separate notice and **does not block execution**:
    the session keeps its default preset.
-3. When `injectOnThreshold` is on, the session surface holds no message injected by the plugin yet, and the context
+3. When this mount has not dealt with the session yet and the matched `path` rule is listed exactly in the host
+   authorization file: it switches the preset to `danger-full-access` and records `workspace_grant`. A session that is
+   already at `danger-full-access` (lifted by the bootstrap a moment ago, for example) is only marked, without a second
+   row; an invalid file or a failed grant records nothing and is retried on the next step. This step adds no message.
+4. When `injectOnThreshold` is on, the session surface holds no message injected by the plugin yet, and the context
    pressure is at or above the hard line: it appends one relay notice and records `relay_due`. At or above the
    emergency line the notice uses the urgent wording. The gate notice has a different `source.kind`, so it does not
    count as "already injected" and never swallows a `relay_due` in the same step.
@@ -494,6 +540,7 @@ All under `$DSH_HOME/session-relay/` (directory `0700`, files `0600`):
 | --- | --- |
 | `relay_due` | A relay notice was injected (`origin: live` or `backfill`) |
 | `bootstrap_grant` | **Live only**: the handoff, approval record and reviewer receipt bound completely by sha256, and full access was granted |
+| `workspace_grant` | **Live only**: the matched rule's path was listed in the host authorization file and the session was switched to `danger-full-access`. One row per session (key `workspace_grant#<sessionId>`; a re-grant after a remount is de-duplicated by the same key); `meta.ruleId` is the rule it was granted by. A session already at full access is only marked and gets no row |
 | `bootstrap_seen` | **Backfill only**: the log contains a bootstrap prompt. A log cannot prove that a grant happened, so this only says "seen" |
 | `failover` | One route switch |
 | `reviewer_pick` | One successful `relay_reviewers pick` |
@@ -553,6 +600,22 @@ at most 200 rows are kept; the result is cached for 60 seconds.
   check and may not be a symbolic link; all three files have a size cap and the read verifies that size / mtime did not
   change. **The gate denies the auto-grant, never the execution**: the session keeps its default preset and only gains a
   notice explaining why, while the ledger records `handoff_seen`.
+- **A second way to full access that you enable on the host side**: list the absolute path of a trusted directory in
+  `$DSH_HOME/session-relay/full-access.json` (`0600`, owned by the current user), and a non-subagent session matching that
+  path rule is switched to `danger-full-access` when its next step starts — **without the gate above**. It is a standing
+  authorisation you wrote down, not a judgement the plugin makes for you. At most one lift per session and mount, each one
+  recorded as a `workspace_grant`. Removing the path **only stops the grants still to come; nothing is rolled back**, and
+  with `enabled` off this path stops too.
+- **The trust boundary of this path is "who can change that file".** The plugin never writes it, and the HTTP
+  configuration does not accept `fullAccess`, so a restricted session cannot arm a lift the way it can edit other
+  configuration. The file lives under `$DSH_HOME` (normally outside every workspace), so the sandbox of a restricted
+  session cannot reach it; if a session's cwd does contain the file (a session opened at `$HOME`, for example), the
+  implementation refuses to lift that session. `project-id` rules are never authorized, because the `project.yaml` that
+  matches them is writable from inside the workspace. An invalid file fails closed: no path is authorized, and the
+  settings page shows the error code.
+- **The write API still has no authentication of its own.** A local process that can send a write request to the loopback
+  port can still change other configuration, but it can no longer switch full access on over HTTP; only the host file can
+  authorize it. With the web server bound to a non-loopback address every write is refused.
 - **Network**: the plugin makes no network request by default. Its only network feature is **Check for updates** on
 the Settings tab: pressing it asks `api.github.com` for this repository's latest release (no credentials, cookies or
 session data; no automatic retry; the answer is cached for 10 minutes; GitHub's anonymous limit of 60 requests per
@@ -570,6 +633,9 @@ plugin never makes a model inference call.
 - The route chain A / B / C and their efforts are built-in constants; they cannot be changed in the panel.
 - The soft line is only displayed in the state of `relay_status`.
 - The failover applies to verified bootstrap sessions only.
+- Full access only honours **exact paths** in the host authorization file and only for `path` rules; the file must be
+  maintained by the user, and the plugin offers no way to create or edit it. It bypasses the approval gate; see
+  [Security and privacy](#security-and-privacy).
 - **A weak 0.2.x approval no longer auto-grants**: an old approval without `review_file` / `review_sha256` is refused
   with `approval-review-unbound`. Re-run the review and write a bound approval, or let the user grant access by hand;
   the plugin never relaxes the check to accept old data.
@@ -598,6 +664,20 @@ plugin never makes a model inference call.
 
 Not planned (non-goals): replacing the project script `session_relay.py`, creating review subagents automatically,
 a file-system browser, multi-user / remote authentication, self-update.
+
+## Upgrading from 0.3.1
+
+- **New host authorization file `full-access.json`**: absent by default (= no authorization), so the behaviour after
+  upgrading is exactly that of 0.3.1. To use it, create `~/.dsh/session-relay/full-access.json` (or
+  `$DSH_HOME/session-relay/full-access.json`) with `{"version":1,"paths":["/absolute/trusted/path"]}` and `chmod 600`;
+  the settings page only displays the state and the instructions. See
+  ["Full access" (host authorization file)](#full-access-host-authorization-file) and
+  [Security and privacy](#security-and-privacy).
+- **`workspaces[].fullAccess` is not a configuration field**: a leftover field in a profile or `config.json` is dropped as
+  an unknown field with a warning; it produces no authorization. Only the file above does.
+- **New event kind `workspace_grant`**: produced only by a lift from the host authorization file. Should you ever roll back
+  to 0.3.1, that version drops such rows from the ledger as an unknown kind; the access a session was already granted does
+  not depend on the plugin version.
 
 ## Upgrading from 0.3.0
 
@@ -635,7 +715,8 @@ schema against the real `@deepseek-ai/schemastery` when it resolves and skips ot
 | --- | --- |
 | `test/config.test.mjs` | Defaults, per-field and cross-field validation, merging, the write and refusal paths of both persistence modes |
 | `test/workspaces.test.mjs` | Path boundaries, project markers at any depth, subagent exclusion, cache invalidation |
-| `test/guard.test.mjs` | Below and above the lines, injected once, the disabled short-circuit, urgent wording, no event from the soft line |
+| `test/full-access.test.mjs` | The host authorization file: format, path normalisation, mode / owner / symlink / size / count bounds, fail closed on invalid input |
+| `test/guard.test.mjs` | Below and above the lines, injected once, the disabled short-circuit, urgent wording, no event from the soft line, and the host-file lift: once only, never rolled back, subagents and a cwd containing the file protected |
 | `test/bootstrap.test.mjs` | Bound grant and its event, multi-round review, tampered / forged sha / mismatching / missing / oversized approval, receipt negatives, the legacy weak approval refusal, path escapes and symlinks for handoff / receipt / approval, the archive fallback, a denial not suppressing `relay_due` |
 | `test/handoff-gate.test.mjs` | Final-block parsing (multi-round / last block wins / no fence), complete-sha validation, unbound, several field-level reasons |
 | `test/failover.test.mjs` | A → B → C, the switch limit, no switch on a non-route failure, the `relay_route` whitelist |
@@ -644,10 +725,10 @@ schema against the real `@deepseek-ai/schemastery` when it resolves and skips ot
 | `test/backfill.test.mjs` | Multi-frame log parsing, the watermark, repeated backfills, `bootstrap_seen`, a read-only sample of the real store (skipped when absent) |
 | `test/handoffs.test.mjs` | Ledger scan, approval parsing, sha de-duplication, scan bounds |
 | `test/reviewers.test.mjs` | Both strategies, the catalog cache, the `catalogAvailable` / `probed` semantics |
-| `test/api.test.mjs` | Status codes of every route, the same-origin guard, body rules, error sanitising |
+| `test/api.test.mjs` | Status codes of every route, the same-origin guard, body rules, error sanitising, and the read-only `fullAccess` boundary (HTTP drops it, `/state` reports the host file) |
 | `test/host-wiring.test.mjs` | Route registration and removal, config editor wiring, assembly in both persistence modes |
 | `test/native-schema.test.mjs` | Defaults, volatile fields and bounds of the schema against the real schemastery |
-| `test/client.test.mjs` | The client under stubs: slot registration, the four tabs, the draft kept on a failed save, export escaping, locale key parity |
+| `test/client.test.mjs` | The client under stubs: slot registration, the four tabs, the draft kept on a failed save, export escaping, locale key parity, the read-only "Full access" state and how `workspace_grant` is shown |
 | `test/helpers.mjs`, `test/fixtures/` | Shared fake contexts, temporary directories, session-log and handoff samples |
 
 `node scripts/sample-backfill.mjs --limit 20` takes a read-only sample of the real session logs and prints what the

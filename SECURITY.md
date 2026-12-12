@@ -40,13 +40,23 @@
 - **写入范围只有 `$DSH_HOME/session-relay/`**（目录 `0700`、文件 `0600`、原子替换）。在原生配置模式下，
   配置由 DSH 的 config editor 写入当前 profile。插件不修改工作区里的任何文件。
 - **不发起模型推理调用。** 唯一对外部 provider 的调用是宿主的 `llm.listModels()` / `llm.listProviders()`。
-- **会提权，但有门槛。** 只有 schedule 投递的 bootstrap 会话、且 handoff 文件、审批记录与复核回执三者按
+- **会提权，但有门槛。** 走 bootstrap 这条路时，只有 schedule 投递的 bootstrap 会话、且 handoff 文件、审批记录与复核回执三者按
   sha256 完整绑定（审批含 `review_file` 与完整 `review_sha256`；回执含被审 handoff 的完整 sha，终审块为
   `verdict: READY` / `p0: 0`）时，才会把该会话的权限预设切到 `danger-full-access`。
   路径做词法 + 实路径双重 containment 并拒绝符号链接；handoff / 审批 / 回执各有大小上限，打开规范路径时带
   `O_NOFOLLOW` 并核对 `dev` / `ino`，读取期间 size / mtime 变化会拒绝。手贴的标记、被改动的文件、缺失或不匹配的审批与回执都不会提权。
   **门禁拒绝的是自动提权，不是执行**：会话保持默认权限，只多一条说明原因的通知。
   门禁证明的是流程一致性，不是复核质量——审批与回执由同一封包会话写入。
+- **提权的第二条路径由用户在宿主侧显式开启（0.3.2）。** 把可信目录的绝对路径写进
+  `$DSH_HOME/session-relay/full-access.json`（`0600`、属主为当前用户、非符号链接）后，与该路径精确匹配的
+  `path` 规则命中的非子代理会话在下一个 step 开始时被切到 `danger-full-access`，**不经过上面的门禁**，并记一条
+  `workspace_grant`（每会话首次一条；remount 后的重复授予按 key 去重）。插件只读这个文件，从不创建或修改它。
+  它只对非子代理会话生效，每次挂载内每个会话至多一次；移除路径只阻止之后的授予，已提权的会话不回滚。
+  **只对可信路径启用**：此后该路径（含子目录）下的会话都以完全权限运行，插件不再逐个判断。
+  这条路径的信任边界是「谁能改这个文件」：HTTP 配置不接受 `fullAccess`，所以受限会话不能像改其它配置那样在下一个
+  step 给自己提权；文件默认在 `$DSH_HOME` 下、通常不在任何工作区内，受限会话的沙箱写不到它。如果某个会话的 cwd
+  包含该文件（例如以 `$HOME` 为 cwd），实现会拒绝给这个会话提权。`project-id` 规则永不授权（匹配用的
+  `project.yaml` 在工作区内可写）。文件无效时 fail closed：不授予任何路径。
 - **HTTP 接口没有鉴权。** 它只适用于 DSH Web 服务监听本机回环地址的部署：跨站与异源请求一律 403；
   写请求要么带同源 `Origin`，要么必须经服务端自己的回环地址到达（Desktop 外壳转发面板请求时会删掉 `Origin`），
   Web 服务绑定非回环地址时所有写请求被拒绝。读接口不要求 `Origin`，
@@ -58,6 +68,8 @@
 | 位置 | 关注点 |
 | --- | --- |
 | `src/handoff-gate.js` | bootstrap 门禁：路径三重校验、有界读取、回执绑定与终审块解析（`index.js` 的 `verifyBootstrap` 是其薄封装） |
+| `src/full-access.js` | 宿主授权文件的读取与校验：绝对路径、精确匹配、`0600` / 属主 / 非符号链接 / 大小 / 条数上限、无效文件 fail closed |
+| `index.js`（`agent/pre-step`） | 授权文件触发的授予：`enabled` / 子代理 / 未命中 / cwd 含文件的早退、每会话一次、已是完全权限时只标记、`workspace_grant` 事件 |
 | `src/http.js` | 同源门卫、请求体限制、错误脱敏 |
 | `src/zstd-frames.js`、`src/backfill.js` | 对截断 / 损坏日志的解码与只读约束 |
 | `src/handoffs.js` | 交接文件扫描的边界与不跟随符号链接 |

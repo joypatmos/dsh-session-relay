@@ -12,7 +12,7 @@ import { test } from 'node:test'
 
 import { PREFIX } from '../src/http.js'
 import {
-  ACTIVITY_GAP_MS, BY_DAY_LIMIT, INTERVAL_LIMIT, KEY_LIMIT, PERSIST_KEY_LIMIT, ROTATE_BYTES, ROTATE_KEEP, SESSIONS_LIMIT, StatsStore,
+  ACTIVITY_GAP_MS, BY_DAY_LIMIT, EVENT_KINDS, INTERVAL_LIMIT, KEY_LIMIT, PERSIST_KEY_LIMIT, ROTATE_BYTES, ROTATE_KEEP, SESSIONS_LIMIT, StatsStore,
   activeMsInWindow, activeMsOf, dayKey, intervalsOf, rangeStart, sanitizeMeta, sumIntervals,
 } from '../src/stats.js'
 import {
@@ -105,6 +105,54 @@ test('event shapes of every kind, sanitizeMeta and the recent() filters', () => 
   assert.equal(stats.recent({ limit: 10_000 }).length, 3, 'the cap is 500')
   assert.equal(stats.session('s-grant').bootstrap, 'granted', 'a later bootstrap_seen does not downgrade a grant')
   assert.equal(stats.session('s-pick').bootstrap, null)
+})
+
+test('workspace_grant is a known kind: one row per session, only the documented fields, and no bootstrap mark', () => {
+  assert.equal(EVENT_KINDS.includes('workspace_grant'), true)
+  const stats = store()
+  const grant = {
+    kind: 'workspace_grant',
+    key: 'workspace_grant#session-fixture-1',
+    at: NOW,
+    sessionId: 'session-fixture-1',
+    cwd: '/ws/alpha',
+    workspaceId: 'alpha',
+    origin: 'live',
+    // The rule is the whole evidence; the rest must not reach the ledger.
+    meta: { ruleId: 'alpha', apiKey: 'sk-fixture', password: 'x', nested: { a: 1 } },
+    handoff: 'docs/relay/HANDOFF.md',
+    sha256: 'a'.repeat(64),
+    conversation: 'never stored',
+  }
+  assert.equal(stats.append(grant), true)
+  const [stored] = stats.recent({ kind: 'workspace_grant' })
+  assert.deepEqual(stored, {
+    v: 1,
+    id: stored.id,
+    at: NOW,
+    kind: 'workspace_grant',
+    key: 'workspace_grant#session-fixture-1',
+    origin: 'live',
+    sessionId: 'session-fixture-1',
+    cwd: '/ws/alpha',
+    workspaceId: 'alpha',
+    meta: { ruleId: 'alpha' },
+  })
+  assert.equal('handoff' in stored, false, 'the handoff fields belong to bootstrap_grant and handoff_seen only')
+  assert.equal(stats.append({ ...grant, at: NOW + MINUTE }), false, 'the key keeps it at one row per session')
+  assert.deepEqual(stats.recent(), [stored])
+  assert.equal(stats.session('session-fixture-1').bootstrap, null, 'a lift by rule is not a bootstrap grant')
+  assert.equal(stats.session('session-fixture-1').workspaceId, 'alpha')
+  // A new instance knows the kind: the row survives a restart and still de-duplicates.
+  const second = new StatsStore({ dataDir: stats.dir, now: () => NOW + MINUTE })
+  assert.deepEqual(second.load(), { events: 1, pruned: 0, sessions: 1 })
+  assert.equal(second.has('workspace_grant#session-fixture-1'), true)
+  assert.equal(second.append(grant), false)
+  assert.deepEqual(second.recent({ kind: 'workspace_grant' }), [stored])
+  // It is not a handoff: the aggregate does not count it anywhere.
+  const totals = second.aggregate({ range: 'all' }).totals
+  assert.equal(totals.handoffs, 0)
+  assert.equal(totals.relayDue, 0)
 })
 
 test('a new store instance reloads the ledger, the keys and the session index', () => {
