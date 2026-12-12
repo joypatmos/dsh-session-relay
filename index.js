@@ -18,7 +18,8 @@
  *    context pressure reaches the hard line. A gate denial adds a separate
  *    notice and still records why. A matched workspace also gets one decision
  *    rule per turn, and `agent/turn-stopping` steers one decision nudge when
- *    a turn is about to end without asking the user. `agent/request-error`
+ *    a turn's terminal text is not the documented completion line.
+ *    `agent/request-error`
  *    performs the bounded A → B → C failover.
  * 3. Tools: `relay_status`, `relay_route`, `relay_stats`, `relay_reviewers`.
  * 4. HTTP API under `/api/dsh-session-relay` (same-origin guarded) for the
@@ -57,11 +58,13 @@ import { WorkspaceMatcher, createdAtOf, isSubagentHeader, pathWithin } from './s
 export const name = 'session-relay'
 export const inject = ['tools', 'tokenMeter', 'llm']
 /** Keep in sync with package.json (the packaging test asserts it). */
-export const version = '0.4.0'
+export const version = '0.4.1'
 export const REPOSITORY_URL = 'https://github.com/joypatmos/dsh-session-relay'
 export const START_DELAY_MS = 30_000
 const DECISION_MAP_LIMIT = 5_000
 const TURN_SCAN_LIMIT = 20_000
+/** The only terminal text that exempts a turn from the decision nudge. */
+const DECISION_DONE_LINE = '已完成，无需决策'
 
 // ---------------------------------------------------------------------------
 // Native schema (optional peer)
@@ -881,12 +884,12 @@ export function mount(ctx, config, options = {}) {
         rememberTurn(decisionNudgeTurns, sessionId, turn)
         return
       }
-      const asked = turnAskedUser(session, turn)
-      if (asked === true) return
-      if (asked === null) {
+      const compliant = turnTerminalCompliant(session, turn)
+      if (compliant === null) {
         safeWarn(ctx, 'session-relay: decision scan unavailable')
         return
       }
+      if (compliant === true) return
       rememberTurn(decisionNudgeTurns, sessionId, turn)
       if (typeof agent.steer !== 'function') {
         safeWarn(ctx, 'session-relay: decision nudge skipped (agent.steer unavailable)')
@@ -986,7 +989,7 @@ export function mount(ctx, config, options = {}) {
         'Read this session\'s relay state: context pressure against the live soft/hard/emergency thresholds, the workspace rule that matched, '
         + 'whether the relay notice was already injected, the effective permission preset, the lead route chain, the reviewer catalog '
         + '(catalog registration only — quota and credentials are NOT verified), the decision-gate settings, and a statistics summary. Use it at turn start and after large steps; '
-        + 'exit-state mapping is in the policy document named by `policy`. When `decision.enabled` is true for a matched workspace, choices that require user sign-off must go through `ask_user_question` (and `decision.enforce` attempts at most one turn-end nudge per turn when none was called).',
+        + 'exit-state mapping is in the policy document named by `policy`. When `decision.enabled` is true for a matched workspace, choices that require user sign-off must go through `ask_user_question` (and `decision.enforce` attempts at most one turn-end nudge per turn when the terminal text is not exactly the documented completion line).',
       parameters: EMPTY_PARAMETERS,
       output: { schema: OPEN_OUTPUT, render: okRender },
       execute: async (_args, exec) => {
@@ -1235,17 +1238,20 @@ function rememberTurn(map, sessionId, turn) {
 
 /**
  * Backward scan of `session` events from `session.seq - 1` down to `turn/start`
- * or `0` (with a safety cap of `TURN_SCAN_LIMIT` events) to determine whether
- * the current turn already invoked `ask_user_question`.
+ * or `0` (with a safety cap of `TURN_SCAN_LIMIT` events) to inspect the turn's
+ * terminal assistant message. A turn may contain many earlier decision
+ * prompts; only the closing text decides whether the turn ended compliantly.
  *
  * Returns a tri-state:
- * - `true`  — found `tool/call` for `ask_user_question` in `turn`;
- * - `false` — reached `turn/start` or seq `0` without seeing one;
+ * - `true`  — the latest assistant message is exactly the completion line
+ *             (`已完成，无需决策`) and carries no pending tool-call block;
+ * - `false` — the turn ends with any other assistant text, or with no assistant
+ *             message before `turn/start`/seq `0`;
  * - `null`  — indeterminate (`eventAt` missing or threw, `session.seq` not a
  *             non-negative safe integer, a hole in the scanned range, or hit
  *             `TURN_SCAN_LIMIT` before `turn/start`/seq 0).
  */
-function turnAskedUser(session, turn) {
+function turnTerminalCompliant(session, turn) {
   if (typeof session?.eventAt !== 'function') return null
   const nextSeq = session.seq
   if (!Number.isSafeInteger(nextSeq) || nextSeq < 0) return null
@@ -1259,14 +1265,26 @@ function turnAskedUser(session, turn) {
     } catch {
       return null
     }
-    // A hole means an ask could be hiding there: unknown, not "not asked".
+    // A hole could hide the terminal assistant message: unknown, not a verdict.
     if (!event) return null
-    if (event.type === 'tool/call' && event.data?.turn === turn && event.data?.name === 'ask_user_question') {
-      return true
-    }
     if (event.type === 'turn/start') return false
+    if (event.type !== 'assistant/message') continue
+    if (typeof event.data?.turn === 'number' && event.data.turn !== turn) continue
+    const message = event.data?.message
+    const blocks = Array.isArray(message?.content) ? message.content : []
+    // A pending tool call is not a compliant terminal text.
+    if (blocks.some(block => block?.type === 'tool-call')) return false
+    return isDecisionDoneText(textOf(message))
   }
   return floor > 0 ? null : false
+}
+
+/** True when the whole normalized text is exactly the completion line. */
+function isDecisionDoneText(text) {
+  return String(text ?? '')
+    .replace(/\s+/gu, '')
+    .replace(/[。．.!！]+$/u, '')
+    === DECISION_DONE_LINE
 }
 
 function grantFullAccess(ctx, agent) {

@@ -233,7 +233,7 @@ export function buildRelayDueMessage({ pressure, thresholds, policyPath, reviewe
     + draft
     + validate
     + '4) approve + bootstrap，用 schedule_create(target=new_once, +1min) 开启下一会话；\n'
-    + '5) 交接完成后本会话转只读并报告 RELAY-APPROVED（旧会话只读，不再续写）。\n'
+    + '5) 交接完成后，若还需要用户决定下一步（例如立即开新会话 / 先审阅 handoff / 暂停），必须调用 ask_user_question 给出 2–4 个选项；只有用户已明确停止时才直接转只读并报告 RELAY-APPROVED（旧会话只读，不再续写）。\n'
     + '复核回执末尾必须有 ```yaml 代码块（verdict: READY / p0: 0），审批记录必须带 review_file 与完整 review_sha256；'
     + '否则下一会话不会自动提权（bootstrap 审批门禁会拒绝并说明原因）。\n'
     + '复核方（当前生效链，按策略排序；「目录可见」仅表示模型目录已登记，未验证额度/凭据）：\n'
@@ -308,10 +308,11 @@ export function buildDecisionRuleMessage({ turn, id } = {}) {
 
 /**
  * The turn-stopping nudge steered once per turn when a monitored session is
- * about to stop without having called `ask_user_question` in this turn.
+ * about to stop with a terminal text that is not the documented completion
+ * line. It deliberately makes no claim about earlier prompts in the turn.
  */
 export function buildDecisionNudgeMessage({ turn, id } = {}) {
-  const text = `${DECISION_MARKER} 本回合即将结束，但本回合没有向用户提出任何决策。按工作区规则：\n`
+  const text = `${DECISION_MARKER} 本回合即将结束，但最新 assistant 的终态不是精确完成句「已完成，无需决策」。按工作区规则：\n`
     + '- 若还有需要用户拍板的事项：立即调用 ask_user_question，给出 2–4 个选项（含推荐项与后果），不要只写在正文里；\n'
     + '- 若用户已明确要求停止，或本轮确已完成：只回复一行「已完成，无需决策」，然后结束。'
     + `\n${formatMeta({ kind: 'decision_nudge', turn })}`

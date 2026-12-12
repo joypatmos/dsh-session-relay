@@ -6,7 +6,7 @@ A DeepSeek Harness plugin that tells the model to hand a session over to a fresh
 ## 功能
 
 - **守卫**：会话的工作目录命中工作区规则、且上下文压力达到硬线时，向当前步骤注入一条接力提醒；每个会话通常只注入一次。
-- **决策交互约束（decision gate）**：命中工作区规则的会话默认启用两段式约束——每回合首步注入一条独立 `source.kind`（`session-relay-decision`）的规则，要求需要用户拍板的事项调用 `ask_user_question` 给出 2–4 个选项；若回合结束前扫描确认本回合未调用 `ask_user_question`，则在 `agent/turn-stopping` 至多尝试催办一次，成功时记 `decision_nudge`（同挂载由 5,000 上限 Map 快速去重，跨重挂载/淘汰由会话面 `relay-meta` 保持幂等）。可在「设置 → 高级」分别开关规则注入（`decision.enabled`）与回合末催办（`decision.enforce`）。
+- **决策交互约束（decision gate）**：命中工作区规则的会话默认启用两段式约束——每回合首步注入一条独立 `source.kind`（`session-relay-decision`）的规则，要求需要用户拍板的事项调用 `ask_user_question` 给出 2–4 个选项；回合末在 `agent/turn-stopping` 检查本 turn 最新一条 `assistant/message`，只有整个规范化正文恰好是「已完成，无需决策」才免催，否则至多尝试催办一次，成功时记 `decision_nudge`（同挂载由 5,000 上限 Map 快速去重，跨重挂载/淘汰由会话面 `relay-meta` 保持幂等）。本 turn 较早是否提问不再提供免疫；机制仍是 best-effort，不是硬门禁。可在「设置 → 高级」分别开关规则注入（`decision.enabled`）与回合末催办（`decision.enforce`）。
 - **工作区规则**：绝对路径前缀，或 `project.yaml` 里的项目标记。0.3.1 起默认没有规则，需要自己添加一条后才会有会话被监控。
   完全权限不是配置字段，而是宿主侧只读文件 `$DSH_HOME/session-relay/full-access.json`（`{"version":1,"paths":[...]}`，
   `0600`，属主为当前用户；root 运行同样要求属主一致，owner-only 的 `0400`/`0700` 也可）：路径与某条 `path` 规则精确匹配时，命中的非子代理会话在下一个 step 开始时自动获得 `danger-full-access`，
@@ -44,13 +44,13 @@ A DeepSeek Harness plugin that tells the model to hand a session over to a fresh
 - 接口没有鉴权，只适用于本机回环地址的部署；写请求需带同源 `Origin` 或经服务端自己的回环地址到达
   （Desktop 外壳转发时会删掉 `Origin`）；Web 服务绑定非回环地址时所有写操作都会被拒绝。
 - 读接口的返回里包含会话的工作目录路径、会话 id 与模型名，请勿公开粘贴。
-- 注入的接力提醒与决策约束文案目前为固定中文模板；开启回合末催办（`decision.enforce`）时，未提问的纯问答回合也会在回合末至多尝试一次「已完成，无需决策」确认（扫描未知时跳过本次、`agent.steer` 失败同回合不重试，不保证出现）。回合事件扫描设 20,000 条安全上限，触顶或读取异常时视为未知并告警跳过（只可能漏催，不会误催）。
+- 注入的接力提醒与决策约束文案目前为固定中文模板；开启回合末催办（`decision.enforce`）时，任何没有以精确完成句「已完成，无需决策」收尾的 turn（包括曾提问后改用普通文本收尾的 turn）都会在回合末至多尝试一次催办（扫描未知时跳过本次、`agent.steer` 失败同回合不重试，不保证出现）。完成句只匹配整个规范化正文（忽略空白与结尾 `。．.!！`），埋在长文中不算；该机制不能阻止 `turn/end`。回合事件扫描设 20,000 条安全上限，触顶、空洞或读取异常时视为未知并告警跳过（只可能漏催，不会误催）。
 - 界面的实际观感（图标、亮暗主题、窄屏）尚待在真实浏览器中确认。
 
 ## Features (English)
 
 - **Guard**: injects one relay notice into the current step when the context pressure of a monitored session reaches the hard line.
-- **Decision gate**: enabled by default for sessions matching a workspace rule. It works in two stages — injecting a rule on the first step of each turn under an independent `source.kind` (`session-relay-decision`, never suppressing `relay_due`) requiring `ask_user_question` with 2–4 options whenever user sign-off is needed, and attempting at most one nudge on `agent/turn-stopping` (recorded as `decision_nudge` on success) when the backward event scan confirms the turn is ending without an `ask_user_question` call (deduped in-mount by bounded 5,000-entry maps and kept idempotent across remount/eviction via session-surface `relay-meta`). Both `decision.enabled` and `decision.enforce` can be toggled under Settings → Advanced.
+- **Decision gate**: enabled by default for sessions matching a workspace rule. It works in two stages — injecting a rule on the first step of each turn under an independent `source.kind` (`session-relay-decision`, never suppressing `relay_due`) requiring `ask_user_question` with 2–4 options whenever user sign-off is needed, and, on `agent/turn-stopping`, reading the turn's newest `assistant/message`: only the whole normalized text exactly `已完成，无需决策` is exempt, otherwise it attempts at most one nudge (recorded as `decision_nudge` on success; deduped in-mount by bounded 5,000-entry maps and kept idempotent across remount/eviction via session-surface `relay-meta`). An earlier ask in the same turn no longer grants immunity, and the mechanism remains best-effort, not a hard gate. Both `decision.enabled` and `decision.enforce` can be toggled under Settings → Advanced.
 - **Workspace rules**: an absolute path prefix or the `project.yaml` project marker. 0.3.1 ships no default rule: add one first, or no session is monitored.
   Full access is not a configuration field but a read-only host file, `$DSH_HOME/session-relay/full-access.json`
   (`{"version":1,"paths":[...]}`, mode `0600`, owned by the current user; a root-run Host still requires the same owner,
@@ -87,5 +87,5 @@ A DeepSeek Harness plugin that tells the model to hand a session over to a fresh
 - "Handoffs" comes from a scan of `HANDOFF_*.md` files under `docs` in the workspace; without them it is 0.
 - The API has no authentication and is meant for a loopback deployment; writes are refused on a non-loopback address.
 - Read responses contain working-directory paths, session ids and model names; do not paste them in public.
-- The injected relay notice and decision-gate prompts are fixed Chinese templates; with turn-end nudging (`decision.enforce`) enabled, plain Q&A turns without `ask_user_question` also get at most one end-of-turn confirmation attempt, which is not guaranteed to appear. The backward event scan has a 20,000-event safety cap and treats cap hits or scan errors as unknown (skip with warning — may under-nudge, never false-nudge); a failed `agent.steer` is not retried within the same turn.
+- The injected relay notice and decision-gate prompts are fixed Chinese templates; with turn-end nudging (`decision.enforce`) enabled, any turn that does not end with the exact completion line `已完成，无需决策` (including a turn that asked earlier but ended with plain prose) gets at most one end-of-turn nudge attempt, which is not guaranteed to appear. The completion line is matched against the whole normalized text (whitespace and trailing `。．.!！` ignored); burying it in prose does not count, and the mechanism cannot block `turn/end`. The backward event scan has a 20,000-event safety cap and treats cap hits, holes or scan errors as unknown (skip with warning — may under-nudge, never false-nudge); a failed `agent.steer` is not retried within the same turn.
 - The rendered look of the UI (icon, light/dark theme, narrow screens) still awaits a check in a real browser.

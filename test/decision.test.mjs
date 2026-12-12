@@ -42,6 +42,11 @@ function setup({ pressure = 100_000, config, ...ctxOptions } = {}) {
 const decisionNotices = decision => decision.messages.filter(item => item.source?.kind === DECISION_SOURCE)
 const relayNotices = decision => decision.messages.filter(item => item.source?.kind === RELAY_SOURCE)
 const nudgeEvents = plugin => plugin.stats.recent({ limit: 100, kind: 'decision_nudge' })
+/** An assistant turn-final text event, the shape `agent/turn-stopping` inspects. */
+const assistantText = (text, turn = 1, step = 1) => ({
+  type: 'assistant/message',
+  data: { turn, step, message: { role: 'assistant', content: [{ type: 'text', text }] } },
+})
 
 // ---------------------------------------------------------------------------
 // 1. Rule injection (agent/pre-step)
@@ -174,6 +179,7 @@ test('turn-stopping steers once per session per turn, records decision_nudge, an
     events: [
       { type: 'turn/start', data: { turn: 1 } },
       { type: 'tool/call', data: { turn: 1, step: 1, callId: 'c1', name: 'read', arguments: '{}' } },
+      assistantText('执行完毕，结果如上。', 1, 2),
     ],
   })
 
@@ -188,6 +194,8 @@ test('turn-stopping steers once per session per turn, records decision_nudge, an
   assert.ok(text.includes(DECISION_MARKER))
   assert.ok(text.includes('ask_user_question'))
   assert.ok(text.includes('已完成，无需决策'))
+  assert.ok(text.includes('终态'), 'the nudge names the terminal-state trigger')
+  assert.ok(!text.includes('没有向用户提出任何决策'), 'the nudge must not claim the turn never asked')
   assert.deepEqual(parseMeta(text), { kind: 'decision_nudge', turn: 1 })
 
   const events1 = nudgeEvents(plugin)
@@ -212,6 +220,7 @@ test('turn-stopping steers once per session per turn, records decision_nudge, an
 
   // Turn 2: steers again and records a second event with turn=2.
   own.session.pushEvent({ type: 'turn/start', data: { turn: 2 } })
+  own.session.pushEvent(assistantText('第二回合结束，仍未提问。', 2, 1))
   await turnStopping(made, { agent: own, turn: 2 })
   assert.equal(own.steers.length, 2)
   assert.deepEqual(parseMeta(textOf(own.steers[1])), { kind: 'decision_nudge', turn: 2 })
@@ -223,66 +232,129 @@ test('turn-stopping steers once per session per turn, records decision_nudge, an
   plugin.dispose()
 })
 
-test('turn-stopping skips when ask_user_question was already called in this turn, but not if it was in an earlier turn', async () => {
+test('turn-stopping checks the terminal assistant text, not any earlier ask in the same turn', async () => {
   const { made, plugin, agent } = setup()
 
-  // Current turn called ask_user_question -> skip steer.
-  const asked = agent({
-    id: 'session-fixture-asked',
+  // Historical ask no longer grants whole-turn immunity: a closing long text is nudged.
+  const askedThenLong = agent({
+    id: 'session-fixture-asked-then-long',
     events: [
       { type: 'turn/start', data: { turn: 1 } },
       { type: 'tool/call', data: { turn: 1, step: 1, callId: 'c1', name: 'ask_user_question', arguments: '{}' } },
-      { type: 'assistant/message', data: { turn: 1, step: 2 } },
+      assistantText('继续执行。', 1, 2),
+      { type: 'tool/call', data: { turn: 1, step: 3, callId: 'c2', name: 'read', arguments: '{}' } },
+      assistantText('本会话结束，已转只读。以下是完整交代。', 1, 4),
     ],
   })
-  await turnStopping(made, { agent: asked, turn: 1 })
-  assert.equal(asked.steers.length, 0)
-  assert.equal(nudgeEvents(plugin).length, 0)
+  await turnStopping(made, { agent: askedThenLong, turn: 1 })
+  assert.equal(askedThenLong.steers.length, 1, 'an earlier ask no longer suppresses the terminal-text nudge')
+  assert.equal(nudgeEvents(plugin).filter(ev => ev.sessionId === 'session-fixture-asked-then-long').length, 1)
 
-  // Earlier turn called ask_user_question, current turn did not -> must steer.
-  const askedEarlier = agent({
-    id: 'session-fixture-asked-earlier',
+  // The exact completion line is the only exemption, even after an earlier ask.
+  const askedThenDone = agent({
+    id: 'session-fixture-asked-then-done',
+    events: [
+      { type: 'turn/start', data: { turn: 1 } },
+      { type: 'tool/call', data: { turn: 1, step: 1, callId: 'c1', name: 'ask_user_question', arguments: '{}' } },
+      assistantText('已完成，无需决策。', 1, 2),
+    ],
+  })
+  await turnStopping(made, { agent: askedThenDone, turn: 1 })
+  assert.equal(askedThenDone.steers.length, 0, 'the exact completion line suppresses the nudge')
+
+  // Without any earlier ask, the same exact line is still exempt — whitespace
+  // and trailing punctuation normalize onto it, so no redundant confirmation.
+  const plainDone = agent({
+    id: 'session-fixture-plain-done',
+    events: [
+      { type: 'turn/start', data: { turn: 1 } },
+      assistantText('  已完成，无需决策！\n', 1, 1),
+    ],
+  })
+  await turnStopping(made, { agent: plainDone, turn: 1 })
+  assert.equal(plainDone.steers.length, 0, 'whitespace and trailing punctuation normalize to the completion line')
+
+  // The completion sentence buried in a longer summary is not a compliant terminal state.
+  const buried = agent({
+    id: 'session-fixture-buried-done',
+    events: [
+      { type: 'turn/start', data: { turn: 1 } },
+      assistantText('执行完成。已完成，无需决策。', 1, 1),
+    ],
+  })
+  await turnStopping(made, { agent: buried, turn: 1 })
+  assert.equal(buried.steers.length, 1)
+
+  // A prose list of options without a tool call is not a compliant terminal state.
+  const proseOptions = agent({
+    id: 'session-fixture-prose-options',
+    events: [
+      { type: 'turn/start', data: { turn: 1 } },
+      assistantText('可选：A 继续；B 暂停；C 结束。', 1, 1),
+    ],
+  })
+  await turnStopping(made, { agent: proseOptions, turn: 1 })
+  assert.equal(proseOptions.steers.length, 1)
+
+  // An ask in an earlier turn does not change the current turn's terminal verdict.
+  const earlierTurn = agent({
+    id: 'session-fixture-earlier-turn',
     events: [
       { type: 'turn/start', data: { turn: 1 } },
       { type: 'tool/call', data: { turn: 1, step: 1, callId: 'c1', name: 'ask_user_question', arguments: '{}' } },
       { type: 'turn/start', data: { turn: 2 } },
       { type: 'tool/call', data: { turn: 2, step: 1, callId: 'c2', name: 'read', arguments: '{}' } },
+      assistantText('第二回合结束。', 2, 2),
     ],
   })
-  await turnStopping(made, { agent: askedEarlier, turn: 2 })
-  assert.equal(askedEarlier.steers.length, 1)
-  assert.equal(nudgeEvents(plugin).length, 1)
+  await turnStopping(made, { agent: earlierTurn, turn: 2 })
+  assert.equal(earlierTurn.steers.length, 1)
 
-  // Even without a turn/start separator, a tool/call with a different data.turn does not count.
-  const mismatchedTurn = agent({
-    id: 'session-fixture-mismatch-turn',
-    events: [
-      { type: 'tool/call', data: { turn: 1, step: 1, callId: 'c1', name: 'ask_user_question', arguments: '{}' } },
-    ],
-  })
-  await turnStopping(made, { agent: mismatchedTurn, turn: 2 })
-  assert.equal(mismatchedTurn.steers.length, 1)
+  // A turn that ends without any assistant text is not a compliant terminal state.
+  const noAssistant = agent({ id: 'session-fixture-no-assistant', events: [{ type: 'turn/start', data: { turn: 1 } }] })
+  await turnStopping(made, { agent: noAssistant, turn: 1 })
+  assert.equal(noAssistant.steers.length, 1)
 
-  // Even a very distant ask_user_question in the same turn (e.g. 2,001 events back) is still detected and skips nudge.
-  const longEvents = [
-    { type: 'turn/start', data: { turn: 1 } },
-    { type: 'tool/call', data: { turn: 1, step: 1, callId: 'old', name: 'ask_user_question', arguments: '{}' } },
-  ]
-  for (let i = 0; i < 2_001; i += 1) longEvents.push({ type: 'assistant/message', data: { turn: 1, step: i + 2 } })
-  const farAsk = agent({ id: 'session-fixture-far-ask', events: longEvents })
-  await turnStopping(made, { agent: farAsk, turn: 1 })
-  assert.equal(farAsk.steers.length, 0, 'an ask_user_question 2,001 events back is still found and suppresses nudge')
-  assert.equal(nudgeEvents(plugin).filter(ev => ev.sessionId === 'session-fixture-far-ask').length, 0)
-
-  // Hitting the 20,000-event safety cap before reaching turn/start returns indeterminate (null): skip and warn, never false-nudge.
+  // Hitting the 20,000-event safety cap before turn/start or any assistant message
+  // returns indeterminate (null): skip and warn rather than guess a verdict.
   const hugeEvents = []
-  for (let i = 0; i < 20_001; i += 1) hugeEvents.push({ type: 'assistant/message', data: { turn: 1, step: i + 1 } })
+  for (let i = 0; i < 20_001; i += 1) hugeEvents.push({ type: 'step/start', data: { turn: 1, step: i + 1 } })
   const warnBeforeCap = made.calls.warnings.length
   const capped = agent({ id: 'session-fixture-safety-cap', events: hugeEvents })
   await turnStopping(made, { agent: capped, turn: 1 })
-  assert.equal(capped.steers.length, 0, 'hitting the 20,000 safety cap skips rather than falsely nudging')
+  assert.equal(capped.steers.length, 0, 'hitting the 20,000 safety cap skips rather than guessing')
   assert.equal(nudgeEvents(plugin).filter(ev => ev.sessionId === 'session-fixture-safety-cap').length, 0)
   assert.ok(made.calls.warnings.slice(warnBeforeCap).some(line => line.includes('decision scan unavailable')))
+
+  plugin.dispose()
+})
+
+test('incident regression: asks followed by more work and a long text ending get exactly one nudge', async () => {
+  const { made, plugin, agent } = setup()
+  const own = agent({
+    id: 'session-fixture-incident-shape',
+    events: [
+      { type: 'turn/start', data: { turn: 1 } },
+      { type: 'tool/call', data: { turn: 1, step: 1, callId: 'a1', name: 'ask_user_question', arguments: '{}' } },
+      assistantText('继续。', 1, 2),
+      { type: 'tool/call', data: { turn: 1, step: 3, callId: 'a2', name: 'ask_user_question', arguments: '{}' } },
+      assistantText('继续。', 1, 4),
+      { type: 'tool/call', data: { turn: 1, step: 5, callId: 'a3', name: 'ask_user_question', arguments: '{}' } },
+      assistantText('继续。', 1, 6),
+      { type: 'tool/call', data: { turn: 1, step: 7, callId: 'a4', name: 'ask_user_question', arguments: '{}' } },
+      assistantText('继续。', 1, 8),
+      { type: 'tool/call', data: { turn: 1, step: 9, callId: 'w1', name: 'bash', arguments: '{}' } },
+      assistantText('本会话结束，已转只读。以下是完整交代。', 1, 10),
+    ],
+  })
+  await turnStopping(made, { agent: own, turn: 1 })
+  assert.equal(own.steers.length, 1)
+  assert.equal(nudgeEvents(plugin).filter(ev => ev.sessionId === 'session-fixture-incident-shape').length, 1, 'only one attempt is recorded')
+
+  // A second stopping for the same turn never doubles the attempt.
+  await turnStopping(made, { agent: own, turn: 1 })
+  assert.equal(own.steers.length, 1)
+  assert.equal(nudgeEvents(plugin).filter(ev => ev.sessionId === 'session-fixture-incident-shape').length, 1)
 
   plugin.dispose()
 })
@@ -369,15 +441,20 @@ test('turn-stopping is defensive: throwing/missing steer, broken eventAt or unav
   plugin.dispose()
 })
 
-test('an unreadable surface or event gap is unknown, never "not asked"/"not injected" (P1-4)', async () => {
+test('an unreadable surface or event gap is unknown, never a guessed terminal verdict (P1-4)', async () => {
   const { made, plugin, agent } = setup()
 
-  // A hole in the scanned range could hold the ask: warn and skip, never nudge.
+  // A hole between the end of the turn and its only assistant message: the
+  // terminal verdict is unknown, so warn and skip rather than guess.
   const gap = agent({
     id: 'session-fixture-gap',
     events: [
-      { seq: 0, type: 'turn/start', data: { turn: 1 } },
-      { seq: 2, type: 'assistant/message', data: { turn: 1, step: 2 } },
+      {
+        seq: 0,
+        type: 'assistant/message',
+        data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '已完成，无需决策' }] } },
+      },
+      { seq: 2, type: 'tool/call', data: { turn: 1, step: 2, callId: 'c1', name: 'read', arguments: '{}' } },
     ],
   })
   const warnBeforeGap = made.calls.warnings.length
