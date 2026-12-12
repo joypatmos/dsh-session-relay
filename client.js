@@ -547,8 +547,10 @@ window.__ModuleLoader__.load({
      *
      * The host rebuilds a canonical URL from the tag, but the panel does not
      * trust that blindly: a compromised or older host must not be able to put
-     * `javascript:` or a foreign origin behind a button that looks like this
-     * plugin's release page. Anything else renders as text, with no link.
+     * `javascript:`, a foreign origin, credentials or another repository
+     * behind a button that looks like this plugin's release page. Only this
+     * repository's `/releases/tag/<tag>` URL on github.com is accepted;
+     * anything else renders as text, with no link.
      */
     function safeReleaseHref(value) {
       if (typeof value !== 'string' || value === '') return null
@@ -557,6 +559,8 @@ window.__ModuleLoader__.load({
         if (url.protocol !== 'https:') return null
         if (url.port !== '') return null
         if (url.hostname !== 'github.com' && url.hostname !== 'www.github.com') return null
+        if (url.username !== '' || url.password !== '') return null
+        if (!/^\/joypatmos\/dsh-session-relay\/releases\/tag\/[^/]+$/.test(url.pathname)) return null
         return url.href
       } catch {
         return null

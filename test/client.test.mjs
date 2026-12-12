@@ -636,7 +636,7 @@ function createBackend({ transport = 'browser' } = {}) {
       state.updateForces.push(options?.force === true)
       const reply = overrides => ({
         ok: true, current: VERSION, latest: '9.9.9', updateAvailable: true, tag: 'v9.9.9',
-        name: 'Demo release', url: 'https://github.com/example/dsh-session-relay/releases/tag/v9.9.9',
+        name: 'Demo release', url: 'https://github.com/joypatmos/dsh-session-relay/releases/tag/v9.9.9',
         publishedAt: new Date(NOW).toISOString(), checkedAt: NOW, ...overrides,
       })
       if (state.updateMode === 'slow') {
@@ -648,7 +648,7 @@ function createBackend({ transport = 'browser' } = {}) {
       if (state.updateMode === 'malicious') {
         return reply({ url: 'javascript:alert(1)', latest: '<img src=x onerror=alert(1)>', name: '<b>owned</b>' })
       }
-      if (state.updateMode === 'unknown-code') throw new HttpError(502, 'update_check_failed', 'classified: update_check_failed')
+      if (state.updateMode === 'unknown-code') throw new HttpError(502, 'update_check_weird', 'classified: update_check_weird')
       if (state.updateMode.startsWith('update_check_')) {
         throw new HttpError(502, state.updateMode, `classified: ${state.updateMode}`)
       }
@@ -1765,7 +1765,7 @@ describe('client.js: settings form and writes', () => {
       ['update_check_refused', /拒绝了检查请求/],
       ['update_check_bad_response', /无法识别的响应/],
       ['update_check_unavailable', /不支持联网检查/],
-      ['unknown-code', /检查失败：classified: update_check_failed/],
+      ['unknown-code', /检查失败：classified: update_check_weird/],
     ]
     for (const [mode, pattern] of cases) {
       const world = createWorld()
@@ -1787,24 +1787,35 @@ describe('client.js: settings form and writes', () => {
     click(button(tree, '检查更新'))
     for (let attempt = 0; attempt < 50 && gets(world, '/update-check').length === 0; attempt += 1) await immediate()
     tree = await world.settle()
+    const card = () => byClass(tree, 'sr-update-result')[0]
     assert.match(flatText(tree), /<img src=x onerror=alert\(1\)>/, 'the payload stays literal text')
-    assert.equal(findAll(tree, node => node.type === 'img').length, 0, 'no element is created from the payload')
-    assert.equal(findAll(tree, node => node.type === 'a').length, 0, 'a javascript: URL renders no link at all')
+    assert.equal(findAll(card(), node => node.type === 'img').length, 0, 'no element is created from the payload')
+    assert.equal(findAll(card(), node => node.type === 'a').length, 0, 'a javascript: URL renders no link at all')
 
-    // A foreign HTTPS origin is refused as well; only github.com is a release link.
+    // Only this repository's /releases/tag/<tag> on github.com may be a link.
+    // Each hostile shape is checked on the update card itself: no <a> at all.
     world.backend.state.updateMode = 'ok'
-    world.backend.state.updateReply = { url: 'https://evil.example/joypatmos/dsh-session-relay/releases/tag/v9.9.9' }
+    const hostile = [
+      'https://evil.example/joypatmos/dsh-session-relay/releases/tag/v9.9.9',
+      'https://github.com:444/joypatmos/dsh-session-relay/releases/tag/v9.9.9',
+      'https://github.com/someone/else/releases/tag/v9.9.9',
+      'https://evil.example@github.com/joypatmos/dsh-session-relay/releases/tag/v9.9.9',
+      'https://github.com/joypatmos/dsh-session-relay/issues/1',
+    ]
+    for (const [index, url] of hostile.entries()) {
+      world.backend.state.updateReply = { url }
+      click(button(tree, '再次检查'))
+      for (let attempt = 0; attempt < 50 && gets(world, '/update-check').length < index + 2; attempt += 1) await immediate()
+      tree = await world.settle()
+      assert.ok(card(), `${url}: the result card is rendered`)
+      assert.equal(findAll(card(), node => node.type === 'a').length, 0, `${url}: no link is rendered`)
+    }
+    // The canonical URL of this repository still links.
+    world.backend.state.updateReply = { url: 'https://github.com/joypatmos/dsh-session-relay/releases/tag/v9.9.9' }
     click(button(tree, '再次检查'))
-    for (let attempt = 0; attempt < 50 && gets(world, '/update-check').length < 2; attempt += 1) await immediate()
+    for (let attempt = 0; attempt < 50 && gets(world, '/update-check').length < hostile.length + 2; attempt += 1) await immediate()
     tree = await world.settle()
-    assert.equal(findAll(tree, node => node.type === 'a' && String(node.props.href ?? '').includes('evil.example')).length, 0, 'a foreign origin is not linked')
-
-    // A non-default port on the right host is refused too.
-    world.backend.state.updateReply = { url: 'https://github.com:444/joypatmos/dsh-session-relay/releases/tag/v9.9.9' }
-    click(button(tree, '再次检查'))
-    for (let attempt = 0; attempt < 50 && gets(world, '/update-check').length < 3; attempt += 1) await immediate()
-    tree = await world.settle()
-    assert.equal(findAll(tree, node => node.type === 'a' && String(node.props.href ?? '').includes(':444')).length, 0, 'a non-default port is not linked')
+    assert.equal(findAll(card(), node => node.type === 'a').length, 1, 'the canonical release URL is the one link')
     world.renderer.unmount()
     world.host.disposeAll()
   })

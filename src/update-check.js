@@ -168,24 +168,52 @@ export function createUpdateChecker({
   }
 
   /**
+   * Close a body we are not going to finish reading.
+   *
+   * The cancellation is never awaited: a stream that ignores `cancel()` must
+   * not hold the check (and its in-flight slot) open. Rejections are dropped
+   * on purpose — the body is already unusable.
+   *
+   * @param {{ cancel?: () => Promise<void> }|null|undefined} target a body or a reader
+   */
+  function cancelQuietly(target) {
+    if (target === null || target === undefined || typeof target.cancel !== 'function') return
+    try {
+      const pending = target.cancel()
+      if (pending !== null && pending !== undefined && typeof pending.catch === 'function') pending.catch(() => {})
+    } catch {
+      // The stream is already closed or locked; nothing to release.
+    }
+  }
+
+  /**
    * Read the release body without buffering more than MAX_BODY_BYTES.
    *
    * A stream body is cancelled as soon as one chunk pushes the UTF-8 total
    * over the limit, instead of waiting for `text()` to finish and checking
-   * afterwards (the 0.3.1 P1). The per-request deadline still bounds a read
-   * that stalls after the headers, and a response without a stream body (a
-   * custom fetch implementation) falls back to `text()` with the same byte
-   * check — bytes, not JavaScript string length.
+   * afterwards (the 0.3.1 P1). Every early exit closes the body: the declared
+   * size is checked before reading, and a read that loses the deadline race
+   * cancels its reader too. The per-request deadline bounds a read that
+   * stalls after the headers.
+   *
+   * A response without a stream body (a custom fetch implementation) has no
+   * chunk boundary to stop at, so it falls back to `text()` with the same
+   * byte cap. That path cannot be bounded below the implementation's own
+   * buffering; it is a compatibility fallback, not the normal path.
    *
    * @param {object} response the fetch Response
    * @param {Promise<never>} deadline rejects with the timeout error
    * @returns {Promise<string>} the decoded body
    */
   async function readBoundedBody(response, deadline) {
-    const declared = Number(headerOf(response, 'content-length'))
-    if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) throw oversizedError()
     const body = response?.body
-    if (body === null || body === undefined || typeof body.getReader !== 'function') {
+    const streamable = body !== null && body !== undefined && typeof body.getReader === 'function'
+    const declared = Number(headerOf(response, 'content-length'))
+    if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
+      cancelQuietly(body)
+      throw oversizedError()
+    }
+    if (!streamable) {
       const text = await Promise.race([response.text(), deadline])
       if (Buffer.byteLength(text, 'utf8') > MAX_BODY_BYTES) throw oversizedError()
       return text
@@ -200,12 +228,13 @@ export function createUpdateChecker({
         const chunk = step.value instanceof Uint8Array ? step.value : new Uint8Array(step.value)
         total += chunk.byteLength
         if (total > MAX_BODY_BYTES) {
-          await reader.cancel().catch(() => {})
+          cancelQuietly(reader)
           throw oversizedError()
         }
         chunks.push(chunk)
       }
     } catch (error) {
+      cancelQuietly(reader)
       if (error instanceof UpdateCheckError) throw error
       if (error?.name === 'AbortError' || error?.name === 'TimeoutError') throw timeoutError()
       throw error
