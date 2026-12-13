@@ -217,7 +217,7 @@ plugin_manager install_bundle <plugin-dir>
 `dsh-session-relay` is a different, unrelated plugin — do not install it. Ask the agent in DSH to run:
 
 ```
-plugin_manager install_bundle @joypatmos/dsh-session-relay@0.4.3
+plugin_manager install_bundle @joypatmos/dsh-session-relay@0.4.4
 ```
 
 Since 0.4.2 the npm name equals the `name` in this repository's `package.json`; before that, a local installation
@@ -763,7 +763,7 @@ Right now the old name resolves through the profile's `node_modules` while the s
    from the row the bundle inserts, it logs a name mismatch and skips the row, so hand-written thresholds, workspace
    rules and reviewers would not apply. If the row really is gone, restore the whole `config` from the step 1 backup.
 5. Make sure the profile's bundle list and dependencies hold `@joypatmos/dsh-session-relay` and no `dsh-session-relay`.
-6. Restart DSH and check: exactly one `session-relay` row; `/version` reports `0.4.3`; `/config` returns the same
+6. Restart DSH and check: exactly one `session-relay` row; `/version` reports `0.4.4`; `/config` returns the same
    thresholds, workspace rules and reviewers as before the migration.
 7. The statistics under `$DSH_HOME/session-relay/` are not affected.
 
