@@ -342,7 +342,7 @@ test('file mode: a cordis row config seeds the file fallback until the first sav
 test('native mode: the config editor receives a validated full config and commits volatile values', async () => {
   const home = tempHome('config-native')
   const refs = volatileRefs(defaultConfig())
-  const entry = { options: { id: 'session-relay', name: 'dsh-session-relay', config: {} } }
+  const entry = { options: { id: 'session-relay', name: '@joypatmos/dsh-session-relay', config: {} } }
   const editor = fakeEditor({ volatile: refs })
   const made = makeCtx({ entry, editor })
   const plugin = mount(made.ctx, refs.refs, { home, schemaAvailable: true })

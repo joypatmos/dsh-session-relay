@@ -194,7 +194,7 @@ plugin_manager install_bundle <plugin-dir>
 `dsh-session-relay` 是另一个不相关的插件，不要安装它。让 DSH 里的 agent 执行：
 
 ```
-plugin_manager install_bundle @joypatmos/dsh-session-relay@0.4.2
+plugin_manager install_bundle @joypatmos/dsh-session-relay@0.4.3
 ```
 
 从 0.4.2 起，npm 包名与仓库里的 `package.json` 一致；在此之前本地安装的包名是不带 scope 的
@@ -679,7 +679,7 @@ scoped 名还解析不到（`MODULE_NOT_FOUND`）；而 profile 里 name 不匹�
    `config` 原样保留。DSH 对覆盖行做名称断言，`name` 与 bundle 插入的行不一致时会记录 name mismatch 并跳过，
    手写的阈值、工作区规则、复核方都不会生效。如果该行确实不存在，从第 1 步的备份里把整段 config 恢复回来。
 5. 确认 profile 的 bundle 列表和依赖里只有 `@joypatmos/dsh-session-relay`，没有 `dsh-session-relay`。
-6. 重启 DSH，核对：`session-relay` 只有一行；`/version` 返回 `0.4.2`；`/config` 读回的阈值、工作区规则、复核方与
+6. 重启 DSH，核对：`session-relay` 只有一行；`/version` 返回 `0.4.3`；`/config` 读回的阈值、工作区规则、复核方与
    迁移前一致。
 7. 统计数据在 `$DSH_HOME/session-relay/` 下，不受影响。
 

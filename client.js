@@ -8,6 +8,10 @@
  *
  * Hand-written ModuleLoader bundle: no build step and no `@deepseek-ai/*`
  * import. React comes from the shell's module table (`require('react')`).
+ * The `id` handed to `window.__ModuleLoader__.load` must be exactly the npm
+ * package name of package.json: the shell addresses client bundles by that
+ * name, and a bundle that registers any other id is reported as
+ * `loaded without registering "<package name>"` and its UI never appears.
  * Data is read from the plugin's own same-origin routes under
  * `/api/dsh-session-relay`; aggregation happens on the host, the browser
  * only renders.
@@ -29,7 +33,7 @@
  *   errors.
  */
 window.__ModuleLoader__.load({
-  id: 'dsh-session-relay',
+  id: '@joypatmos/dsh-session-relay',
   factory(require) {
     'use strict'
     const module = { exports: {} }

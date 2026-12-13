@@ -43,9 +43,12 @@ const here = dirname(fileURLToPath(import.meta.url))
 const root = resolve(here, '..')
 const CLIENT_SOURCE = readFileSync(join(root, 'client.js'), 'utf8')
 const readJson = name => JSON.parse(readFileSync(join(root, 'locale', name), 'utf8'))
+/** The npm package name — the id the shell's ModuleLoader addresses this client bundle by. */
+const PACKAGE_NAME = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).name
 
 /** Loopback origin of the fake web server (the guard refuses writes elsewhere). */
 const ORIGIN = 'http://127.0.0.1:54216'
+/** The unscoped plugin name: what `/version` reports and the `data-plugin` of the stylesheet. Not the module id. */
 const PLUGIN_ID = 'dsh-session-relay'
 const NS = 'plugin.sessionRelay'
 const PANEL_ID = 'session-relay'
@@ -946,11 +949,26 @@ describe('client.js: module and slot registration', () => {
   const world = createWorld()
 
   it('loads through window.__ModuleLoader__ and only needs react from the module table', () => {
-    assert.equal(world.loaded.id, PLUGIN_ID)
+    assert.equal(world.loaded.id, PACKAGE_NAME)
     assert.equal(typeof world.exports.apply, 'function')
     assert.equal(typeof world.exports.name, 'string')
     assert.deepEqual([...world.exports.inject], ['slots', 'locale'])
     assert.doesNotMatch(CLIENT_SOURCE, /@deepseek-ai\/dsh-client/)
+  })
+
+  it('registers under exactly the package.json name — any other id is "loaded without registering" and the UI never appears', () => {
+    // Regression for 0.4.2: the npm name gained a scope but the bundle still
+    // registered the bare name. The shell (dsh-client-modules) keys factories
+    // by the id passed to load() and looks them up by the manifest package
+    // name, so the two must be the very same string.
+    assert.equal(PACKAGE_NAME, '@joypatmos/dsh-session-relay', 'the package name is the scoped one')
+    assert.equal(world.loaded.id, PACKAGE_NAME, 'the ModuleLoader id equals package.json name')
+    assert.notEqual(world.loaded.id, PLUGIN_ID, 'the bare plugin name is not the module id any more')
+    // The id the browser executes is the literal in the source: it must be the package name too, whatever its quotes.
+    const literal = /window\.__ModuleLoader__\.load\(\{\s*id:\s*(['"])([^'"]+)\1/.exec(CLIENT_SOURCE)
+    assert.ok(literal, 'client.js hands window.__ModuleLoader__.load a string-literal id')
+    assert.equal(literal[2], PACKAGE_NAME, 'the id literal in client.js equals package.json name')
+    assert.equal(typeof world.loaded.factory, 'function')
   })
 
   it('registers main (key session-relay) and sidebar.panellist (id session-relay)', () => {

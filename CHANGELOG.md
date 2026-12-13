@@ -12,6 +12,22 @@
 - 非 loopback 部署下的鉴权与显式放行。
 - 可配置的路由链。
 
+## [0.4.3] - 2026-12-13
+
+### 修复
+
+- **客户端 ModuleLoader 注册 id 对齐 scoped 包名**：`client.js` 中 `window.__ModuleLoader__.load({ id })` 由裸名 `dsh-session-relay` 改为 `@joypatmos/dsh-session-relay`（与 `package.json` 的 `name` 一致）。0.4.2 改为 scoped 包名后该 id 未同步更新，导致 DSH 0.2.2-rc.5 的 client-modules 报 `loaded without registering "@joypatmos/dsh-session-relay"`，Web GUI 左侧「会话接力」侧边栏入口与面板不出现（宿主侧接口与工具不受影响）。
+
+### 测试
+
+- `test/client.test.mjs` 新增回归测试，断言客户端通过 `window.__ModuleLoader__.load` 注册的 `id` 与源码字面量均严格等于 `package.json` 的 `name`（且不再等于裸名）。
+- `test/host-wiring.test.mjs` 与 `test/config.test.mjs` 中的宿主 loader fixture 的 `entry.options.name` 同步为 `@joypatmos/dsh-session-relay`，与真实 scoped profile 对齐。
+
+### 升级注意
+
+- npm 上已发布的 0.4.2 的 `client.js` 带有同一缺陷，建议直接升级到 0.4.3（`plugin_manager install_bundle @joypatmos/dsh-session-relay@0.4.3` 后重启 DSH）。
+- 仅从 0.4.2 升级无需改动 profile `cordis.patch.yml`；从 0.4.2 之前的裸名版本升级请按 README「从 0.4.2 之前的版本升级」步骤迁移并直接安装 0.4.3。
+
 ## [0.4.2] - 2026-12-13
 
 ### 变更

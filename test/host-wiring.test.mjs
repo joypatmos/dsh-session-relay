@@ -204,7 +204,7 @@ function nativeWorld(t, { reject } = {}) {
   const { home, workspace } = world('wiring-native')
   // The Loader's entry: its raw config is what the schema made the references from.
   const raw = () => demoConfig(workspace)
-  const entryObject = { options: { id: 'session-relay', name: 'dsh-session-relay', config: raw() } }
+  const entryObject = { options: { id: 'session-relay', name: '@joypatmos/dsh-session-relay', config: raw() } }
   const real = entry.Config !== undefined
   if (!real) t.diagnostic('real schemastery is not resolvable here: the native path runs on look-alike volatile references')
   const edits = []
@@ -439,7 +439,7 @@ test('on the real cordis the plugin waits for its services, mounts, takes its ro
     assert.deepEqual([...tools.keys()], TOOL_NAMES)
 
     // The Loader entry and the web server, then the route.
-    Object.getPrototypeOf(fiber).entry = { options: { id: 'session-relay', name: 'dsh-session-relay', config: raw } }
+    Object.getPrototypeOf(fiber).entry = { options: { id: 'session-relay', name: '@joypatmos/dsh-session-relay', config: raw } }
     ctx.provide('webServer', {
       getOrigin: () => ORIGIN,
       register: (route) => { const registered = { ...route, disposed: false }; routes.push(registered); return () => { registered.disposed = true } },
