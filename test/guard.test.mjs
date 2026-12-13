@@ -68,6 +68,10 @@ test('below the hard line nothing is injected or counted; at and above it exactl
     assert.equal(notice.source.kind, 'session-relay')
     assert.equal(notice.source.form, 'notice')
     assert.ok(textOf(notice).includes(RELAY_DUE_MARKER))
+    assert.ok(textOf(notice).includes('schedule_create(target=new_once'))
+    assert.ok(textOf(notice).includes('不得要求用户手动'))
+    assert.ok(textOf(notice).includes('选项里不得出现「手动新建/开启会话」'))
+    assert.ok(textOf(notice).includes('不得重复排程'))
 
     const events = relayEvents(plugin)
     assert.equal(events.length, 1)

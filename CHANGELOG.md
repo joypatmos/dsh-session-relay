@@ -5,6 +5,10 @@
 
 ## [Unreleased]
 
+### 变更
+
+- **接力一律自动开新会话**：决策规则新增第 4 条，`relay_due` 交接第 4/5 步改为强制用 `schedule_create(target=new_once)` 自动开启下一会话；禁止要求用户手动新建/开启会话，也不得把「手动开新会话」写进 `ask_user_question` 选项。
+
 ### Backlog
 
 - 复核方的真实额度 / 凭据探测（需要发起真实调用）。

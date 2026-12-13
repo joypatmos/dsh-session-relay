@@ -1,0 +1,69 @@
+# 会话接力政策（dsh-session-relay 工作区）
+
+> **适用**：cwd 命中本仓库（插件工作区规则 `dsh-session-relay`）的所有 lead 会话。
+> **性质**：`relay_due` 提醒指向本文；机制细节以 README 的「会话接力」章节与 `docs/DETAIL.md` 为准，
+> 本文只写本工作区的执行口径与用户常设授权（含 2026-12-14 指令）。
+
+## 1. 阈值
+
+| 线 | 值 | 动作 |
+|---|---|---|
+| 软线 | 180k tokens | 只提示，不强制 |
+| 硬线 | 220k tokens | 立即停止扩大工作，起草自足 handoff |
+| 紧急线 | 250k tokens | 本步只做交接 |
+
+- 不得用上下文压缩代替接力；交接发生在「步骤之间」。
+- 压力以 `relay_status` / usage 实测为准；无实测时按最近一次保守估计，并在 handoff 注明。
+
+## 2. 接力流程
+
+1. **handoff**：写到 `docs/relay/HANDOFF_<YYYYMMDD_HHMM>_<session8>.md`，自足（新会话只读 handoff 与被引用文件即可继续），
+   含冻结事实与 sha、测试与证据、唯一第一件事、授权边界、禁止事项。
+2. **复核**：交 k3.1-pro（`relay_reviewers(action=pick)` 选定，只读子代理）；回执末尾必须有 ```yaml 代码块
+   （`verdict: READY` / `p0: 0`），并给出被审 handoff 的完整 sha256。
+3. **审批记录**：`.approval.json` 绑定 handoff 的 sha256，含 `review_file` 与完整 `review_sha256`；缺一不可。
+4. **最多 3 轮复核**；3 轮仍 `P0>0` → `WAIT_USER`，不自动开新会话，列 2–4 个选项交用户裁决。
+5. **开启新会话**：approve + bootstrap 后，用 `schedule_create(target=new_once, +1min)` 自动开启；旧会话转只读。
+
+## 3. 新会话一律自动开启（用户 2026-12-14 指令）
+
+- **唯一常规方式**：`schedule_create(target=new_once)` 投递带 `[DSH-RELAY-BOOTSTRAP]` 的 bootstrap；
+  新会话首个 `agent/pre-step` 满足门禁时自动获得 `danger-full-access`（sandbox `danger-full-access` + approval `never`）。
+- **禁止**（常规路径）：要求用户手动新建/开启会话、手动切 Full access、手动粘贴 bootstrap；
+  也禁止把「手动开新会话」写成 `ask_user_question` 的选项。
+- **唯一例外**：门禁拒绝且无法自动修复，或插件未安装/未生效时，才允许只读报告并请用户在知情下决定重装/重启或手工授权；
+  这属故障恢复，不得作为常规接力路径或默认选项。
+- **自动开启失败**：先重试一次（新的 +1min 排程）；仍失败则本会话只读，报告失败原因与可执行的重试参数并停止。
+  这是工具故障，不属常规路径；不得因此改回让用户手动开。
+- **`WAIT_USER` 恢复**：用户答复后若本会话仍可用则继续；否则按同一机制自动开新会话，
+  bootstrap 里带上待决项与用户答复。
+
+## 4. 模型路由（lead）
+
+| 优先级 | 路由 | 思考档 |
+|---|---|---|
+| A（首选） | `ollama` / `deepseek-v4.1-flash:1017` | high |
+| B（待添加） | `ollama-b` / `deepseek-v4.1-flash:1017` | high |
+| C | `deepseek-account` / `deepseek-flash` | max |
+
+- 切换用 `relay_route`（只接受上表三组），并在 handoff / 台账登记实际路由与切换原因。
+- 不得用低档思考省成本。
+
+## 5. 分工（用户 2026-12-14 指令）
+
+- **lead**：拆解、指挥、验收、收口；不包办主力实现。
+- **执行**：智谱 glm-5.4（`智谱-glm-a` 优先，`智谱-glm-b` 备用），用 `subagent` 显式指定 provider / model。
+- **复核**：k3.1-pro（`kimi-a` / `kimi-b` / `kimi-c`，只读），复核代码、文档与接力包；
+  P0 未清不得封包或发布。
+- 复核结论以回执 yaml 为准；lead 不得替复核方放行。
+
+## 6. 发布门禁
+
+`git push`、`git tag`、GitHub Release、`npm publish`、修改 profile 安装或权限，每次单独请示用户；
+未经明确同意不得执行。
+
+## 7. 终止条件
+
+- **COMPLETE**：任务完成并记录证据；不接力。
+- **WAIT_USER**：需要用户裁决（范围、预算、放行、跨阶段取舍）；不接力，列 2–4 个选项问用户。
+- **BLOCKED**：外部硬阻塞；报告阻塞点与恢复条件。

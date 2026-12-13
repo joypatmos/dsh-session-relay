@@ -232,8 +232,8 @@ export function buildRelayDueMessage({ pressure, thresholds, policyPath, reviewe
     + '1) 停止新增写入/付费调用/新批次，把当前步骤收到安全点；\n'
     + draft
     + validate
-    + '4) approve + bootstrap，用 schedule_create(target=new_once, +1min) 开启下一会话；\n'
-    + '5) 交接完成后，若还需要用户决定下一步（例如立即开新会话 / 先审阅 handoff / 暂停），必须调用 ask_user_question 给出 2–4 个选项；只有用户已明确停止时才直接转只读并报告 RELAY-APPROVED（旧会话只读，不再续写）。\n'
+    + '4) approve + bootstrap，用 schedule_create(target=new_once, +1min) 自动开启下一会话（不得要求用户手动新建/开启会话）；\n'
+    + '5) 交接完成后，若还需要用户决定下一步（例如先审阅 handoff / 暂停 / 调整范围），必须调用 ask_user_question 给出 2–4 个选项；选项里不得出现「手动新建/开启会话」；已经自动排程后不得重复排程，排程失败时选项只写「重试自动开新会话」或「暂停」；只有用户已明确停止时才直接转只读并报告 RELAY-APPROVED（旧会话只读，不再续写）。\n'
     + '复核回执末尾必须有 ```yaml 代码块（verdict: READY / p0: 0），审批记录必须带 review_file 与完整 review_sha256；'
     + '否则下一会话不会自动提权（bootstrap 审批门禁会拒绝并说明原因）。\n'
     + '复核方（当前生效链，按策略排序；「目录可见」仅表示模型目录已登记，未验证额度/凭据）：\n'
@@ -296,7 +296,8 @@ export function buildDecisionRuleMessage({ turn, id } = {}) {
   const text = `${DECISION_MARKER} 工作区决策约束（命中本工作区的所有会话强制生效）：\n`
     + '1) 凡需要用户拍板的事项（方案取舍、范围/预算/权限、发布/删除/覆盖等不可逆动作、是否继续），必须调用 ask_user_question 给出 2–4 个明确、互斥、可执行的选项，标明推荐项与后果；不得把选项写在正文里然后结束回合。\n'
     + '2) 除用户已明确下达停止/结束指令外，不得停在「只输出文本」的状态：要么用 ask_user_question 把下一步交给用户，要么在回合末明确声明「已完成，无需决策」。\n'
-    + '3) 一次只问一个决策点；自己能判断的不要问。'
+    + '3) 一次只问一个决策点；自己能判断的不要问。\n'
+    + '4) 接力/续作一律自动开新会话：用 schedule_create(target=new_once) 投递 bootstrap 自动开启；不得要求用户手动新建/开启会话，也不得把「手动开新会话」列为 ask_user_question 选项；自动开启失败先重试一次，仍失败才报告并给出可执行的重试参数。'
     + `\n${formatMeta({ kind: 'decision_rule', turn })}`
   return {
     id: id ?? randomUUID(),

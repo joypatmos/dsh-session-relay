@@ -97,6 +97,26 @@ test('injects one decision rule per turn, skips later steps in the same turn, an
   plugin.dispose()
 })
 
+test('decision rule requires automatic new session creation and forbids manual-session options', async () => {
+  const { made, plugin, agent } = setup()
+  const result = await preStep(made, { agent: agent({ id: 'session-fixture-auto-new' }), turn: 1, step: 1 })
+  const rules = decisionNotices(result)
+  assert.equal(rules.length, 1)
+  const text = textOf(rules[0])
+  assert.ok(text.includes('schedule_create(target=new_once'))
+  assert.ok(text.includes('不得要求用户手动'))
+  assert.ok(text.includes('不得把「手动开新会话」列为'))
+  assert.ok(text.includes('自动开启失败先重试一次'))
+
+  const direct = textOf(buildDecisionRuleMessage({ turn: 1 }))
+  assert.ok(direct.includes('schedule_create(target=new_once'))
+  assert.ok(direct.includes('不得要求用户手动'))
+  assert.ok(direct.includes('不得把「手动开新会话」列为'))
+  assert.ok(direct.includes('自动开启失败先重试一次'))
+
+  plugin.dispose()
+})
+
 test('mid-turn mount (first seen with step > 1) injects once for that turn and skips following steps', async () => {
   const { made, plugin, agent } = setup()
   const own = agent({ id: 'session-fixture-midturn' })
