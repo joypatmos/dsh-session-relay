@@ -13,10 +13,8 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 
-import { ROOT, SESSION_ID_ALLOWLIST, filesEntryMatches, machineHomePattern, scanRepository, scanText } from '../scripts/check.mjs'
+import { PACKAGE_NAME, PATCH_NAME_ROW, REPOSITORY_OWNER, REPO_NAME, ROOT, ROW_ID, SESSION_ID_ALLOWLIST, filesEntryMatches, machineHomePattern, scanRepository, scanText } from '../scripts/check.mjs'
 
-const NAME = 'dsh-session-relay'
-const ROW_ID = 'session-relay'
 const read = file => readFileSync(join(ROOT, file), 'utf8')
 const json = file => JSON.parse(read(file))
 const srcModules = () => readdirSync(join(ROOT, 'src')).filter(name => name.endsWith('.js')).map(name => `src/${name}`)
@@ -24,16 +22,20 @@ const rulesOf = (text, options) => scanText(text, options).map(hit => hit.rule)
 
 test('package.json declares the plugin DSH and npm expect', () => {
   const pkg = json('package.json')
-  assert.equal(pkg.name, NAME)
+  assert.equal(pkg.name, PACKAGE_NAME)
+  assert.match(pkg.name, /^@[a-z0-9-]+\/dsh-session-relay$/, 'the scoped form of the repository name')
   assert.match(pkg.version, /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/, 'a semantic version')
   assert.equal(pkg.version, newestRelease(), 'the version is the newest release of CHANGELOG.md')
   assert.equal(pkg.private, false)
+  assert.deepEqual(pkg.publishConfig, { access: 'public' }, 'a scoped package is published as public')
   assert.equal(pkg.type, 'module')
   assert.deepEqual(Object.keys(pkg.exports), ['.', './client', './locale/*.json', './icon'])
   assert.deepEqual(Object.values(pkg.exports), ['./index.js', './client.js', './locale/*.json', './icon.svg'])
   assert.equal(pkg.dsh.bundle.patch, './cordis.patch.yml')
   assert.equal(pkg.dsh.client.platform, 'web')
-  assert.match(pkg.repository.url, /^(?:git\+)?https:\/\/github\.com\/[^/\s]+\/dsh-session-relay(?:\.git)?$/)
+  assert.match(pkg.repository.url, new RegExp(`^(?:git\\+)?https://github\\.com/${REPOSITORY_OWNER}/${REPO_NAME}(?:\\.git)?$`), 'the repository keeps its unscoped name on the joypatmos account')
+  assert.equal(pkg.homepage, `https://github.com/${REPOSITORY_OWNER}/${REPO_NAME}#readme`)
+  assert.equal(pkg.bugs.url, `https://github.com/${REPOSITORY_OWNER}/${REPO_NAME}/issues`)
 })
 
 test('every export target, the bundle patch and the locale files exist', () => {
@@ -61,12 +63,16 @@ test('files ships the runtime files and nothing that may hold real session ids',
   assert.equal(filesEntryMatches('docs/DETAIL.md', 'docs/PLAN.md'), false)
 })
 
-test('cordis.patch.yml inserts exactly one row: id session-relay, name dsh-session-relay', () => {
+test('cordis.patch.yml inserts exactly one row: id session-relay, name @joypatmos/dsh-session-relay (quoted)', () => {
   const rows = read('cordis.patch.yml').split(/\r?\n/).map(line => line.replace(/(^|\s)#.*$/, '').trim()).filter(line => line !== '')
   assert.equal(rows[0], '- insert:', 'a bundle patch only inserts rows')
   assert.deepEqual(rows.filter(row => /(^|\s)id:/.test(row)), [`- id: ${ROW_ID}`])
-  assert.deepEqual(rows.filter(row => /(^|\s)name:/.test(row)), [`name: ${NAME}`])
-  assert.equal(rows.indexOf(`name: ${NAME}`), rows.indexOf(`- id: ${ROW_ID}`) + 1, 'the name belongs to the row')
+  // YAML has no plain scalar starting with @: the name is a double-quoted string, and no row starts a new list item after the id.
+  assert.deepEqual(rows.filter(row => /(^|\s)name:/.test(row)), [PATCH_NAME_ROW])
+  assert.equal(PATCH_NAME_ROW, `name: ${JSON.stringify(PACKAGE_NAME)}`)
+  assert.equal(rows.indexOf(PATCH_NAME_ROW), rows.indexOf(`- id: ${ROW_ID}`) + 1, 'the name belongs to the row')
+  assert.deepEqual(rows.filter(row => row.startsWith('- ')), ['- insert:', `- id: ${ROW_ID}`], 'the name is a key of the row, not a list item of its own')
+  assert.deepEqual(read('cordis.patch.yml').match(/"@joypatmos\/dsh-session-relay"/g)?.length, 1, 'the package name is quoted exactly once in the patch')
 })
 
 test('locale meta is complete in zh and en, and the detail page is shipped', () => {
@@ -197,7 +203,9 @@ test('npm pack --dry-run ships the runtime files and nothing private', (t) => {
     return
   }
   const { manifest, paths } = pack
-  assert.equal(manifest.name, NAME)
+  assert.equal(manifest.name, PACKAGE_NAME)
+  assert.equal(manifest.filename, `joypatmos-dsh-session-relay-${json('package.json').version}.tgz`, 'npm derives the tarball name from the scoped name and the current version')
+  assert.equal(manifest.id, `${PACKAGE_NAME}@${json('package.json').version}`)
   assert.equal(manifest.version, json('package.json').version)
   const required = [
     'package.json', 'index.js', 'client.js', ...srcModules(), 'cordis.patch.yml', 'locale/zh.json', 'locale/en.json', 'icon.svg',

@@ -26,9 +26,23 @@ import { fileURLToPath } from 'node:url'
 export const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 
 const NODE = process.execPath
-/** Package name, and the row id its bundle inserts into the profile. */
-export const NAME = 'dsh-session-relay'
+/**
+ * The npm package name, as `package.json` and the bundle patch's `name:` row
+ * carry it. It is scoped: the bare name belongs to another plugin.
+ */
+export const PACKAGE_NAME = '@joypatmos/dsh-session-relay'
+/** The GitHub account the repository lives on. */
+export const REPOSITORY_OWNER = 'joypatmos'
+/** The repository name on GitHub — the package name without its scope. */
+export const REPO_NAME = 'dsh-session-relay'
+/** The row id its bundle inserts into the profile. */
 export const ROW_ID = 'session-relay'
+/**
+ * The `name:` row of the bundle patch. YAML has no plain scalar that starts
+ * with `@`, so the package name is written as a double-quoted string there.
+ */
+export const PATCH_NAME_ROW = `name: ${JSON.stringify(PACKAGE_NAME)}`
+const SCOPED_PACKAGE_NAME = /^@[a-z0-9][a-z0-9-]*\/[a-z0-9][a-z0-9-]*$/
 /** The only files a real session id may appear in. They are never part of the package. */
 export const SESSION_ID_ALLOWLIST = ['test/fixtures/', 'docs/PLAN.md']
 /** Subpaths the package exports, and what each one must map to. */
@@ -168,13 +182,17 @@ export function packagingProblems(root = ROOT) {
   const covered = file => files.some(entry => filesEntryMatches(entry, file))
 
   // package.json: identity and publication
-  need(pkg.name === NAME, `package.json: name is ${show(pkg.name)}, expected ${show(NAME)}`)
+  need(pkg.name === PACKAGE_NAME, `package.json: name is ${show(pkg.name)}, expected ${show(PACKAGE_NAME)}`)
+  need(SCOPED_PACKAGE_NAME.test(pkg.name ?? '') && pkg.name.endsWith(`/${REPO_NAME}`), `package.json: name ${show(pkg.name)} must be the scoped form of the ${REPO_NAME} repository name`)
   need(SEMVER.test(pkg.version ?? ''), `package.json: version ${show(pkg.version)} is not a semantic version`)
   const release = isFile('CHANGELOG.md') ? newestRelease(read('CHANGELOG.md')) : null
   need(pkg.version === release, `package.json: version ${show(pkg.version)}, but the newest release heading of CHANGELOG.md is ${show(release)}`)
   need(pkg.private === false, 'package.json: private must be false — the package is published')
+  need(pkg.publishConfig?.access === 'public', 'package.json: publishConfig.access must be "public" — a scoped package is private on npm unless it is published as public')
   need(pkg.type === 'module', `package.json: type is ${show(pkg.type)}, expected "module"`)
-  need(typeof repository === 'string' && new RegExp(`^(?:git\\+)?https://[^/\\s]+/[^/\\s]+/${NAME}(?:\\.git)?$`).test(repository), `package.json: repository.url must be the https URL of the ${NAME} repository`)
+  need(typeof repository === 'string' && new RegExp(`^(?:git\\+)?https://[^/\\s]+/[^/\\s]+/${REPO_NAME}(?:\\.git)?$`).test(repository), `package.json: repository.url must be the https URL of the ${REPO_NAME} repository`)
+  const pkgBugs = isObject(pkg.bugs) ? pkg.bugs.url : pkg.bugs
+  need(pkgBugs === `https://github.com/${REPOSITORY_OWNER}/${REPO_NAME}/issues` && pkg.homepage === `https://github.com/${REPOSITORY_OWNER}/${REPO_NAME}#readme`, `package.json: homepage and bugs must stay on the ${REPOSITORY_OWNER}/${REPO_NAME} repository`)
 
   // package.json: exports, files, DSH manifest
   need(isObject(pkg.exports), 'package.json: exports must be an object')
@@ -202,7 +220,11 @@ export function packagingProblems(root = ROOT) {
     need(idRows.length === 1 && idRow.text === `id: ${ROW_ID}`, `cordis.patch.yml: expected exactly one row "id: ${ROW_ID}", found ${idRows.map(row => `${show(row.text)} (line ${row.number})`).join(', ') || 'none'}`)
     if (idRow) {
       const nameRow = rows[rows.indexOf(idRow) + 1]
-      need(nameRow?.text === `name: ${NAME}` && nameRow.keyIndent === idRow.keyIndent, `cordis.patch.yml: "id: ${ROW_ID}" (line ${idRow.number}) must be followed by "name: ${NAME}" at the same indentation`)
+      const needName = `cordis.patch.yml: "id: ${ROW_ID}" (line ${idRow.number}) must be followed by the quoted row "${PATCH_NAME_ROW}" at the same indentation — a YAML plain scalar cannot start with @`
+      need(nameRow?.text === PATCH_NAME_ROW && nameRow.keyIndent === idRow.keyIndent, needName)
+      // The exact text above already rejects a bullet and an unquoted value; read it as YAML too.
+      const rawNameRow = read('cordis.patch.yml').split(/\r?\n/)[nameRow ? nameRow.number - 1 : idRow.number]?.replace(/(^|\s)#.*$/, '').trim()
+      need(rawNameRow === PATCH_NAME_ROW, `cordis.patch.yml: line ${nameRow?.number} must be exactly "${PATCH_NAME_ROW}" (is ${show(rawNameRow)})`)
       const parent = rows.filter(row => row.number < idRow.number && row.keyIndent < idRow.keyIndent).pop()
       need(parent?.text === 'insert:', `cordis.patch.yml: the row "id: ${ROW_ID}" must sit under "insert:" (line ${idRow.number})`)
     }

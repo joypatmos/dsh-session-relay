@@ -12,6 +12,26 @@
 - 非 loopback 部署下的鉴权与显式放行。
 - 可配置的路由链。
 
+## [0.4.2] - 2026-12-13
+
+### 变更
+
+- **npm 包名改为带 scope**：`dsh-session-relay` → `@joypatmos/dsh-session-relay`，并以 public 发布（`publishConfig.access`）。裸名 `dsh-session-relay` 在 npm 上属于另一个不相关的插件，本账号无法发布。仓库地址、HTTP 前缀 `/api/dsh-session-relay`、数据目录 `$DSH_HOME/session-relay/`、插件行 id `session-relay`、`/version` 返回的 `name` 均不变。
+- **`cordis.patch.yml`**：插入行的 `name:` 改为带双引号的 `"@joypatmos/dsh-session-relay"`（YAML 裸标量不能以 `@` 开头）。
+- **README**：新增 npm 安装方式（`plugin_manager install_bundle @joypatmos/dsh-session-relay@0.4.2`）与升级迁移步骤（含覆盖行 `name:` 必须显式修改）。
+- **检查与测试**：`npm run check` 的包名、仓库名、行 id 拆成不同常量，新增 scoped 形式、`publishConfig` 与 patch 引号行断言；`packaging.test.mjs` 的 tarball 文件名断言绑定当前 `package.json` 版本。
+
+### 行为边界
+
+- 0.4.2 是打包/命名发布：运行时代码（守卫、bootstrap 提权、路由故障转移、决策交互约束、面板、HTTP 接口）与 0.4.1 相同，只有 `index.js` 导出的 `version` 变为 `0.4.2`。
+
+### 升级注意
+
+- 已安装旧包（裸名 `dsh-session-relay`）的 profile 必须迁移：先 `plugin_manager remove_bundle dsh-session-relay`，再安装新包；`remove_bundle` 不会删除 profile `cordis.patch.yml` 里已有的 `- id: session-relay` 覆盖行，必须把该行的 `name:` 显式改为 `"@joypatmos/dsh-session-relay"` 并保留 `config`，否则 DSH 会因 name mismatch 跳过整段覆盖配置。
+- 迁移完成前不要重启或触发重组：此时 bundle 要解析 scoped 名，profile 的 `node_modules` 里还没有，会 `MODULE_NOT_FOUND`。
+- 回滚：恢复 profile 的 patch / manifest / lock 文件后必须重装依赖以重建旧的 `node_modules` 链接，只恢复文件不够。
+- 详细步骤见 README「从 0.4.2 之前的版本升级」。
+
 ## [0.4.1] - 2026-12-12
 
 ### 修复

@@ -21,4 +21,4 @@
 # See README.md and docs/DETAIL.md for the full field list.
 - insert:
     - id: session-relay
-      name: dsh-session-relay
+      name: "@joypatmos/dsh-session-relay"

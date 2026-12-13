@@ -31,6 +31,7 @@
 - [从 0.3.2 升级](#从-032-升级)
 - [从 0.3.1 升级](#从-031-升级)
 - [从 0.3.0 升级](#从-030-升级)
+- [从 0.4.2 之前的版本升级](#从-042-之前的版本升级包名改为带-scope)
 - [从 0.1.0 迁移](#从-010-迁移)
 - [开发](#开发)
 - [许可](#许可)
@@ -188,6 +189,16 @@ plugin_manager install_bundle <plugin-dir>
 ```
 
 **方式 B：从界面安装。** 打开 **Plugins** > **Add plugin**，选择本仓库目录。
+
+**方式 C：从 npm 安装。** 发布到 npm 的包名是 `@joypatmos/dsh-session-relay`（带 scope）。裸名
+`dsh-session-relay` 是另一个不相关的插件，不要安装它。让 DSH 里的 agent 执行：
+
+```
+plugin_manager install_bundle @joypatmos/dsh-session-relay@0.4.2
+```
+
+从 0.4.2 起，npm 包名与仓库里的 `package.json` 一致；在此之前本地安装的包名是不带 scope 的
+`dsh-session-relay`。两者是同一个插件行（id `session-relay`），升级步骤见[从 0.4.2 之前的版本升级](#从-042-之前的版本升级包名改为带-scope)。
 
 安装结果里的 `application` 字段决定是否已生效：`applied` 表示已生效；`restart-required` 表示需要重启 DSH。
 新安装有可能通过热加载直接生效（以上述结果为准）；**替换已安装的同名包（升级）需要重启 DSH** 才会加载新代码。
@@ -650,6 +661,30 @@ sha256 只覆盖前 512 KB（超出时标为「部分哈希」）。同目录的
   0.3.1 起 `workspaces` 默认为空。升级后若之前依赖默认规则，请在「设置 → 工作区规则」里添加一条路径前缀或
   项目标记规则并保存；已经保存过显式规则的配置不受影响。
 - **新增「检查更新」**：设置页底部的只读按钮；联网口径见[安全与隐私](#安全与隐私)。
+
+## 从 0.4.2 之前的版本升级（包名改为带 scope）
+
+0.4.2 把 npm 包名从 `dsh-session-relay` 改成 `@joypatmos/dsh-session-relay`，因为裸名在 npm 上属于另一个插件。
+仓库地址、HTTP 前缀 `/api/dsh-session-relay`、数据目录 `$DSH_HOME/session-relay/` 和插件行 id `session-relay`
+都不变，`/version` 接口返回的 `name` 也仍是 `dsh-session-relay`；变的只有包名。
+
+**开始之前**：迁移完成前不要重启 DSH，也不要触发 profile 重组。旧名目前能从 profile 的 `node_modules` 解析到，
+scoped 名还解析不到（`MODULE_NOT_FOUND`）；而 profile 里 name 不匹配的覆盖行会被整段跳过。
+
+1. 备份 profile 的 `cordis.patch.yml`、`package.json`、`pnpm-lock.yaml`（复制成带时间戳的副本）。
+2. 移除旧包：`plugin_manager remove_bundle dsh-session-relay`。它**不会删除** profile `cordis.patch.yml` 里已有的
+   `- id: session-relay` / `name: dsh-session-relay` / `config: …` 覆盖行，这一行通常会留在原地。
+3. 按[安装](#安装)装上新包（方式 A/B 用本仓库目录，方式 C 用 npm 包名）。
+4. **显式修改那条覆盖行**：保留 `id: session-relay`，把 `name:` 改成带双引号的 `"@joypatmos/dsh-session-relay"`，
+   `config` 原样保留。DSH 对覆盖行做名称断言，`name` 与 bundle 插入的行不一致时会记录 name mismatch 并跳过，
+   手写的阈值、工作区规则、复核方都不会生效。如果该行确实不存在，从第 1 步的备份里把整段 config 恢复回来。
+5. 确认 profile 的 bundle 列表和依赖里只有 `@joypatmos/dsh-session-relay`，没有 `dsh-session-relay`。
+6. 重启 DSH，核对：`session-relay` 只有一行；`/version` 返回 `0.4.2`；`/config` 读回的阈值、工作区规则、复核方与
+   迁移前一致。
+7. 统计数据在 `$DSH_HOME/session-relay/` 下，不受影响。
+
+**回滚**：把第 1 步备份的 patch / manifest / lock 放回后，**必须重新安装依赖**以重建旧的 `node_modules` 链接，
+只恢复文件不够；然后重启 DSH。
 
 ## 从 0.1.0 迁移
 

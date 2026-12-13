@@ -34,6 +34,7 @@ configurable, with a sidebar panel that keeps the statistics and ledgers.
 - [Upgrading from 0.3.2](#upgrading-from-032)
 - [Upgrading from 0.3.1](#upgrading-from-031)
 - [Upgrading from 0.3.0](#upgrading-from-030)
+- [Upgrading from before 0.4.2 (the package name gains a scope)](#upgrading-from-before-042-the-package-name-gains-a-scope)
 - [Migrating from 0.1.0](#migrating-from-010)
 - [Development](#development)
 - [License](#license)
@@ -210,6 +211,17 @@ plugin_manager install_bundle <plugin-dir>
 ```
 
 **Option B: from the UI.** Open **Plugins** > **Add plugin** and pick the directory of this checkout.
+
+**Option C: from npm.** The package is published under the scoped name `@joypatmos/dsh-session-relay`. The bare name
+`dsh-session-relay` is a different, unrelated plugin — do not install it. Ask the agent in DSH to run:
+
+```
+plugin_manager install_bundle @joypatmos/dsh-session-relay@0.4.2
+```
+
+Since 0.4.2 the npm name equals the `name` in this repository's `package.json`; before that, a local installation
+carried the unscoped name `dsh-session-relay`. Both are the same plugin row (id `session-relay`); to switch, see
+[Upgrading from before 0.4.2](#upgrading-from-before-042-the-package-name-gains-a-scope).
 
 The `application` field of the installation result tells you whether the change is live: `applied` means it is;
 `restart-required` means DSH has to be restarted. A new installation may become live through hot reloading (go by that
@@ -728,6 +740,34 @@ a file-system browser, multi-user / remote authentication, self-update.
   add a path-prefix or project-marker rule under Settings → Workspace rules and save if you relied on the default.
   Configurations that already saved explicit rules are unaffected.
 - **New "Check for updates"**: a read-only button at the bottom of the Settings tab; see [Security and privacy](#security-and-privacy).
+
+## Upgrading from before 0.4.2 (the package name gains a scope)
+
+0.4.2 renames the npm package from `dsh-session-relay` to `@joypatmos/dsh-session-relay`, because the bare name belongs
+to another plugin on npm. The repository URL, the HTTP prefix `/api/dsh-session-relay`, the data directory
+`$DSH_HOME/session-relay/` and the plugin row id `session-relay` stay the same, and the `name` reported by `/version`
+is still `dsh-session-relay`; only the package name changes.
+
+**Before you start**: do not restart DSH or trigger a recomposition of the profile until the migration is complete.
+Right now the old name resolves through the profile's `node_modules` while the scoped name does not
+(`MODULE_NOT_FOUND`), and an override row whose name does not match is skipped as a whole.
+
+1. Back up the profile's `cordis.patch.yml`, `package.json` and `pnpm-lock.yaml` (copies with a timestamp).
+2. Remove the old package: `plugin_manager remove_bundle dsh-session-relay`. This does **not** delete an existing
+   `- id: session-relay` / `name: dsh-session-relay` / `config: …` override row in the profile's `cordis.patch.yml`;
+   that row usually stays where it is.
+3. [Install](#install) the new package (options A/B from this checkout, option C from npm).
+4. **Edit that override row explicitly**: keep `id: session-relay`, change `name:` to the double-quoted
+   `"@joypatmos/dsh-session-relay"`, and leave `config` as it is. DSH asserts the name of an override row; when it differs
+   from the row the bundle inserts, it logs a name mismatch and skips the row, so hand-written thresholds, workspace
+   rules and reviewers would not apply. If the row really is gone, restore the whole `config` from the step 1 backup.
+5. Make sure the profile's bundle list and dependencies hold `@joypatmos/dsh-session-relay` and no `dsh-session-relay`.
+6. Restart DSH and check: exactly one `session-relay` row; `/version` reports `0.4.2`; `/config` returns the same
+   thresholds, workspace rules and reviewers as before the migration.
+7. The statistics under `$DSH_HOME/session-relay/` are not affected.
+
+**Rollback**: after putting the backed-up patch / manifest / lock files back, you **must reinstall the dependencies**
+so the old `node_modules` link is rebuilt — restoring the files alone is not enough; then restart DSH.
 
 ## Migrating from 0.1.0
 
