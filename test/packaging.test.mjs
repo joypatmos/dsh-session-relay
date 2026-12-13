@@ -239,9 +239,54 @@ function packManifest() {
   if (run.error?.code === 'ENOENT') return { skipped: `npm pack is not available here (${run.error.message})` }
   assert.equal(run.status, 0, `npm pack --dry-run exited with ${run.status}\n${run.stderr}`)
   const parsed = JSON.parse(run.stdout.slice(run.stdout.search(/^[{[]/m)))
-  const manifest = Array.isArray(parsed) ? parsed[0] : parsed
+  const manifest = selectPackManifest(parsed)
   return { manifest, paths: manifest.files.map(file => (typeof file === 'string' ? file : file.path)) }
 }
+
+/**
+ * The one manifest in the JSON of `npm pack --dry-run --json`. npm 10 and 11
+ * print an array of manifests; npm 12 prints an object keyed by package name.
+ * Anything else — empty, several packages, a manifest without a file list — is
+ * a failure with a message that names the shape, never a silent guess.
+ */
+export function selectPackManifest(parsed) {
+  if (Array.isArray(parsed)) {
+    if (parsed.length !== 1) throw new Error(`npm pack --dry-run printed ${parsed.length} manifests (array form), expected exactly 1`)
+    return requireManifest(parsed[0], 'the array element')
+  }
+  if (typeof parsed === 'object' && parsed !== null) {
+    const keys = Object.keys(parsed)
+    if (keys.length !== 1) throw new Error(`npm pack --dry-run printed an object with ${keys.length} keys (${keys.join(', ') || 'none'}), expected exactly 1 (npm 12 form)`)
+    return requireManifest(parsed[keys[0]], `the value of key ${keys[0]}`)
+  }
+  throw new Error(`npm pack --dry-run printed ${parsed === null ? 'null' : typeof parsed}, expected an array or an object`)
+}
+
+function requireManifest(value, where) {
+  if (typeof value !== 'object' || value === null || !Array.isArray(value.files)) {
+    throw new Error(`npm pack --dry-run: ${where} is not a manifest with a files array`)
+  }
+  return value
+}
+
+test('selectPackManifest reads the array of npm 10/11 and the name-keyed object of npm 12, and refuses every other shape', () => {
+  const manifest = { name: '@joypatmos/dsh-session-relay', files: [{ path: 'index.js' }, 'README.md'] }
+  assert.equal(selectPackManifest([manifest]), manifest, 'npm 10 and 11 print [manifest]')
+  assert.equal(selectPackManifest({ '@joypatmos/dsh-session-relay': manifest }), manifest, 'npm 12 prints { "<name>": manifest }')
+  for (const [shape, expected] of [
+    ['an empty array', /printed 0 manifests \(array form\)/],
+    ['two manifests', /printed 2 manifests \(array form\)/],
+    ['an empty object', /object with 0 keys \(none\)/],
+    ['an object with two keys', /object with 2 keys \(a, b\)/],
+    ['null', /printed null/],
+    ['a string', /printed string/],
+    ['a manifest without files', /is not a manifest with a files array/],
+    ['an array element without files', /is not a manifest with a files array/],
+  ]) {
+    const parsed = { 'an empty array': [], 'two manifests': [manifest, manifest], 'an empty object': {}, 'an object with two keys': { a: manifest, b: manifest }, null: null, 'a string': 'x', 'a manifest without files': { p: { name: 'p' } }, 'an array element without files': [{ name: 'p' }] }[shape]
+    assert.throws(() => selectPackManifest(parsed), expected, shape)
+  }
+})
 
 /** The newest release heading of the changelog — `## [0.2.0] - 2026-12-10`; `Unreleased` does not count. */
 function newestRelease() {
