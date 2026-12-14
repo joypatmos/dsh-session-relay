@@ -5,6 +5,15 @@
 
 ## [Unreleased]
 
+### Backlog
+
+- 复核方的真实额度 / 凭据探测（需要发起真实调用）。
+- `round-robin` 复核方策略。
+- 非 loopback 部署下的鉴权与显式放行。
+- 可配置的路由链。
+
+## [0.4.5] - 2026-12-14
+
 ### 修复
 
 - **路由故障转移通知不再抑制 `relay_due` 接力提醒**：`src/protocol.js` 的 `alreadyInjected()` 过去只检查会话表面是否存在 `source.kind === 'session-relay'` 的消息；由于路由故障转移通知（`[DSH-RELAY-FAILOVER]`）为兼容历史日志回填也共用该 `source.kind`，一旦会话触发过 failover，后续上下文越过硬线时 `relay_due` 会被永久抑制、不会注入，只能人工提醒。现改为同时校验 `source.kind === RELAY_SOURCE` 且 `classifyRelayText(textOf(message)) === 'relay_due'`（与 `src/backfill.js` 同源按 marker 分类），使 failover / gate / decision 等非接力通知均不再抑制 `relay_due`，且保留 `source.kind` 守卫防止普通消息误判。
@@ -14,12 +23,11 @@
 - `test/decision.test.mjs` 新增 `alreadyInjected` 单元测试，覆盖仅含 failover 通知（`false`）、仅含 `relay_due` 通知（`true`）、两者共存（`true`）以及非 `RELAY_SOURCE` 来源伪造 `[SESSION-RELAY]` 文本（`false`）；同步更新 gap surface 用例的 fixture 携带 `RELAY_DUE_MARKER`。
 - `test/guard.test.mjs` 新增回归测试：模拟 failover 通知已落到 surface 后驱动高于硬线的 `agent/pre-step`，断言 `relay_status.relayInjected` 先为 `false`、本步折叠出一条 `relay_due` 且台账仅追加一条 `relay_due`；`relay_due` 落面后再走一步高于硬线的 `pre-step`，断言 `relayInjected` 为 `true` 且不再重复注入。
 
-### Backlog
+### 升级注意
 
-- 复核方的真实额度 / 凭据探测（需要发起真实调用）。
-- `round-robin` 复核方策略。
-- 非 loopback 部署下的鉴权与显式放行。
-- 可配置的路由链。
+- 本版只改 `alreadyInjected()` 的判定，不改配置键与数据格式；从 0.4.4 升级无需迁移配置。
+- npm 发布后：`plugin_manager install_bundle @joypatmos/dsh-session-relay@0.4.5`，然后重启 DSH 才会加载；继续用 `link:` 指向本仓库时同样需要重启。
+- 已经在旧版本错过 `relay_due` 的存量会话不会补注入；它们下一次越过硬线时按新逻辑正常注入。
 
 ## [0.4.4] - 2026-12-14
 
