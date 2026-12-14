@@ -164,9 +164,21 @@ export function surfaceMessages(agent) {
   return readSurface(agent).messages
 }
 
-/** The session surface already carries a plugin-injected notice. */
+/**
+ * 接力到期通知（`relay_due`）是否已经落在会话表面上。
+ *
+ * 与 `backfill.js` 同源，同时校验 `source.kind === RELAY_SOURCE` 与
+ * `classifyRelayText(textOf(message)) === 'relay_due'`（按 marker 分类）：
+ * - 路由故障转移（failover）为了保持历史日志回填兼容仍共用 `RELAY_SOURCE`，
+ *   门禁（gate）与决策规则（decision）则使用各自的 `source.kind`；
+ *   无论共用还是另用 kind，这些非接力通知都不得抑制后续的 `relay_due` 注入。
+ * - 保留 `source.kind === RELAY_SOURCE` 守卫，避免用户或其他来源正文中出现
+ *   `[SESSION-RELAY]` 文本时被误判为已注入。
+ */
 export function alreadyInjected(agent) {
-  return surfaceMessages(agent).some(message => message?.source?.kind === RELAY_SOURCE)
+  return surfaceMessages(agent).some(
+    message => message?.source?.kind === RELAY_SOURCE && classifyRelayText(textOf(message)) === 'relay_due',
+  )
 }
 
 /**

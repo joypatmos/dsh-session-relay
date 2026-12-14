@@ -243,9 +243,9 @@ curl -s "<gui-url>/api/dsh-session-relay/health"
 3. 若本次挂载还没处理过这个会话，且命中的 `path` 规则精确列在宿主授权文件里：把权限预设切到
    `danger-full-access` 并记 `workspace_grant`。会话已经是 `danger-full-access`（例如上一步刚由 bootstrap 提权）时只做标记，
    不重复记事件；授权文件无效或授予失败时不记事件，下一个 step 重试。这一步不追加任何消息。
-4. 若开启了 `injectOnThreshold`、会话表面还没有插件注入的消息、且上下文压力 ≥ 硬线：
-   追加一条接力提醒，记 `relay_due`。压力 ≥ 紧急线时用紧急措辞。门禁通知的 `source.kind` 不同，
-   不参与「已注入」判定，因此同一 step 里即使门禁先拒绝，也不会吞掉 `relay_due`。
+4. 若开启了 `injectOnThreshold`、会话表面还没有已注入的 `relay_due` 接力提醒、且上下文压力 ≥ 硬线：
+   追加一条接力提醒，记 `relay_due`。压力 ≥ 紧急线时用紧急措辞。路由故障转移（failover）、门禁（gate）与决策规则（decision）
+   通知都不会计为已注入 `relay_due`，因此不会吞掉后续的接力提醒。
 
 接力提醒是一条 `role: user` 的消息，内容包括：实测压力与三条阈值、策略文档路径、当前生效的复核方链、
 「先调用 `relay_reviewers(action=pick)` 选定复核方」的提示，以及「交接完成后旧会话转只读」。

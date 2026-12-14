@@ -275,10 +275,10 @@ For every session that enters a step, provided it is not an excluded subagent an
    authorization file: it switches the preset to `danger-full-access` and records `workspace_grant`. A session that is
    already at `danger-full-access` (lifted by the bootstrap a moment ago, for example) is only marked, without a second
    row; an invalid file or a failed grant records nothing and is retried on the next step. This step adds no message.
-4. When `injectOnThreshold` is on, the session surface holds no message injected by the plugin yet, and the context
+4. When `injectOnThreshold` is on, the session surface holds no injected `relay_due` notice yet, and the context
    pressure is at or above the hard line: it appends one relay notice and records `relay_due`. At or above the
-   emergency line the notice uses the urgent wording. The gate notice has a different `source.kind`, so it does not
-   count as "already injected" and never swallows a `relay_due` in the same step.
+   emergency line the notice uses the urgent wording. Route failover, gate, and decision notices are never counted as
+   an injected `relay_due`, so they never swallow a later relay notice.
 
 The relay notice is a `role: user` message. It states the measured pressure and the three lines, the path of the policy
 document, the effective reviewer chain, the hint to call `relay_reviewers(action=pick)` first, and the rule that the

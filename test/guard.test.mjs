@@ -10,7 +10,7 @@ import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
 
-import { RELAY_DUE_MARKER, parseMeta } from '../src/protocol.js'
+import { FAILOVER_MARKER, RELAY_DUE_MARKER, RELAY_SOURCE, buildFailoverMessage, classifyRelayText, parseMeta } from '../src/protocol.js'
 import {
   clock, demoConfig, logEventOf, makeAgent, makeCtx, message, mountPlugin, pathRule, preStep, PROJECT_ID, projectIdRule,
   tempHome, writeFullAccess,
@@ -127,6 +127,53 @@ test('the notice is injected once per session: a notice already on the durable s
   const afterLegacy = await preStep(made, { agent: agent({ id: 'session-fixture-legacy', surface: [{ type: 'user/message', seq: 3, time: T0, data: legacy }] }) })
   assert.equal(relayNotices(afterLegacy).length, 0)
   assert.equal(relayEvents(plugin).length, 1)
+})
+
+test('a failover notice already on the surface does not suppress relay_due; once relay_due lands, a later high-pressure step does not duplicate it', async () => {
+  const { made, plugin, agent } = setup({
+    pressure: 257_335,
+    config: {
+      softThresholdTokens: 200_000,
+      thresholdTokens: 220_000,
+      emergencyThresholdTokens: 250_000,
+    },
+  })
+  const sessionId = 'session-fixture-failover-then-relay'
+  const failoverMsg = buildFailoverMessage({
+    from: 'ollama',
+    to: { provider: 'deepseek-account', model: 'deepseek-flash', effort: 'max' },
+    code: 'SERVER',
+  })
+  assert.equal(failoverMsg.source.kind, RELAY_SOURCE)
+  assert.ok(textOf(failoverMsg).includes(FAILOVER_MARKER))
+
+  // Step 1: surface 已有 failover 通知且压力超过硬线 -> 必须折叠一条 relay_due，且仅追加 1 条 relay_due 事件
+  const failoverOnSurface = logEventOf(failoverMsg, { seq: 1, time: T0 })
+  const withFailover = agent({ id: sessionId, surface: [failoverOnSurface] })
+  const statusBefore = await made.tools.get('relay_status').execute({}, { agent: withFailover })
+  assert.equal(statusBefore.relayInjected, false, 'relay_status must report relayInjected=false when only failover is on surface')
+
+  const first = await preStep(made, { agent: withFailover, turn: 1, step: 1 })
+  const injected = relayNotices(first)
+  assert.equal(injected.length, 1, 'failover on surface must not suppress relay_due')
+  assert.equal(classifyRelayText(textOf(injected[0])), 'relay_due')
+  assert.ok(textOf(injected[0]).includes(RELAY_DUE_MARKER))
+  assert.equal(relayEvents(plugin).length, 1, 'stats must record exactly one relay_due event')
+  assert.equal(relayEvents(plugin)[0].key, `relay_due#${injected[0].id}`)
+  assert.equal(plugin.stats.session(sessionId).relayDue, 1)
+
+  // Step 2: relay_due 落到 surface 之后，再次遇到高于阈值的 pre-step -> 不得重复注入，也不得再记事件
+  const relayOnSurface = logEventOf(injected[0], { seq: 2, time: T0 + 1000 })
+  const withBoth = agent({ id: sessionId, surface: [failoverOnSurface, relayOnSurface] })
+  const statusAfter = await made.tools.get('relay_status').execute({}, { agent: withBoth })
+  assert.equal(statusAfter.relayInjected, true, 'relay_status must report relayInjected=true once relay_due is on surface')
+
+  const second = await preStep(made, { agent: withBoth, turn: 1, step: 2 })
+  assert.equal(relayNotices(second).length, 0, 'once relay_due is on surface, a later high-pressure step must not inject again')
+  assert.equal(relayEvents(plugin).length, 1, 'stats must still have exactly one relay_due event')
+  assert.equal(plugin.stats.session(sessionId).relayDue, 1)
+
+  plugin.dispose()
 })
 
 test('the emergency line switches to the urgent wording', async () => {

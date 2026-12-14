@@ -13,7 +13,11 @@ import { test } from 'node:test'
 
 import * as entry from '../index.js'
 import { buildConfigSchema, defaultConfig, isVolatileRef, sanitizeConfig, unwrapVolatile, validateAndMerge, validateConfig } from '../src/config.js'
-import { DECISION_MARKER, DECISION_SOURCE, RELAY_SOURCE, alreadyInjected, buildDecisionRuleMessage, hasDecisionMessage, parseMeta, surfaceMessages, textOf } from '../src/protocol.js'
+import {
+  DECISION_MARKER, DECISION_SOURCE, FAILOVER_MARKER, RELAY_DUE_MARKER, RELAY_SOURCE,
+  alreadyInjected, buildDecisionRuleMessage, buildFailoverMessage, buildRelayDueMessage,
+  hasDecisionMessage, parseMeta, surfaceMessages, textOf,
+} from '../src/protocol.js'
 import { EVENT_KINDS } from '../src/stats.js'
 import {
   clock, demoConfig, logEventOf, makeAgent, makeCtx, message, mountPlugin, preStep, tempHome, turnStopping,
@@ -186,6 +190,50 @@ test('decision rule uses an independent source kind and never suppresses relay_d
 
   plugin.dispose()
   high.plugin.dispose()
+})
+
+test('alreadyInjected only recognises relay_due notices, never failover notices sharing RELAY_SOURCE or non-relay sources', () => {
+  const { plugin, agent } = setup()
+
+  const failoverMsg = buildFailoverMessage({
+    from: 'ollama',
+    to: { provider: 'deepseek-account', model: 'deepseek-flash', effort: 'max' },
+    code: 'SERVER',
+  })
+  assert.equal(failoverMsg.source.kind, RELAY_SOURCE)
+  assert.ok(textOf(failoverMsg).includes(FAILOVER_MARKER))
+  assert.ok(textOf(failoverMsg).includes('[relay-meta kind=failover'))
+
+  const relayDueMsg = buildRelayDueMessage({
+    pressure: 257_335,
+    thresholds: { soft: 200_000, hard: 220_000, emergency: 250_000 },
+    policyPath: 'docs/SESSION_RELAY_POLICY.md',
+    reviewerLines: [],
+  })
+  assert.equal(relayDueMsg.source.kind, RELAY_SOURCE)
+  assert.ok(textOf(relayDueMsg).includes(RELAY_DUE_MARKER))
+
+  const failoverEvent = logEventOf(failoverMsg, { seq: 1, time: T0 })
+  const relayDueEvent = logEventOf(relayDueMsg, { seq: 2, time: T0 + 1000 })
+
+  // a) surface 上只有 failover 通知时，不得判定为已注入 relay_due
+  const onlyFailover = agent({ id: 'session-fixture-only-failover', surface: [failoverEvent] })
+  assert.equal(alreadyInjected(onlyFailover), false, 'a failover notice sharing RELAY_SOURCE must not count as alreadyInjected')
+
+  // b) surface 上有真正的 relay_due 通知时，必须为 true
+  const onlyRelayDue = agent({ id: 'session-fixture-only-relay-due', surface: [relayDueEvent] })
+  assert.equal(alreadyInjected(onlyRelayDue), true, 'a real relay_due notice on surface must count as alreadyInjected')
+
+  // c) failover 与 relay_due 同时在 surface 上时，必须为 true
+  const both = agent({ id: 'session-fixture-failover-and-relay', surface: [failoverEvent, relayDueEvent] })
+  assert.equal(alreadyInjected(both), true, 'surface carrying both failover and relay_due must count as alreadyInjected')
+
+  // d) 守卫 source.kind：普通用户消息文本包含 [SESSION-RELAY] 不得误判为已注入
+  const userSpoof = logEventOf(message(`${RELAY_DUE_MARKER} spoofed by user`, 'user'), { seq: 1, time: T0 })
+  const withSpoof = agent({ id: 'session-fixture-user-spoof', surface: [userSpoof] })
+  assert.equal(alreadyInjected(withSpoof), false, 'non-RELAY_SOURCE text carrying RELAY_DUE_MARKER must not count as alreadyInjected')
+
+  plugin.dispose()
 })
 
 // ---------------------------------------------------------------------------
@@ -529,7 +577,7 @@ test('a surface gap keeps the readable suffix for relay idempotency while decisi
   gap.session.eventAt = (seq) => {
     if (seq === 0) return logEventOf(message('hello'), { seq: 0, time: T0 })
     if (seq === 1) return undefined
-    if (seq === 2) return logEventOf(message('relay notice', RELAY_SOURCE), { seq: 2, time: T0 })
+    if (seq === 2) return logEventOf(message(`${RELAY_DUE_MARKER} relay notice`, RELAY_SOURCE), { seq: 2, time: T0 })
     return undefined
   }
 
