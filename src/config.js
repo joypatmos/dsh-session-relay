@@ -31,12 +31,26 @@ export const CONFIG_FILE = 'config.json'
 export const EFFORTS = Object.freeze(['off', 'low', 'medium', 'high', 'max'])
 /** Reviewer selection strategies. (`round-robin` is listed in the Backlog.) */
 export const STRATEGIES = Object.freeze(['first-available', 'priority'])
+/**
+ * Lead route strategies:
+ * - `inherit`: never select; the session keeps whatever model it started with.
+ * - `lock`: pin every matched session to the first enabled candidate.
+ * - `availability`: walk the candidates in order and take the first one whose
+ *   provider catalog lists the model.
+ * - `round-robin`: rotate the candidates across sessions (in-process cursor).
+ */
+export const LEAD_STRATEGIES = Object.freeze(['inherit', 'lock', 'availability', 'round-robin'])
 /** Workspace rule kinds. */
 export const MATCH_KINDS = Object.freeze(['path', 'project-id'])
 
 export const ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/
 export const PROJECT_ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/
-export const PROVIDER_MODEL_PATTERN = /^[A-Za-z0-9._:/@+-]{1,80}$/
+/**
+ * A provider or model id: printable identifiers including the CJK provider
+ * ids some installed routes use (`智谱-glm-a`), plus the separators provider
+ * registries allow. No whitespace, no markup.
+ */
+export const PROVIDER_MODEL_PATTERN = /^[\p{L}\p{N}._:/@+-]{1,80}$/u
 export const DEFAULT_POLICY_PATH = 'docs/SESSION_RELAY_POLICY_2b9998bd.md'
 export const DEFAULT_BOOTSTRAP_MARKER = '[DSH-RELAY-BOOTSTRAP]'
 export const DEFAULT_APPROVAL_SUFFIX = '.approval.json'
@@ -92,6 +106,22 @@ export function defaultConfig() {
         { id: 'kimi-a/k3.1-pro', provider: 'kimi-a', model: 'k3.1-pro', label: 'Kimi A · K3.1 Pro', enabled: true },
         { id: 'kimi-b/k3.1-pro', provider: 'kimi-b', model: 'k3.1-pro', label: 'Kimi B · K3.1 Pro', enabled: true },
         { id: 'kimi-c/k3.1-pro', provider: 'kimi-c', model: 'k3.1-pro', label: 'Kimi C · K3.1 Pro', enabled: true },
+      ],
+    },
+    lead: {
+      strategy: 'inherit',
+      candidates: [
+        { id: 'ollama/deepseek-v4.1-flash:1017', provider: 'ollama', model: 'deepseek-v4.1-flash:1017', label: 'A · Ollama · DeepSeek V4.1 Flash', effort: 'high', enabled: true },
+        { id: 'ollama-b/deepseek-v4.1-flash:1017', provider: 'ollama-b', model: 'deepseek-v4.1-flash:1017', label: 'B · Ollama B · DeepSeek V4.1 Flash', effort: 'high', enabled: true },
+        { id: 'deepseek-account/deepseek-flash', provider: 'deepseek-account', model: 'deepseek-flash', label: 'C · DeepSeek Account · Flash', effort: 'max', enabled: true },
+      ],
+    },
+    worker: {
+      enabled: true,
+      effort: 'high',
+      candidates: [
+        { id: '智谱-glm-a/glm-5.4', provider: '智谱-glm-a', model: 'glm-5.4', label: '智谱 GLM A · GLM-5.4', enabled: true },
+        { id: '智谱-glm-b/glm-5.4', provider: '智谱-glm-b', model: 'glm-5.4', label: '智谱 GLM B · GLM-5.4', enabled: true },
       ],
     },
     policy: {
@@ -353,6 +383,110 @@ function validateReviewers(value, error, warn) {
   return { strategy: src.strategy, effort, candidates }
 }
 
+/**
+ * Candidate list shared by `lead` (per-candidate effort) and `worker` (one
+ * effort for the whole list). Field names and messages follow the reviewer
+ * validator so the GUI can reuse its issue mapping.
+ */
+function validateRouteCandidates(value, prefix, { withEffort }, error, warn) {
+  if (!Array.isArray(value)) {
+    error(prefix, 'not_array', `${prefix} must be an array`)
+    return undefined
+  }
+  if (value.length < 1 || value.length > LIMITS.maxCandidates) {
+    error(prefix, 'count', `${prefix} must contain 1 to ${LIMITS.maxCandidates} entries`)
+    return undefined
+  }
+  const candidates = []
+  const ids = new Set()
+  value.forEach((raw, index) => {
+    const field = `${prefix}[${index}]`
+    if (!isPlainObject(raw)) {
+      error(field, 'invalid_type', `${field} must be an object`)
+      return
+    }
+    const allowed = withEffort
+      ? ['id', 'provider', 'model', 'label', 'effort', 'enabled']
+      : ['id', 'provider', 'model', 'label', 'enabled']
+    for (const key of Object.keys(raw)) {
+      if (!allowed.includes(key)) warn(`${field}.${key}`, 'unknown_field', `unknown field "${field}.${key}" is ignored`)
+    }
+    const provider = stringField(raw.provider, `${field}.provider`, { min: 1, pattern: PROVIDER_MODEL_PATTERN }, error)
+    const model = stringField(raw.model, `${field}.model`, { min: 1, pattern: PROVIDER_MODEL_PATTERN }, error)
+    if (provider === undefined || model === undefined) return
+    let id = raw.id === undefined || raw.id === '' ? `${provider}/${model}` : raw.id
+    if (typeof id !== 'string' || id.length > 160) {
+      error(`${field}.id`, 'invalid', `${field}.id must be a string of at most 160 characters`)
+      return
+    }
+    if (ids.has(id)) {
+      error(`${field}.id`, 'duplicate', `${field}.id duplicates another candidate`)
+      return
+    }
+    ids.add(id)
+    const enabled = raw.enabled === undefined ? true : raw.enabled
+    if (typeof enabled !== 'boolean') {
+      error(`${field}.enabled`, 'not_boolean', `${field}.enabled must be a boolean`)
+      return
+    }
+    const label = raw.label === undefined || raw.label === ''
+      ? `${provider} / ${model}`
+      : stringField(raw.label, `${field}.label`, { min: 1, max: LIMITS.maxLabel }, error)
+    if (label === undefined) return
+    const candidate = { id, provider, model, label, enabled }
+    if (withEffort) {
+      const effort = normalizeEffort(raw.effort === undefined ? 'high' : raw.effort)
+      if (!EFFORTS.includes(effort)) {
+        error(`${field}.effort`, 'enum', `${field}.effort must be one of ${EFFORTS.join(', ')}`)
+        return
+      }
+      candidate.effort = effort
+    }
+    candidates.push(candidate)
+  })
+  if (candidates.length !== value.length) return undefined
+  if (!candidates.some(candidate => candidate.enabled)) {
+    error(prefix, 'none_enabled', `at least one candidate in ${prefix} must be enabled`)
+    return undefined
+  }
+  return candidates
+}
+
+function validateLead(value, error, warn) {
+  const defaults = defaultConfig().lead
+  if (value === undefined) return clone(defaults)
+  if (!isPlainObject(value)) {
+    error('lead', 'invalid_type', 'lead must be an object')
+    return undefined
+  }
+  const src = mergeConfig(defaults, value, { warn })
+  if (!LEAD_STRATEGIES.includes(src.strategy)) {
+    error('lead.strategy', 'enum', `lead.strategy must be one of ${LEAD_STRATEGIES.join(', ')}`)
+    return undefined
+  }
+  const candidates = validateRouteCandidates(src.candidates, 'lead.candidates', { withEffort: true }, error, warn)
+  if (candidates === undefined) return undefined
+  return { strategy: src.strategy, candidates }
+}
+
+function validateWorker(value, error, warn) {
+  const defaults = defaultConfig().worker
+  if (value === undefined) return clone(defaults)
+  if (!isPlainObject(value)) {
+    error('worker', 'invalid_type', 'worker must be an object')
+    return undefined
+  }
+  const src = mergeConfig(defaults, value, { warn })
+  const enabled = typeof src.enabled === 'boolean' ? src.enabled : undefined
+  if (enabled === undefined) error('worker.enabled', 'not_boolean', 'worker.enabled must be a boolean')
+  const effort = normalizeEffort(src.effort)
+  if (!EFFORTS.includes(effort)) error('worker.effort', 'enum', `worker.effort must be one of ${EFFORTS.join(', ')}`)
+  if (enabled === undefined || !EFFORTS.includes(effort)) return undefined
+  const candidates = validateRouteCandidates(src.candidates, 'worker.candidates', { withEffort: false }, error, warn)
+  if (candidates === undefined) return undefined
+  return { enabled, effort, candidates }
+}
+
 function validatePolicy(value, error, warn) {
   const defaults = defaultConfig().policy
   if (value === undefined) return clone(defaults)
@@ -479,6 +613,10 @@ export function validateConfig(input) {
   if (workspaces !== undefined) out.workspaces = workspaces
   const reviewers = validateReviewers(src.reviewers, error, warn)
   if (reviewers !== undefined) out.reviewers = reviewers
+  const lead = validateLead(src.lead, error, warn)
+  if (lead !== undefined) out.lead = lead
+  const worker = validateWorker(src.worker, error, warn)
+  if (worker !== undefined) out.worker = worker
   const policy = validatePolicy(src.policy, error, warn)
   if (policy !== undefined) out.policy = policy
   const decision = validateDecision(src.decision, error, warn)
@@ -587,6 +725,23 @@ export function buildConfigSchema(Schema) {
     effort: Schema.union(EFFORTS).default('high'),
     candidates: Schema.array(Candidate).min(1).max(LIMITS.maxCandidates).default(defaultConfig().reviewers.candidates),
   })
+  const LeadCandidate = Schema.object({
+    id: Schema.string().max(160).description('Stable candidate id; defaults to provider/model.'),
+    provider: Schema.string().pattern(PROVIDER_MODEL_PATTERN).description('Provider route id.'),
+    model: Schema.string().pattern(PROVIDER_MODEL_PATTERN).description('Provider-owned model id.'),
+    label: Schema.string().min(1).max(LIMITS.maxLabel).description('Display label.'),
+    effort: Schema.union(EFFORTS).default('high').description('Reasoning effort for this lead route.'),
+    enabled: Schema.boolean().default(true).description('Whether the candidate takes part in selection.'),
+  })
+  const Lead = Schema.object({
+    strategy: Schema.union(LEAD_STRATEGIES).default('inherit'),
+    candidates: Schema.array(LeadCandidate).min(1).max(LIMITS.maxCandidates).default(defaultConfig().lead.candidates),
+  })
+  const Worker = Schema.object({
+    enabled: Schema.boolean().default(true),
+    effort: Schema.union(EFFORTS).default('high'),
+    candidates: Schema.array(Candidate).min(1).max(LIMITS.maxCandidates).default(defaultConfig().worker.candidates),
+  })
   const Policy = Schema.object({
     policyPath: Schema.string().min(1).max(500).default(DEFAULT_POLICY_PATH),
     bootstrapMarker: Schema.string().min(1).max(64).default(DEFAULT_BOOTSTRAP_MARKER),
@@ -617,6 +772,8 @@ export function buildConfigSchema(Schema) {
     maxFailovers: Schema.number().step(1).min(0).max(LIMITS.maxFailovers).default(2).volatile(),
     excludeSubagents: Schema.boolean().default(true).volatile(),
     reviewers: Reviewers.volatile(),
+    lead: Lead.volatile(),
+    worker: Worker.volatile(),
     policy: Policy.volatile(),
     decision: Decision.volatile(),
     stats: Stats.volatile(),

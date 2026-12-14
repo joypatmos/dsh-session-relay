@@ -24,16 +24,6 @@ export const DECISION_MARKER = '[DSH-RELAY-DECISION]'
 export const DEFAULT_BOOTSTRAP_MARKER = '[DSH-RELAY-BOOTSTRAP]'
 export const META_PREFIX = '[relay-meta '
 
-/**
- * Lead route chain (docs/SESSION_RELAY_POLICY §7.3). Order is the failover
- * order; `relay_route` accepts only these three entries.
- */
-export const ROUTES = Object.freeze([
-  Object.freeze({ priority: 'A', provider: 'ollama', model: 'deepseek-v4.1-flash:1017', effort: 'high' }),
-  Object.freeze({ priority: 'B', provider: 'ollama-b', model: 'deepseek-v4.1-flash:1017', effort: 'high', pending: true }),
-  Object.freeze({ priority: 'C', provider: 'deepseek-account', model: 'deepseek-flash', effort: 'max' }),
-])
-
 const ROUTE_FAILURE_CODES = new Set([
   'QUOTA', 'ACCOUNT_QUOTA', 'RATE_LIMIT', 'AUTH', 'SERVER',
   'ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_TOKEN_INVALID', 'NO_CREDENTIAL_STORE',
@@ -225,8 +215,10 @@ function number(value) {
  *
  * `reviewerLines` is the effective reviewer chain rendered by the host; it
  * states catalog visibility only — never quota or credential validity.
+ * `worker` is the optional command-chain worker (the model the lead hands the
+ * main implementation to).
  */
-export function buildRelayDueMessage({ pressure, thresholds, policyPath, reviewerLines, emergency = false, relayTool = false, id }) {
+export function buildRelayDueMessage({ pressure, thresholds, policyPath, reviewerLines, worker = null, emergency = false, relayTool = false, id }) {
   const soft = number(thresholds?.soft)
   const hard = number(thresholds?.hard)
   const urgent = number(thresholds?.emergency)
@@ -244,13 +236,18 @@ export function buildRelayDueMessage({ pressure, thresholds, policyPath, reviewe
     + '1) 停止新增写入/付费调用/新批次，把当前步骤收到安全点；\n'
     + draft
     + validate
-    + '4) approve + bootstrap，用 schedule_create(target=new_once, +1min) 自动开启下一会话（不得要求用户手动新建/开启会话）；\n'
+    + '4) approve 后先调 relay_handoff_check 预检（必须 ok=true），再用 schedule_create(target=new_once, +1min) 自动开启下一会话（不得要求用户手动新建/开启会话）；\n'
     + '5) 交接完成后，若还需要用户决定下一步（例如先审阅 handoff / 暂停 / 调整范围），必须调用 ask_user_question 给出 2–4 个选项；选项里不得出现「手动新建/开启会话」；已经自动排程后不得重复排程，排程失败时选项只写「重试自动开新会话」或「暂停」；只有用户已明确停止时才直接转只读并报告 RELAY-APPROVED（旧会话只读，不再续写）。\n'
     + '复核回执末尾必须有 ```yaml 代码块（verdict: READY / p0: 0），审批记录必须带 review_file 与完整 review_sha256；'
     + '否则下一会话不会自动提权（bootstrap 审批门禁会拒绝并说明原因）。\n'
     + '复核方（当前生效链，按策略排序；「目录可见」仅表示模型目录已登记，未验证额度/凭据）：\n'
     + (reviewers || '  （无已启用的复核方候选）')
     + '\n先调用 relay_reviewers(action=pick) 选定本次复核方，再用该 provider/model 创建只读复核子代理；在 handoff/台账登记实际复核方。'
+    + (worker === null || worker === undefined
+      ? ''
+      : `\n分工（Lead 指挥链）：主力实现交给干活子代理 ${worker.label}（${worker.provider}/${worker.model}，effort=${worker.effort}）；`
+        + '先调 relay_worker(action=pick) 选定本次账号，再用该 provider/model 创建实施子代理；'
+        + 'lead 只做拆解、指挥、验收、收口，不包办主力实现。')
     + '\n不要继续原任务，不要用压缩上下文代替接力。'
     + `\n${formatMeta({ kind: 'relay_due', pressure, hard: thresholds?.hard, soft: thresholds?.soft, emergency: thresholds?.emergency, urgent: emergency ? 1 : undefined })}`
   return notice(id, text, emergency ? 'Context emergency line reached — relay now' : 'Context threshold reached — relay due')
@@ -288,7 +285,7 @@ export function buildHandoffGateMessage({ handoff, sha, reasons }) {
   const text = `${HANDOFF_GATE_MARKER} bootstrap 审批门禁未通过：自动提权已拒绝（deny auto-grant；这不代表禁止执行，本会话仍按默认权限运行）。\n`
     + `交接文件：${labelOf(handoff)}（sha256 ${String(sha ?? '').slice(0, 12)}…）\n`
     + `原因：\n${list.join('\n')}${more}\n`
-    + '下一步：不要继续原任务；修复 handoff / 复核回执 / 审批记录后重新排程，或请用户手工授权。\n'
+    + '下一步：不要继续原任务；修复 handoff / 复核回执 / 审批记录后，先在当前会话运行 relay_handoff_check 预检，通过再重新排程，或请用户手工授权。\n'
     + '硬性要求：审批记录含 review_file 与完整 review_sha256；复核回执含被审 handoff 的完整 sha256，'
     + '且最后一个 ```yaml 代码块为 verdict: READY、p0: 0。'
   return {

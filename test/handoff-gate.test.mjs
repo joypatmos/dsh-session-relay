@@ -1,17 +1,20 @@
 /**
- * The pure parts of the bootstrap approval gate: the machine-readable review
- * verdict block and the field-level approval checks. File binding, path safety
- * and the end-to-end decision are covered by bootstrap.test.mjs.
+ * The parts of the bootstrap approval gate that need no plugin mount: the
+ * machine-readable review verdict block, the field-level approval checks,
+ * and the read-only `checkApproval` pre-flight (the same binding rules as the
+ * gate, driven directly against a temporary workspace root). File binding,
+ * path safety and the end-to-end decision are covered by bootstrap.test.mjs.
  */
 
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 
-import { APPROVAL_SCHEMAS, checkBinding, isSha256, parseReceiptVerdict, readBounded } from '../src/handoff-gate.js'
+import { APPROVAL_SCHEMAS, checkApproval, checkBinding, evaluateBootstrap, isSha256, parseReceiptVerdict, readBounded } from '../src/handoff-gate.js'
 import { bootstrapInfo } from '../src/protocol.js'
+import { sha256, writeApproval } from './helpers.mjs'
 
 const SHA = 'a'.repeat(64)
 
@@ -148,4 +151,131 @@ test('a descriptor that is not the validated file is refused', () => {
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+/** A temp workspace root holding a handoff and a bound approval record. */
+function approvalWorld(t, { receipt } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-gate-check-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const file = 'docs/relay/HANDOFF.md'
+  const handoff = '# handoff (fixture)\n\nrelay_status: COMPLETE\n'
+  mkdirSync(join(root, 'docs/relay'), { recursive: true })
+  writeFileSync(join(root, file), handoff)
+  const digest = sha256(handoff)
+  const receiptText = receipt ?? `# K3 review (fixture)\n\n- 被审 handoff sha256：\`${digest}\`\n\n## 结论\n\n\`\`\`yaml\nverdict: READY\np0: 0\n\`\`\`\n`
+  const reviewFile = 'docs/relay/HANDOFF_K3_REVIEW.md'
+  writeFileSync(join(root, reviewFile), receiptText)
+  writeApproval(root, file, {
+    schema: 'session-relay-approval/v2',
+    relay_id: 'relay-fixture-check-0001',
+    handoff: file,
+    handoff_sha256: digest,
+    relay_status: 'COMPLETE',
+    reviewer: 'kimi-a/k3.1-pro',
+    verdict: 'READY',
+    review_file: reviewFile,
+    review_sha256: sha256(receiptText),
+  })
+  return { root, file, digest, reviewFile, receiptText }
+}
+
+test('checkApproval grants a handoff whose bound approval and fenced READY receipt agree', (t) => {
+  const { root, file, digest, reviewFile, receiptText } = approvalWorld(t)
+  const result = checkApproval({ root, handoff: file, sha256: digest })
+  assert.equal(result.ok, true)
+  assert.equal(result.status, 'grant')
+  assert.equal(result.handoff, file)
+  assert.equal(result.sha, digest)
+  assert.deepEqual(result.proof, {
+    handoff: file,
+    sha: digest,
+    reviewer: 'kimi-a/k3.1-pro',
+    verdict: 'READY',
+    relayId: 'relay-fixture-check-0001',
+    review: { file: reviewFile, sha256: sha256(receiptText) },
+  })
+  // Without an expected sha the check still reads the document and binds it.
+  const bare = checkApproval({ root, handoff: file })
+  assert.equal(bare.ok, true)
+  assert.equal(bare.sha, digest)
+  // The shape is the one evaluateAt produces for the bootstrap gate.
+  const evaluated = evaluateBootstrap({ root, cwd: root, prompt: `x\n交接文件：${file}\nhandoff sha256：${digest}\n` })
+  assert.equal(evaluated.status, 'grant')
+  assert.deepEqual(Object.keys(evaluated.proof), Object.keys(result.proof))
+  assert.equal(evaluated.proof.review.sha256, result.proof.review.sha256)
+})
+
+test('checkApproval denies a receipt whose verdict lines sit outside a fence (the incident shape)', (t) => {
+  const { root, file, digest } = approvalWorld(t)
+  // The receipt is rebound to the bare-line text so only the fence rule fails.
+  const bare = `# K3 review (fixture)\n\n- 被审 handoff sha256：\`${digest}\`\n\n## 结论\n\nverdict: READY\np0: 0\n`
+  writeFileSync(join(root, 'docs/relay/HANDOFF_K3_REVIEW.md'), bare)
+  writeApproval(root, file, {
+    schema: 'session-relay-approval/v2',
+    handoff: file,
+    handoff_sha256: digest,
+    reviewer: 'kimi-a/k3.1-pro',
+    verdict: 'READY',
+    review_file: 'docs/relay/HANDOFF_K3_REVIEW.md',
+    review_sha256: sha256(bare),
+  })
+  const result = checkApproval({ root, handoff: file })
+  assert.equal(result.ok, false)
+  assert.equal(result.status, 'deny')
+  assert.ok(result.reasons.some(item => item.code === 'review-verdict-block-missing'), result.reasons.map(item => item.code).join(', '))
+  // `parseReceiptVerdict` itself is unchanged: a bare line is still prose.
+  assert.equal(parseReceiptVerdict(bare), null)
+})
+
+test('checkApproval names a missing approval record and refuses nothing else', (t) => {
+  const { root, file, digest } = approvalWorld(t)
+  unlinkSync(join(root, `${file}.approval.json`))
+  const result = checkApproval({ root, handoff: file, sha256: digest })
+  assert.equal(result.ok, false)
+  assert.equal(result.status, 'deny')
+  assert.equal(result.sha, digest, 'the actual sha is reported so the caller can compare')
+  assert.deepEqual(result.reasons.map(item => item.code), ['approval-missing'])
+  assert.match(result.reasons[0].message, /approve/)
+  // A custom suffix finds a record written under that name: it is read, and
+  // then the binding is checked on its fields (here a legacy unbound record).
+  const legacy = { handoff_sha256: digest, reviewer: 'kimi-a/k3.1-pro', verdict: 'READY' }
+  writeFileSync(join(root, `${file}.other.json`), JSON.stringify(legacy))
+  const suffixed = checkApproval({ root, handoff: file, approvalSuffix: '.other.json' })
+  assert.equal(suffixed.ok, false)
+  assert.deepEqual(suffixed.reasons.map(item => item.code), ['approval-review-unbound'], suffixed.reasons.map(item => item.code).join(', '))
+  // Without that suffix the record is reported missing again.
+  assert.deepEqual(checkApproval({ root, handoff: file }).reasons.map(item => item.code), ['approval-missing'])
+  // A record that is not a JSON object is unreadable.
+  writeFileSync(join(root, `${file}.approval.json`), '{ not json')
+  assert.deepEqual(checkApproval({ root, handoff: file }).reasons.map(item => item.code), ['approval-unreadable'])
+  writeFileSync(join(root, `${file}.approval.json`), '[1, 2]')
+  assert.deepEqual(checkApproval({ root, handoff: file }).reasons.map(item => item.code), ['approval-unreadable'])
+})
+
+test('checkApproval refuses a wrong or malformed expected sha256 before the approval record', (t) => {
+  const { root, file, digest } = approvalWorld(t)
+  const wrong = checkApproval({ root, handoff: file, sha256: 'b'.repeat(64) })
+  assert.equal(wrong.ok, false)
+  assert.deepEqual(wrong.reasons.map(item => item.code), ['handoff-sha-mismatch'])
+  assert.equal(wrong.sha, digest)
+  // A malformed digest is refused as such, not reported as a mismatch.
+  const short = checkApproval({ root, handoff: file, sha256: digest.slice(0, 12) })
+  assert.deepEqual(short.reasons.map(item => item.code), ['expected-sha-invalid'])
+  assert.equal(short.sha, digest)
+  // Uppercase and surrounding whitespace are the same digest.
+  assert.equal(checkApproval({ root, handoff: file, sha256: ` ${digest.toUpperCase()} ` }).ok, true)
+})
+
+test('checkApproval refuses an escaping handoff path without throwing', (t) => {
+  const { root, file } = approvalWorld(t)
+  for (const handoff of ['../x', '/etc/passwd', '', 'docs/relay/HANDOFF_MISSING.md']) {
+    const result = checkApproval({ root, handoff })
+    assert.equal(result.ok, false, JSON.stringify(handoff))
+    assert.equal(result.status, 'deny')
+    assert.equal(result.sha, null)
+    assert.ok(result.reasons.length >= 1, JSON.stringify(handoff))
+  }
+  const outside = checkApproval({ root, handoff: '../x' })
+  assert.equal(outside.reasons[0].code, 'handoff-outside-root')
+  assert.equal(checkApproval({ root, handoff: file }).ok, true, 'the valid path still passes')
 })

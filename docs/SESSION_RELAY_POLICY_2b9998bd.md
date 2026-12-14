@@ -46,13 +46,16 @@
 | B（待添加） | `ollama-b` / `deepseek-v4.1-flash:1017` | high |
 | C | `deepseek-account` / `deepseek-flash` | max |
 
-- 切换用 `relay_route`（只接受上表三组），并在 handoff / 台账登记实际路由与切换原因。
+- 切换用 `relay_route`（默认只接受上表三组），并在 handoff / 台账登记实际路由与切换原因。
+- 路由链与选择策略在插件设置「Lead 指挥链」配置（`lead.strategy` 默认 `inherit`，即不改会话模型）；默认候选与上表一致，
+  改动只影响本机插件，不改变本政策的执行口径。
 - 不得用低档思考省成本。
 
 ## 5. 分工（用户 2026-12-14 指令）
 
 - **lead**：拆解、指挥、验收、收口；不包办主力实现。
 - **执行**：智谱 glm-5.4（`智谱-glm-a` 优先，`智谱-glm-b` 备用），用 `subagent` 显式指定 provider / model。
+  候选默认值同上，可在插件设置「干活模型（Worker）」修改或关闭；`relay_worker(action=pick)` 只做目录探测，不创建子代理。
 - **复核**：k3.1-pro（`kimi-a` / `kimi-b` / `kimi-c`，只读），复核代码、文档与接力包；
   P0 未清不得封包或发布。
 - 复核结论以回执 yaml 为准；lead 不得替复核方放行。

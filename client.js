@@ -69,6 +69,7 @@ window.__ModuleLoader__.load({
 
     const EFFORTS = ['off', 'low', 'medium', 'high', 'max']
     const STRATEGIES = ['first-available', 'priority']
+    const LEAD_STRATEGIES = ['inherit', 'lock', 'availability', 'round-robin']
     const MATCH_KINDS = ['path', 'project-id']
     const EVENT_KINDS = ['relay_due', 'bootstrap_grant', 'workspace_grant', 'bootstrap_seen', 'failover', 'reviewer_pick', 'handoff_seen', 'decision_nudge']
     const THRESHOLD_KEYS = ['softThresholdTokens', 'thresholdTokens', 'emergencyThresholdTokens']
@@ -90,7 +91,7 @@ window.__ModuleLoader__.load({
       maxMaxSessions: 10_000,
     })
     const PROJECT_ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/
-    const PROVIDER_MODEL_PATTERN = /^[A-Za-z0-9._:/@+-]{1,80}$/
+    const PROVIDER_MODEL_PATTERN = /^[\p{L}\p{N}._:/@+-]{1,80}$/u
 
     /**
      * Threshold presets, ordered soft / hard / emergency. They only fill the
@@ -128,6 +129,22 @@ window.__ModuleLoader__.load({
           { id: 'kimi-c/k3.1-pro', provider: 'kimi-c', model: 'k3.1-pro', label: 'Kimi C · K3.1 Pro', enabled: true },
         ],
       },
+      lead: {
+        strategy: 'inherit',
+        candidates: [
+          { id: 'ollama/deepseek-v4.1-flash:1017', provider: 'ollama', model: 'deepseek-v4.1-flash:1017', label: 'A · Ollama · DeepSeek V4.1 Flash', effort: 'high', enabled: true },
+          { id: 'ollama-b/deepseek-v4.1-flash:1017', provider: 'ollama-b', model: 'deepseek-v4.1-flash:1017', label: 'B · Ollama B · DeepSeek V4.1 Flash', effort: 'high', enabled: true },
+          { id: 'deepseek-account/deepseek-flash', provider: 'deepseek-account', model: 'deepseek-flash', label: 'C · DeepSeek Account · Flash', effort: 'max', enabled: true },
+        ],
+      },
+      worker: {
+        enabled: true,
+        effort: 'high',
+        candidates: [
+          { id: '智谱-glm-a/glm-5.4', provider: '智谱-glm-a', model: 'glm-5.4', label: '智谱 GLM A · GLM-5.4', enabled: true },
+          { id: '智谱-glm-b/glm-5.4', provider: '智谱-glm-b', model: 'glm-5.4', label: '智谱 GLM B · GLM-5.4', enabled: true },
+        ],
+      },
       decision: { enabled: true, enforce: true },
       stats: { retentionDays: 180, maxSessions: 2_000, rescanMinutes: 5, autoBackfill: true },
       ui: { refreshMs: 15_000 },
@@ -141,6 +158,8 @@ window.__ModuleLoader__.load({
     /** Nested groups the panel edits, with the keys inside each group. */
     const EDIT_GROUPS = Object.freeze({
       reviewers: ['strategy', 'effort', 'candidates'],
+      lead: ['strategy', 'candidates'],
+      worker: ['enabled', 'effort', 'candidates'],
       decision: ['enabled', 'enforce'],
       stats: ['retentionDays', 'maxSessions', 'rescanMinutes', 'autoBackfill'],
       ui: ['refreshMs'],
@@ -330,6 +349,14 @@ window.__ModuleLoader__.load({
       return out
     }
 
+    /** A lead candidate also carries its own reasoning effort. */
+    function leadCandidatePayload(candidate) {
+      const out = candidatePayload(candidate)
+      const effort = String(candidate?.effort ?? '').trim().toLowerCase()
+      out.effort = EFFORTS.includes(effort) ? effort : 'high'
+      return out
+    }
+
     /**
      * The body of `POST /config`: only the fields this panel edits. The host
      * merges a candidate onto the stored config, so fields it does not send
@@ -347,6 +374,8 @@ window.__ModuleLoader__.load({
       }
       out.workspaces = (Array.isArray(src.workspaces) ? src.workspaces : []).map(rulePayload)
       out.reviewers.candidates = (Array.isArray(src.reviewers.candidates) ? src.reviewers.candidates : []).map(candidatePayload)
+      out.lead.candidates = (Array.isArray(src.lead?.candidates) ? src.lead.candidates : []).map(leadCandidatePayload)
+      out.worker.candidates = (Array.isArray(src.worker?.candidates) ? src.worker.candidates : []).map(candidatePayload)
       return out
     }
 
@@ -512,6 +541,44 @@ window.__ModuleLoader__.load({
       })
       const candidateClean = issues.every(issue => !issue.field.startsWith('reviewers.candidates['))
       if (candidateClean && candidates.length > 0 && !candidates.some(candidate => candidate?.enabled === true)) add('reviewers.candidates', 'noneEnabled')
+
+      // Lead and worker route lists share the same shape; only lead candidates
+      // carry their own effort.
+      const routeCandidates = (group, list, withEffort) => {
+        if (list.length < 1) add(`${group}.candidates`, 'atLeastOne')
+        if (list.length > LIMITS.maxCandidates) add(`${group}.candidates`, 'tooMany', { max: LIMITS.maxCandidates })
+        const seen = new Set()
+        list.forEach((candidate, index) => {
+          const base = `${group}.candidates[${index}]`
+          const provider = String(candidate?.provider ?? '').trim()
+          const model = String(candidate?.model ?? '').trim()
+          if (provider === '' || model === '') return add(`${base}.provider`, 'required')
+          if (!PROVIDER_MODEL_PATTERN.test(provider) || !PROVIDER_MODEL_PATTERN.test(model)) {
+            return add(`${base}.provider`, 'pattern', { pattern: PROVIDER_MODEL_PATTERN.source })
+          }
+          const id = typeof candidate.id === 'string' && candidate.id !== '' ? candidate.id : `${provider}/${model}`
+          if (seen.has(id)) add(`${base}.id`, 'duplicate')
+          seen.add(id)
+          if (String(candidate.label ?? '').trim().length > LIMITS.maxLabel) add(`${base}.label`, 'tooLong', { max: LIMITS.maxLabel })
+          if (withEffort) {
+            const effort = String(candidate.effort ?? '').trim().toLowerCase()
+            if (!EFFORTS.includes(effort)) add(`${base}.effort`, 'enum', { values: EFFORTS.join(' | ') })
+          }
+        })
+      }
+      const noRouteRowIssues = group => issues.every(issue => !issue.field.startsWith(`${group}.candidates[`))
+
+      const lead = src.lead
+      if (!LEAD_STRATEGIES.includes(lead.strategy)) add('lead.strategy', 'enum', { values: LEAD_STRATEGIES.join(' | ') })
+      const leadCandidates = Array.isArray(lead.candidates) ? lead.candidates : []
+      routeCandidates('lead', leadCandidates, true)
+      if (noRouteRowIssues('lead') && leadCandidates.length > 0 && !leadCandidates.some(candidate => candidate?.enabled === true)) add('lead.candidates', 'noneEnabled')
+
+      const worker = src.worker
+      if (!EFFORTS.includes(worker.effort)) add('worker.effort', 'enum', { values: EFFORTS.join(' | ') })
+      const workerCandidates = Array.isArray(worker.candidates) ? worker.candidates : []
+      routeCandidates('worker', workerCandidates, false)
+      if (noRouteRowIssues('worker') && workerCandidates.length > 0 && !workerCandidates.some(candidate => candidate?.enabled === true)) add('worker.candidates', 'noneEnabled')
 
       integer(src.maxFailovers, 'maxFailovers', { min: 0, max: LIMITS.maxFailovers })
       integer(src.stats.retentionDays, 'stats.retentionDays', { min: LIMITS.minRetentionDays, max: LIMITS.maxRetentionDays })
@@ -703,7 +770,7 @@ window.__ModuleLoader__.load({
 
     const zh = {
       'panel.title': '会话接力',
-      'panel.subtitle': '上下文接力守卫：阈值、工作区与复核方，以及交接统计',
+      'panel.subtitle': '上下文接力守卫：阈值、工作区、复核方、Lead 指挥链与干活模型，以及交接统计',
       'tab.label': '页面',
       'tab.overview': '概览',
       'tab.stats': '统计',
@@ -952,6 +1019,29 @@ window.__ModuleLoader__.load({
       'reviewers.label': '显示名称',
       'reviewers.labelPlaceholder': '可选，默认 provider / model',
       'reviewers.addCustom': '添加候选',
+      'settings.lead': 'Lead 指挥链',
+      'settings.leadHint': '按顺序列出 lead 的候选路由与各自的思考强度。这张卡片同时决定 relay_route 的白名单、故障转移顺序与 relay_status 的判定；relay_lead 会返回当前策略会选中的路由。',
+      'lead.strategy': '选择方式',
+      'lead.strategyInherit': '继承（不干预）',
+      'lead.strategyLock': '锁定首个候选',
+      'lead.strategyAvailability': '按可用性顺序',
+      'lead.strategyRoundRobin': '按会话轮询',
+      'lead.strategyHint': '继承：插件不选，会话保持启动时的模型；锁定：匹配会话首个 step 固定到第一个启用候选，relay_route 拒绝切到其他候选；可用性：按顺序取第一个模型目录可见的候选；轮询：按会话轮转候选，把负载分散到不同账号。',
+      'lead.semantics': '「目录可见」只表示 provider 模型目录登记了该模型；额度、凭据与思考档均未探测。lead 负责拆解、指挥、验收、收口，不包办主力实现。',
+      'lead.enabledLabel': '启用候选 {name}',
+      'lead.rank': '第 {n} 顺位',
+      'lead.rankHint': '在已启用候选中的顺序（也是故障转移顺序）',
+      'lead.effort': '思考强度',
+      'lead.effortFor': '候选 {name} 的思考强度',
+      'lead.addLead': '添加 lead 候选',
+      'lead.addWorker': '添加 worker 候选',
+      'settings.worker': '干活模型（Worker）',
+      'settings.workerHint': 'lead 把主力实现交给这个子代理，自己只做拆解、指挥、验收与收口。这里只写配置；relay_worker(action=pick) 会按顺序返回第一个目录可见的账号。',
+      'lead.workerEnabled': '启用干活模型',
+      'lead.workerEnabledHint': '开启后 relay_due 与 relay_status 会给出干活模型；关闭则 lead 自己实现。',
+      'lead.workerEffort': 'worker 思考强度',
+      'lead.workerEffortHint': '写入 relay_due 与 relay_worker 的建议档位',
+      'lead.workerSemantics': '按顺序取第一个目录可见的账号（GLM A 优先，GLM B 备用）；只表示模型目录已登记，不代表额度或凭据可用。',
       'settings.advanced': '高级',
       'settings.advancedHint': '这些选项保留原有守卫行为，一般无需修改。',
       'settings.autoFullAccessTitle': 'bootstrap 自动授予完全访问',
@@ -1063,7 +1153,7 @@ window.__ModuleLoader__.load({
 
     const en = {
       'panel.title': 'Session Relay',
-      'panel.subtitle': 'Context relay guard: thresholds, workspaces and reviewers, plus handoff statistics',
+      'panel.subtitle': 'Context relay guard: thresholds, workspaces, reviewer candidates, the lead command chain and the worker model, plus handoff statistics',
       'tab.label': 'Sections',
       'tab.overview': 'Overview',
       'tab.stats': 'Statistics',
@@ -1312,6 +1402,29 @@ window.__ModuleLoader__.load({
       'reviewers.label': 'Label',
       'reviewers.labelPlaceholder': 'Optional, defaults to provider / model',
       'reviewers.addCustom': 'Add candidate',
+      'settings.lead': 'Lead command chain',
+      'settings.leadHint': 'Lead routes in order, each with its own reasoning effort. This card also decides the relay_route whitelist, the failover order and the relay_status verdict; relay_lead returns the route the strategy would pick now.',
+      'lead.strategy': 'Selection',
+      'lead.strategyInherit': 'Inherit (leave alone)',
+      'lead.strategyLock': 'Lock to first',
+      'lead.strategyAvailability': 'First available',
+      'lead.strategyRoundRobin': 'Round-robin per session',
+      'lead.strategyHint': 'Inherit: the plugin never selects, the session keeps the model it started with. Lock: the first enabled candidate is pinned on the first step and relay_route refuses other candidates. Availability: the first candidate whose model the provider catalog lists. Round-robin: rotate candidates across sessions to spread accounts.',
+      'lead.semantics': '"Listed" only means the provider catalog registers the model; quota, credentials and the reasoning tier are not probed. The lead decomposes, commands, verifies and closes; it does not do the main implementation.',
+      'lead.enabledLabel': 'Enable candidate {name}',
+      'lead.rank': 'No. {n}',
+      'lead.rankHint': 'Order among the enabled candidates (also the failover order)',
+      'lead.effort': 'Effort',
+      'lead.effortFor': 'Effort of candidate {name}',
+      'lead.addLead': 'Add lead candidate',
+      'lead.addWorker': 'Add worker candidate',
+      'settings.worker': 'Worker model',
+      'settings.workerHint': 'The lead hands the main implementation to this subagent and keeps decomposition, command, verification and closure. This card only stores configuration; relay_worker(action=pick) returns the first account the catalog lists.',
+      'lead.workerEnabled': 'Enable the worker model',
+      'lead.workerEnabledHint': 'On: relay_due and relay_status name the worker; off: the lead implements the work itself.',
+      'lead.workerEffort': 'Worker effort',
+      'lead.workerEffortHint': 'Suggested tier written into relay_due and relay_worker',
+      'lead.workerSemantics': 'The first listed account wins (GLM A first, GLM B as backup); listed only means the catalog registers the model — not that quota or credentials work.',
       'settings.advanced': 'Advanced',
       'settings.advancedHint': 'These options keep the original guard behaviour; they rarely need to change.',
       'settings.autoFullAccessTitle': 'Grant full access on bootstrap',
@@ -3479,6 +3592,174 @@ window.__ModuleLoader__.load({
         formError ? h('p', { className: 'sr-error', role: 'alert' }, formError) : null)
     }
 
+
+    /** One lead/worker route row: enable, label, effort (lead only), order, remove. */
+    function RouteRow({ index, route, withEffort, rank, isFirst, isLast, t, locale, onPatch, onMove, onRemove }) {
+      const path = `${route.provider ?? ''}/${route.model ?? ''}`
+      const effort = EFFORTS.includes(route?.effort) ? route.effort : 'high'
+      return h('div', { className: 'sr-row', 'data-disabled': route.enabled === true ? 'false' : 'true' },
+        h('span', { className: 'sr-row-index', 'aria-hidden': true }, String(index + 1)),
+        h('label', { className: 'sr-check-wrap', title: t('lead.enabledLabel', { name: path }) },
+          h('input', {
+            type: 'checkbox',
+            className: 'sr-check',
+            checked: route.enabled === true,
+            'aria-label': t('lead.enabledLabel', { name: path }),
+            onChange: event => onPatch(index, { enabled: event?.target?.checked === true }),
+          })),
+        h('div', { className: 'sr-row-main' },
+          h('div', { className: 'sr-row-title' },
+            h('span', null, route.label ? route.label : path),
+            route.label && route.label !== path ? h('span', { className: 'sr-mono sr-muted' }, path) : null,
+            route.enabled === true
+              ? h(Tag, { tone: 'brand', title: t('lead.rankHint') }, t('lead.rank', { n: formatInt(rank, locale) }))
+              : h(Tag, { tone: 'muted' }, t('reviewers.disabledTag')))),
+        h('div', { className: 'sr-row-actions' },
+          withEffort
+            ? h('select', {
+              className: 'sr-input sr-select sr-input-xs',
+              value: effort,
+              'aria-label': t('lead.effortFor', { name: path }),
+              title: t('lead.effortFor', { name: path }),
+              onChange: event => onPatch(index, { effort: String(event?.target?.value ?? 'high') }),
+            }, EFFORTS.map(item => h('option', { key: item, value: item }, t(EFFORT_LABEL_KEYS[item]))))
+            : null,
+          h(Btn, { icon: true, 'aria-label': t('common.moveUp'), title: t('common.moveUp'), disabled: isFirst, onClick: () => onMove(index, -1) }, '↑'),
+          h(Btn, { icon: true, 'aria-label': t('common.moveDown'), title: t('common.moveDown'), disabled: isLast, onClick: () => onMove(index, 1) }, '↓'),
+          h(Btn, { icon: true, danger: true, 'aria-label': t('common.remove'), title: t('common.remove'), onClick: () => onRemove(index) }, '×')))
+    }
+
+    /** The add bar of a route list; its own form state keeps the draft simple. */
+    /** The add bar of a route list. Form state lives in the panel: the test
+     * harness renders function components outside a hook scope. */
+    function RouteAddBar({ group, withEffort, canAdd, addLabel, providerPlaceholder, form, error, onForm, onAdd, t }) {
+      const enterKey = event => {
+        if (event?.key === 'Enter') {
+          if (event.preventDefault) event.preventDefault()
+          onAdd()
+        }
+      }
+      return h('div', null,
+        h('div', { className: 'sr-addbar' },
+          h(Field, { label: t('reviewers.provider'), htmlFor: `sr-${group}-provider`, children: h(TextInput, { id: `sr-${group}-provider`, name: `${group}.provider`, value: form.provider, placeholder: providerPlaceholder ?? 'p', onChange: value => onForm('provider', value), onKeyDown: enterKey }) }),
+          h(Field, { label: t('reviewers.model'), htmlFor: `sr-${group}-model`, children: h(TextInput, { id: `sr-${group}-model`, name: `${group}.model`, value: form.model, placeholder: 'glm-5.4', onChange: value => onForm('model', value), onKeyDown: enterKey }) }),
+          h(Field, { label: t('reviewers.label'), htmlFor: `sr-${group}-label`, children: h(TextInput, { id: `sr-${group}-label`, name: `${group}.label`, value: form.label, placeholder: t('reviewers.labelPlaceholder'), onChange: value => onForm('label', value), onKeyDown: enterKey }) }),
+          withEffort
+            ? h(Field, {
+              label: t('lead.effort'),
+              htmlFor: `sr-${group}-effort`,
+              children: h('select', {
+                id: `sr-${group}-effort`,
+                name: `${group}.effort`,
+                className: 'sr-input sr-select sr-input-xs',
+                value: form.effort,
+                onChange: event => onForm('effort', String(event?.target?.value ?? 'high')),
+              }, EFFORTS.map(item => h('option', { key: item, value: item }, t(EFFORT_LABEL_KEYS[item])))),
+            })
+            : null,
+          h('div', { className: 'sr-addbar-actions' }, h(Btn, { primary: true, onClick: onAdd, disabled: canAdd !== true }, addLabel))),
+        error === null || error === undefined ? null : h('p', { className: 'sr-error', role: 'alert' }, error))
+    }
+
+    const LEAD_STRATEGY_LABEL_KEYS = {
+      inherit: 'lead.strategyInherit',
+      lock: 'lead.strategyLock',
+      availability: 'lead.strategyAvailability',
+      'round-robin': 'lead.strategyRoundRobin',
+    }
+
+    function LeadCard({ lead, groupIssues, canAdd, form, formError, t, locale, onStrategy, onPatch, onMove, onRemove, onForm, onAdd }) {
+      const candidates = Array.isArray(lead.candidates) ? lead.candidates : []
+      const rankOf = index => candidates.slice(0, index + 1).filter(candidate => candidate?.enabled === true).length
+      return h('section', { className: 'sr-card', 'aria-labelledby': 'sr-lead-title' },
+        h('h3', { className: 'sr-card-title', id: 'sr-lead-title' }, t('settings.lead'), ` (${formatInt(candidates.length, locale)}/${formatInt(LIMITS.maxCandidates, locale)})`),
+        h('p', { className: 'sr-card-hint' }, t('settings.leadHint')),
+        h(IssueList, { items: groupIssues, t }),
+        h('div', { className: 'sr-field' },
+          h('span', { className: 'sr-label', id: 'sr-lead-strategy-label' }, t('lead.strategy')),
+          h('div', { role: 'radiogroup', 'aria-labelledby': 'sr-lead-strategy-label', className: 'sr-row-fields' },
+            LEAD_STRATEGIES.map(strategy => h('label', { key: strategy, className: 'sr-radio', 'data-on': lead.strategy === strategy ? 'true' : 'false' },
+              h('input', {
+                type: 'radio',
+                name: 'lead.strategy',
+                value: strategy,
+                checked: lead.strategy === strategy,
+                onChange: () => onStrategy(strategy),
+              }),
+              t(LEAD_STRATEGY_LABEL_KEYS[strategy])))),
+          h('span', { className: 'sr-hint' }, t('lead.strategyHint'))),
+        h('div', { className: 'sr-note', role: 'note' },
+          h('span', { 'aria-hidden': true }, 'ℹ'),
+          h('span', null, t('lead.semantics'))),
+        h('div', { className: 'sr-list' }, candidates.map((route, index) => h(RouteRow, {
+          key: route.id ?? index,
+          index,
+          route,
+          withEffort: true,
+          rank: rankOf(index),
+          isFirst: index === 0,
+          isLast: index === candidates.length - 1,
+          t,
+          locale,
+          onPatch,
+          onMove,
+          onRemove,
+        }))),
+        candidates.length === 0 ? h('p', { className: 'sr-error' }, t('v.atLeastOne')) : null,
+        h(RouteAddBar, { group: 'lead', withEffort: true, canAdd, addLabel: t('lead.addLead'), providerPlaceholder: 'ollama-b', form, error: formError, onForm, onAdd, t }))
+    }
+
+    function WorkerCard({ worker, groupIssues, canAdd, form, formError, t, locale, onField, onPatch, onMove, onRemove, onForm, onAdd }) {
+      const candidates = Array.isArray(worker.candidates) ? worker.candidates : []
+      const effortKnown = EFFORTS.includes(worker.effort)
+      const rankOf = index => candidates.slice(0, index + 1).filter(candidate => candidate?.enabled === true).length
+      return h('section', { className: 'sr-card', 'aria-labelledby': 'sr-worker-title' },
+        h('h3', { className: 'sr-card-title', id: 'sr-worker-title' }, t('settings.worker')),
+        h('p', { className: 'sr-card-hint' }, t('settings.workerHint')),
+        h(SwitchRow, {
+          id: 'sr-worker-enabled',
+          checked: worker.enabled === true,
+          onChange: value => onField('enabled', value),
+          title: t('lead.workerEnabled'),
+          hint: t('lead.workerEnabledHint'),
+        }),
+        h(IssueList, { items: groupIssues, t }),
+        h('div', { className: 'sr-row-fields' },
+          h('div', { className: 'sr-field sr-field-slim' },
+            h('label', { className: 'sr-label', htmlFor: 'sr-worker-effort' }, t('lead.workerEffort')),
+            h('select', {
+              id: 'sr-worker-effort',
+              name: 'worker.effort',
+              className: 'sr-input sr-select sr-input-xs',
+              value: worker.effort,
+              'aria-invalid': effortKnown ? 'false' : 'true',
+              disabled: worker.enabled !== true,
+              onChange: event => onField('effort', String(event?.target?.value ?? '')),
+            },
+            effortKnown ? null : h('option', { value: worker.effort }, worker.effort),
+            EFFORTS.map(effort => h('option', { key: effort, value: effort }, t(EFFORT_LABEL_KEYS[effort])))),
+            h('span', { className: 'sr-hint' }, t('lead.workerEffortHint')))),
+        h('div', { className: 'sr-note', role: 'note' },
+          h('span', { 'aria-hidden': true }, 'ℹ'),
+          h('span', null, t('lead.workerSemantics'))),
+        h('div', { className: 'sr-list' }, candidates.map((route, index) => h(RouteRow, {
+          key: route.id ?? index,
+          index,
+          route,
+          withEffort: false,
+          rank: rankOf(index),
+          isFirst: index === 0,
+          isLast: index === candidates.length - 1,
+          t,
+          locale,
+          onPatch,
+          onMove,
+          onRemove,
+        }))),
+        candidates.length === 0 ? h('p', { className: 'sr-error' }, t('v.atLeastOne')) : null,
+        h(RouteAddBar, { group: 'worker', withEffort: false, canAdd, addLabel: t('lead.addWorker'), providerPlaceholder: '智谱-glm-a', form, error: formError, onForm, onAdd, t }))
+    }
+
     function AdvancedCard({ draft, issues, t, locale, onField, onGroup }) {
       return h('section', { className: 'sr-card', 'aria-labelledby': 'sr-advanced-title' },
         h('h3', { className: 'sr-card-title', id: 'sr-advanced-title' }, t('settings.advanced')),
@@ -3893,7 +4174,7 @@ window.__ModuleLoader__.load({
 
     /** Inline issues of the form, split by the place they are shown. */
     function classifyIssues(map) {
-      const out = { thresholds: {}, workspaceRows: [], workspaceGroup: [], reviewerGroup: [], fields: {}, other: [] }
+      const out = { thresholds: {}, workspaceRows: [], workspaceGroup: [], reviewerGroup: [], leadGroup: [], workerGroup: [], fields: {}, other: [] }
       for (const [field, text] of map) {
         if (THRESHOLD_KEYS.includes(field)) {
           out.thresholds[field] = text
@@ -3910,6 +4191,14 @@ window.__ModuleLoader__.load({
         }
         if (field === 'reviewers' || field.startsWith('reviewers.') || field.startsWith('reviewers[')) {
           out.reviewerGroup.push({ field, text })
+          continue
+        }
+        if (field === 'lead' || field.startsWith('lead.') || field.startsWith('lead[')) {
+          out.leadGroup.push({ field, text })
+          continue
+        }
+        if (field === 'worker' || field.startsWith('worker.') || field.startsWith('worker[')) {
+          out.workerGroup.push({ field, text })
           continue
         }
         if (field === 'maxFailovers' || field === 'stats.retentionDays' || field === 'stats.rescanMinutes' || field === 'stats.maxSessions') {
@@ -3972,6 +4261,10 @@ window.__ModuleLoader__.load({
       const [probeView, setProbeView] = useState(null)
       const [reviewerForm, setReviewerForm] = useState({ provider: '', model: '', label: '' })
       const [reviewerFormIssue, setReviewerFormIssue] = useState(null)
+      const [leadForm, setLeadForm] = useState({ provider: '', model: '', label: '', effort: 'high' })
+      const [leadFormIssue, setLeadFormIssue] = useState(null)
+      const [workerForm, setWorkerForm] = useState({ provider: '', model: '', label: '' })
+      const [workerFormIssue, setWorkerFormIssue] = useState(null)
       const [contextWindow, setContextWindow] = useState(DEFAULT_CONTEXT_WINDOW)
 
       // --- this page session ---------------------------------------------------
@@ -4276,6 +4569,86 @@ window.__ModuleLoader__.load({
         setReviewerForm({ provider: '', model: '', label: '' })
         setReviewerFormIssue(null)
       }, [patchReviewers])
+
+      // Lead and worker route lists: same edit verbs as a reviewer candidate,
+      // but the lead list also carries the per-candidate effort.
+      const patchLead = useCallback((update) => patchDraft(draft => ({ ...draft, lead: update(draft.lead) })), [patchDraft])
+      const patchWorker = useCallback((update) => patchDraft(draft => ({ ...draft, worker: update(draft.worker) })), [patchDraft])
+      const setLeadStrategy = useCallback((strategy) => patchLead(lead => ({ ...lead, strategy })), [patchLead])
+      const patchLeadCandidate = useCallback((index, patch) => patchLead(lead => ({
+        ...lead,
+        candidates: lead.candidates.map((candidate, position) => (position === index ? { ...candidate, ...patch } : candidate)),
+      })), [patchLead])
+      const removeLeadCandidate = useCallback((index) => patchLead(lead => ({
+        ...lead,
+        candidates: lead.candidates.filter((_candidate, position) => position !== index),
+      })), [patchLead])
+      const moveLeadCandidate = useCallback((index, delta) => patchLead(lead => ({
+        ...lead,
+        candidates: moveItem(lead.candidates, index, delta),
+      })), [patchLead])
+      const addLeadCandidate = useCallback((input) => patchLead(lead => ({
+        ...lead,
+        candidates: [...lead.candidates, { ...newCandidate(lead.candidates, input), effort: EFFORTS.includes(input.effort) ? input.effort : 'high' }],
+      })), [patchLead])
+
+      const setWorkerField = useCallback((key, value) => patchWorker(worker => ({ ...worker, [key]: value })), [patchWorker])
+      const patchWorkerCandidate = useCallback((index, patch) => patchWorker(worker => ({
+        ...worker,
+        candidates: worker.candidates.map((candidate, position) => (position === index ? { ...candidate, ...patch } : candidate)),
+      })), [patchWorker])
+      const removeWorkerCandidate = useCallback((index) => patchWorker(worker => ({
+        ...worker,
+        candidates: worker.candidates.filter((_candidate, position) => position !== index),
+      })), [patchWorker])
+      const moveWorkerCandidate = useCallback((index, delta) => patchWorker(worker => ({
+        ...worker,
+        candidates: moveItem(worker.candidates, index, delta),
+      })), [patchWorker])
+      const addWorkerCandidate = useCallback((input) => patchWorker(worker => ({
+        ...worker,
+        candidates: [...worker.candidates, newCandidate(worker.candidates, input)],
+      })), [patchWorker])
+
+      const setLeadFormValue = useCallback((key, value) => {
+        setLeadFormIssue(null)
+        setLeadForm(previous => ({ ...previous, [key]: value }))
+      }, [])
+      const setWorkerFormValue = useCallback((key, value) => {
+        setWorkerFormIssue(null)
+        setWorkerForm(previous => ({ ...previous, [key]: value }))
+      }, [])
+      /** Validate the add bar, append the candidate, reset the form. */
+      const addLeadFromForm = useCallback(() => {
+        const view = viewRef.current
+        if (view.draft === null) return
+        const provider = String(leadForm.provider ?? '').trim()
+        const model = String(leadForm.model ?? '').trim()
+        const label = String(leadForm.label ?? '').trim()
+        const issue = validateNewCandidate(view.draft.lead.candidates, { provider, model, label })
+        if (issue !== null) {
+          setLeadFormIssue(issue)
+          return
+        }
+        addLeadCandidate({ provider, model, label, effort: leadForm.effort })
+        setLeadForm({ provider: '', model: '', label: '', effort: 'high' })
+        setLeadFormIssue(null)
+      }, [leadForm, addLeadCandidate])
+      const addWorkerFromForm = useCallback(() => {
+        const view = viewRef.current
+        if (view.draft === null) return
+        const provider = String(workerForm.provider ?? '').trim()
+        const model = String(workerForm.model ?? '').trim()
+        const label = String(workerForm.label ?? '').trim()
+        const issue = validateNewCandidate(view.draft.worker.candidates, { provider, model, label })
+        if (issue !== null) {
+          setWorkerFormIssue(issue)
+          return
+        }
+        addWorkerCandidate({ provider, model, label })
+        setWorkerForm({ provider: '', model: '', label: '' })
+        setWorkerFormIssue(null)
+      }, [workerForm, addWorkerCandidate])
 
       // ---- writes --------------------------------------------------------------
       /** The top-bar switch writes at once; an untouched draft field follows it. */
@@ -4695,6 +5068,36 @@ window.__ModuleLoader__.load({
               onProbe: probe,
               onForm: setFormValue,
               onAdd: addCandidate,
+            }),
+            h(LeadCard, {
+              lead: draft.lead,
+              groupIssues: issues.leadGroup,
+              canAdd: draft.lead.candidates.length < LIMITS.maxCandidates,
+              form: leadForm,
+              formError: leadFormIssue === null ? null : t(`v.${leadFormIssue.code}`, leadFormIssue.params),
+              t,
+              locale,
+              onStrategy: setLeadStrategy,
+              onPatch: patchLeadCandidate,
+              onMove: moveLeadCandidate,
+              onRemove: removeLeadCandidate,
+              onForm: setLeadFormValue,
+              onAdd: addLeadFromForm,
+            }),
+            h(WorkerCard, {
+              worker: draft.worker,
+              groupIssues: issues.workerGroup,
+              canAdd: draft.worker.candidates.length < LIMITS.maxCandidates,
+              form: workerForm,
+              formError: workerFormIssue === null ? null : t(`v.${workerFormIssue.code}`, workerFormIssue.params),
+              t,
+              locale,
+              onField: setWorkerField,
+              onPatch: patchWorkerCandidate,
+              onMove: moveWorkerCandidate,
+              onRemove: removeWorkerCandidate,
+              onForm: setWorkerFormValue,
+              onAdd: addWorkerFromForm,
             }),
             h(AdvancedCard, { draft, issues, t, locale, onField: setField, onGroup: setGroupField }),
             h(UpdateCard, { current: version, view: updateView, t, locale, onCheck: force => { void checkUpdate(force) } }),

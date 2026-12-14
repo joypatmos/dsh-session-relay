@@ -9,7 +9,8 @@ import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
 
-import { ROUTES, isRouteFailure } from '../src/protocol.js'
+import { defaultConfig } from '../src/config.js'
+import { isRouteFailure } from '../src/protocol.js'
 import {
   bootstrapText, demoConfig, makeAgent, makeCtx, message, modelInfo, mountPlugin, preStep, prepareProject,
   requestError, scheduleMessage, tempHome,
@@ -130,6 +131,54 @@ test('an unregistered route is skipped: A → C when B has no adapter', async ()
   const stranded = alone.agent()
   assert.equal(await alone.fail(stranded, { provider: 'ollama', failure: QUOTA }), DELEGATED)
   assert.deepEqual(stranded.selections, [])
+})
+
+const ROUTE_P1 = { provider: 'p', model: 'm1', effort: 'high' }
+const ROUTE_P2 = { provider: 'p', model: 'm2', effort: 'high' }
+const ROUTE_Q = { provider: 'p2', model: 'm3', effort: 'max' }
+const SELECT_P2 = { provider: 'p', model: 'm2', reasoningEffort: 'high' }
+const SELECT_Q = { provider: 'p2', model: 'm3', reasoningEffort: 'max' }
+const MULTI_MODEL = {
+  p: [modelInfo('m1'), modelInfo('m2')],
+  p2: [modelInfo('m3')],
+}
+
+/** A verified bootstrap session whose chain carries two models of one provider. */
+function multiModelSetup(candidates = [ROUTE_P1, ROUTE_P2, ROUTE_Q], models = MULTI_MODEL) {
+  return setup({ models, config: { lead: { strategy: 'availability', candidates } } })
+}
+
+test('failover locates the failed model when one provider carries several', async () => {
+  const { fail, agent, plugin } = multiModelSetup()
+  const own = agent()
+  own.model.current = () => ({ provider: 'p', model: 'm2', reasoningEffort: 'high' })
+  await fail(own, { provider: 'p', failure: QUOTA })
+  assert.deepEqual(own.selections, [SELECT_Q], 'p/m2 must not be reselected after it failed')
+  assert.equal(own.followups.length, 1)
+  const [event] = failoverEvents(plugin)
+  assert.deepEqual(event.to, { provider: 'p2', model: 'm3', priority: 'C' })
+  assert.equal(event.meta.fromModel, 'm2')
+  assert.equal(event.meta.exactRoute, true)
+})
+
+test('the last model of a provider is terminal for its own failure', async () => {
+  const { fail, agent, plugin } = multiModelSetup([ROUTE_P1, ROUTE_P2], { p: [modelInfo('m1'), modelInfo('m2')] })
+  const own = agent()
+  own.model.current = () => ({ provider: 'p', model: 'm2', reasoningEffort: 'high' })
+  assert.equal(await fail(own, { provider: 'p', failure: QUOTA }), DELEGATED, 'nothing follows p/m2 in the chain')
+  assert.deepEqual(own.selections, [])
+  assert.deepEqual(failoverEvents(plugin), [])
+})
+
+test('an unknowable current model uses the documented provider fallback and records it', async () => {
+  const { fail, agent, plugin } = multiModelSetup()
+  const own = agent() // current() still answers the default ollama route, not the failing p/m2
+  await fail(own, { provider: 'p', failure: QUOTA })
+  assert.deepEqual(own.selections, [SELECT_P2], 'the fallback starts at the provider and picks the next candidate')
+  const [event] = failoverEvents(plugin)
+  assert.equal(event.meta.fromModelKnown, false)
+  assert.equal(event.meta.exactRoute, false)
+  assert.equal(event.meta.fromModel, '')
 })
 
 test('a failure that is not a route failure never switches', async () => {
@@ -273,5 +322,7 @@ test('relay_route keeps its whitelist: A/B/C only, each with its own effort', as
   assert.equal(own.selections.length, 2)
   assert.equal((await route.execute({ provider: 'ollama' }, { agent: own })).ok, false)
   assert.equal((await route.execute(undefined, {})).ok, false, 'without an owning agent nothing is selected')
-  assert.deepEqual(ROUTES.map(route => route.priority), ['A', 'B', 'C'])
+  assert.deepEqual(defaultConfig().lead.candidates.map(candidate => `${candidate.provider}/${candidate.model}`), [
+    'ollama/deepseek-v4.1-flash:1017', 'ollama-b/deepseek-v4.1-flash:1017', 'deepseek-account/deepseek-flash',
+  ])
 })

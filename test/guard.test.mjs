@@ -250,7 +250,7 @@ test('enabled=false short-circuits the guard but keeps the tools', async () => {
   assert.equal((await preStep(made, { agent: own })).messages.length, 0)
   assert.deepEqual(plugin.stats.recent({ limit: 100 }), [])
   assert.equal(plugin.stats.session(own.session.id), undefined, 'a disabled plugin does not even track the session')
-  assert.deepEqual([...made.tools.keys()], ['relay_status', 'relay_route', 'relay_stats', 'relay_reviewers'])
+  assert.deepEqual([...made.tools.keys()], ['relay_status', 'relay_route', 'relay_lead', 'relay_worker', 'relay_stats', 'relay_reviewers', 'relay_handoff_check'])
   const health = await new Promise(resolve => plugin.router({ url: '/api/dsh-session-relay/health', method: 'GET', headers: {} }, fakeResponse(resolve)))
   assert.equal(health.json().active, false)
 })

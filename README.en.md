@@ -47,11 +47,13 @@ configurable, with a sidebar panel that keeps the statistics and ledgers.
 | Decision gate | Enabled by default for matched workspaces: injects a per-turn rule (independent `source.kind`) requiring `ask_user_question` with 2–4 options for decisions, and attempts at most one nudge on `agent/turn-stopping` (recording `decision_nudge` on success) when the turn's terminal text is not the normalized completion line `已完成，无需决策` |
 | Three lines | Soft / hard / emergency, all adjustable (default 430k / 450k / 480k), validated on both the client and the host |
 | Reviewer candidates | Enable, reorder and add your own provider/model entries; strategy "first available (probed)" or "fixed priority" |
+| Lead command chain | Four strategies (inherit / lock / availability / round-robin); the candidate order is also the failover order, each route carries its own reasoning effort, and a matched non-subagent session is auto-selected at most once (no retry after a failure) |
+| Worker model | Enabled by default: `relay_due` gains a division-of-labour line suggesting a catalog-visible account; `relay_worker` is a read-only probe and never creates a subagent |
 | Panel | Sidebar entry "Session Relay" with four tabs: Overview / Statistics / Settings / Ledger, in Chinese and English, following the light/dark theme |
 | Update check | A read-only Settings button that asks GitHub for the latest release; it only displays, never downloads. The only on-demand network feature |
 | Statistics | By day, session, workspace and reviewer; CSV / JSON export |
 | History backfill | Reads the DSH session logs, multi-frame zstd included; automatic after start, or on demand |
-| Agent tools | `relay_status`, `relay_route`, `relay_stats`, `relay_reviewers` |
+| Agent tools | `relay_status`, `relay_route`, `relay_stats`, `relay_reviewers`, `relay_handoff_check`, `relay_lead`, `relay_worker` |
 
 ### Workspace rules
 
@@ -169,6 +171,31 @@ and `kimi-c` routes — **they are only examples**; replace them with routes and
 The injected relay notice lists the effective reviewer chain in order and states that catalog visibility only means
 the model is registered.
 
+### Lead command chain and worker model
+
+The **Lead command chain** decides how the session's main model is picked; the candidate order is also the failover
+order, and each candidate carries its own reasoning effort:
+
+| Strategy | Behaviour |
+| --- | --- |
+| `inherit` (default) | The plugin selects nothing; the session keeps its startup model (same behaviour as before) |
+| `lock` | The first step is pinned to the first enabled candidate; `relay_route` refuses the others, while failover still walks the whole chain |
+| `availability` | Takes the first candidate the provider catalog lists whose declared efforts include the configured tier; otherwise keeps the current model and warns once |
+| `round-robin` | An in-process cursor rotates the starting candidate across sessions, then walks forward to the first catalog-visible one; it resets when the process restarts |
+
+- Auto-selection only happens on `agent/pre-step` of a matched **non-subagent** session, **at most once per session**:
+  no catalog-visible candidate, no host `model.select`, a refused selection or a thrown error are never retried on a
+  later step; a config hot-reload lets the next step try again.
+- The `round-robin` cursor is consumed per **session**, not per step (failures and refusals do not consume an extra slot).
+- `relay_route` only accepts candidates of the configured chain, and the effort must match the route's configured tier.
+
+The **worker model** is enabled by default (`worker.enabled: true`); its default candidates are `glm-5.4` under
+`智谱-glm-a` and `智谱-glm-b`. When enabled, `relay_due` gains a "division of labour (lead command chain)" line
+telling the lead to call `relay_worker(action=pick)` and then create the implementation subagent with an explicit
+provider / model. Without those providers, change the candidates in Settings or turn the role off; `relay_worker`
+only returns advice and **never** creates a subagent. Catalog visibility still does not prove quota, credentials or
+the reasoning tier.
+
 ### Panel
 
 Click "Session Relay" in the sidebar to open the panel. The header carries the version, the enabled switch, a manual
@@ -179,7 +206,7 @@ refresh and the auto-refresh interval (5 / 15 / 30 / 60 s / off). The chosen int
 | --- | --- |
 | Overview | 4 KPIs (monitored sessions, relay due (hard line), handoffs, average active time), the latest 20 sessions, the latest 30 events, a backfill status strip with a "Backfill history" button |
 | Statistics | Range switch (24 hours / 7 days / 30 days / all), a column chart by day (relay due / handoffs), tables by workspace, by reviewer and the session detail, CSV export (session detail) or JSON export (the whole statistics result) |
-| Settings | General, thresholds, workspace rules, reviewer candidates, advanced options; a sticky save bar (Save / Discard changes / Reset to defaults) |
+| Settings | General, thresholds, workspace rules, reviewer candidates, lead command chain, worker model, advanced options; a sticky save bar (Save / Discard changes / Reset to defaults) |
 | Ledger | The handoff document ledger (RELAY_STATUS, reviewer, verdict, sha256, approval time, old session; path and sha can be copied) and the event ledger (filter by kind, latest 100) |
 
 ### History backfill
@@ -254,7 +281,9 @@ curl -s "<gui-url>/api/dsh-session-relay/health"
 2. Adjust the three lines if you need to. A line set too low triggers relays constantly; the minimum is 10,000.
 3. Under **Reviewer candidates**, replace the example candidates with your own provider / model, choose the strategy
    and the effort, save, then press "Probe" to see the catalog visibility.
-4. Go back to **Overview** and press "Backfill history" to import the existing session logs. From then on the plugin
+4. Under **Lead command chain** pick the strategy (the default `inherit` leaves the session model alone) and the
+   per-route effort; under **Worker model** keep the defaults only if `智谱-glm-a` / `智谱-glm-b` exist in your setup.
+5. Go back to **Overview** and press "Backfill history" to import the existing session logs. From then on the plugin
    backfills automatically 30 seconds after start, and incrementally on the rescan interval.
 
 ## How it works
@@ -348,14 +377,28 @@ records `handoff_seen` (`meta.gate=deny`, `meta.code`) — **the auto-grant is d
 and the receipt, so it raises the cost of a missing or inconsistent review but cannot prove a review happened.
 See [Security and privacy](#security-and-privacy).
 
+#### Pre-flight before scheduling (`relay_handoff_check`)
+
+The bootstrap approval gate runs only when the **next session starts (turn 1 / step 1)**. When the reviewer receipt lacks
+its ` ```yaml ` verdict block, was edited after the approval, or the approval record is missing, scheduling anyway wastes a
+scheduling round and leaves an abandoned session that was never elevated.
+
+The recommended order before scheduling is therefore: `approve` → `relay_handoff_check` (must return `ok: true`) →
+`schedule_create(target=new_once, +1min)`. `relay_handoff_check` is a read-only dry-run tool that reuses the path, bounded-read
+and binding checks of `src/handoff-gate.js` — the same rules as the gate: it writes no file or ledger entry, grants nothing and
+never relaxes the gate — and on a denial names the fix for the first reason code.
+
 ### Route failover (`agent/request-error`)
 
 It applies to **verified bootstrap sessions only**: on a route failure (quota, authentication, rate limit, credentials,
-transport, 5xx, …) the plugin takes the next registered route along the built-in chain, switches to it, queues one
-follow-up message so the model continues, and records `failover`. A session is switched at most `maxFailovers` times
-(default 2). A failure that is not a route failure switches nothing; the end of the chain is terminal.
+transport, 5xx, …) the plugin takes the next registered route along the configured lead chain, switches to it, queues
+one follow-up message so the model continues, and records `failover`. A session is switched at most `maxFailovers`
+times (default 2). A failure that is not a route failure switches nothing; the end of the chain is terminal.
 
-The built-in chain (still a built-in constant, not configurable):
+The chain comes from Settings → Lead command chain (the defaults are exactly the three routes below; the order is
+configurable). When one provider carries several models, the plugin locates the exact failing model returned by
+`current()` and **never** reselects it; only when that model is unknowable does it fall back to the provider's first
+candidate, recording `meta.fromModelKnown` / `meta.exactRoute` in the ledger.
 
 | Priority | provider | model | effort |
 | --- | --- | --- | --- |
@@ -368,11 +411,14 @@ The built-in chain (still a built-in constant, not configurable):
 | Tool | Parameters | Purpose |
 | --- | --- | --- |
 | `relay_status` | none | Reads the relay state of this session: pressure and the three lines, `state` (`NORMAL` / `SOFT` / `RELAY_DUE` / `UNKNOWN`), whether the notice was injected, whether it is a bootstrap session, the permission preset, whether the current route is on the whitelist, the matched workspace, the reviewer catalog, a statistics summary, the persistence mode and the backfill status |
-| `relay_route` | `{provider, model, reasoningEffort?}` | Selects the lead route for the next model step. Accepts A / B / C of the table above only; `reasoningEffort` is omitted or equal to the route's effort; the provider must be registered |
+| `relay_route` | `{provider, model, reasoningEffort?}` | Selects the lead route for the next model step. Accepts the configured lead chain only (the defaults are A / B / C above; `lock` allows only the first enabled candidate); `reasoningEffort` is omitted or equal to the route's effort; the provider must be registered |
 | `relay_stats` | `{action: summary\|sessions\|ledger, range?, limit?}` | The aggregate (default `summary` + `all`), the session list or the latest events; `limit` is 1–500 |
 | `relay_reviewers` | `{action: list\|pick}` | Lists the candidates with `catalogAvailable`; `pick` selects one by the strategy, records `reviewer_pick` on success and returns the hint for creating the read-only review subagent |
+| `relay_handoff_check` | `{handoff, sha256?, approval_suffix?}` | Read-only pre-flight before scheduling: reuses `src/handoff-gate.js` and the bootstrap gate's own rules to check that the handoff, approval record and reviewer receipt bind; grants nothing and writes no ledger row. Returns `ok: true` with the `proof` on success, otherwise `reasons` (`review-verdict-block-missing`, `review-sha-mismatch`, `approval-missing`, `handoff-sha-mismatch`, `expected-sha-invalid`, …) plus a `next` hint |
+| `relay_lead` | `{probe?}` | Read-only view of the lead strategy, candidates (with catalog facts), the candidate it would pick now, whether the current session route is allowed, and the worker role; `probe: true` refreshes the catalog cache first |
+| `relay_worker` | `{action: list\|pick}` | Read-only probe of the worker candidates; `pick` returns the first catalog-visible account whose effort is supported, and **never** creates a subagent |
 
-The four tools are not affected by the `enabled` switch.
+The seven tools are not affected by the `enabled` switch.
 
 ## Configuration
 
@@ -397,6 +443,22 @@ Every field has a built-in default; day to day you change them on the Settings t
       { "id": "kimi-a/k3.1-pro", "provider": "kimi-a", "model": "k3.1-pro", "label": "Kimi A · K3.1 Pro", "enabled": true },
       { "id": "kimi-b/k3.1-pro", "provider": "kimi-b", "model": "k3.1-pro", "label": "Kimi B · K3.1 Pro", "enabled": true },
       { "id": "kimi-c/k3.1-pro", "provider": "kimi-c", "model": "k3.1-pro", "label": "Kimi C · K3.1 Pro", "enabled": true }
+    ]
+  },
+  "lead": {
+    "strategy": "inherit",
+    "candidates": [
+      { "id": "ollama/deepseek-v4.1-flash:1017", "provider": "ollama", "model": "deepseek-v4.1-flash:1017", "label": "A · Ollama · DeepSeek V4.1 Flash", "effort": "high", "enabled": true },
+      { "id": "ollama-b/deepseek-v4.1-flash:1017", "provider": "ollama-b", "model": "deepseek-v4.1-flash:1017", "label": "B · Ollama B · DeepSeek V4.1 Flash", "effort": "high", "enabled": true },
+      { "id": "deepseek-account/deepseek-flash", "provider": "deepseek-account", "model": "deepseek-flash", "label": "C · DeepSeek Account · Flash", "effort": "max", "enabled": true }
+    ]
+  },
+  "worker": {
+    "enabled": true,
+    "effort": "high",
+    "candidates": [
+      { "id": "智谱-glm-a/glm-5.4", "provider": "智谱-glm-a", "model": "glm-5.4", "label": "智谱 GLM A · GLM-5.4", "enabled": true },
+      { "id": "智谱-glm-b/glm-5.4", "provider": "智谱-glm-b", "model": "glm-5.4", "label": "智谱 GLM B · GLM-5.4", "enabled": true }
     ]
   },
   "policy": {
@@ -428,11 +490,19 @@ Every field has a built-in default; day to day you change them on the Settings t
 | `autoFullAccess` | `true` | boolean | Whether a verified bootstrap is granted full access |
 | `autoFailover` | `true` | boolean | Whether to switch routes on a route failure |
 | `maxFailovers` | `2` | integer 0–5 | Maximum switches per session |
-| `excludeSubagents` | `true` | boolean | Subagent sessions are neither injected, failed over nor counted |
+| `excludeSubagents` | `true` | boolean | Subagent sessions are neither injected, failed over nor counted; lead auto-selection also skips them |
+| `lead.strategy` | `inherit` | `inherit` \| `lock` \| `availability` \| `round-robin` | The lead selection strategy; the candidate order is also the failover order |
+| `lead.candidates` | 3 default candidates (A/B/C) | 1–8 entries, at least 1 enabled | The ordered candidate list, each with its own `effort` |
+| `lead.candidates[].effort` | per candidate (A/B `high`, C `max`) | `off` \| `low` \| `medium` \| `high` \| `max` | The route's reasoning tier; `relay_route` checks it matches |
+| `lead.candidates[].provider` / `.model` | — | `^[\p{L}\p{N}._:/@+-]{1,80}$` (Unicode) | Provider route id and model id |
+| `lead.candidates[].id` / `.label` / `.enabled` | `provider/model` / `provider / model` / `true` | as the reviewer candidates | Candidate id, display label and switch |
+| `worker.enabled` | `true` | boolean | Whether the worker role is enabled; enabling it changes the `relay_due` copy |
+| `worker.effort` | `high` | `off` \| `low` \| `medium` \| `high` \| `max` | The shared reasoning tier of the worker |
+| `worker.candidates` | `glm-5.4` under `智谱-glm-a` / `智谱-glm-b` | 1–8 entries, at least 1 enabled | Takes the first catalog-visible account whose effort is supported |
 | `reviewers.strategy` | `first-available` | `first-available` \| `priority` | The reviewer selection strategy |
 | `reviewers.effort` | `high` | `off` \| `low` \| `medium` \| `high` \| `max` | The reasoning tier written into the relay notice and the `relay_reviewers` hint |
 | `reviewers.candidates` | 3 example candidates | 1–8 entries, at least 1 enabled | The ordered candidate list |
-| `reviewers.candidates[].provider` / `.model` | — | `^[A-Za-z0-9._:/@+-]{1,80}$` | Provider route id and model id |
+| `reviewers.candidates[].provider` / `.model` | — | `^[\p{L}\p{N}._:/@+-]{1,80}$` (Unicode; CJK provider ids allowed) | Provider route id and model id |
 | `reviewers.candidates[].id` | `provider/model` | ≤ 160 characters, unique | Candidate id |
 | `reviewers.candidates[].label` | `provider / model` | ≤ 80 characters | Display label |
 | `reviewers.candidates[].enabled` | `true` | boolean | Whether the candidate takes part in the selection |
@@ -671,10 +741,11 @@ plugin never makes a model inference call.
 
 ### Known limitations (current behaviour)
 
-- "Probe" of a reviewer is catalog visibility only; quota, credentials and reasoning tier are unverified.
-- The route chain A / B / C and their efforts are built-in constants; they cannot be changed in the panel.
+- "Probe" of a reviewer or a lead/worker route is catalog visibility only; quota, credentials and the reasoning tier are unverified.
+- The lead chain and its per-route efforts live under Settings → Lead command chain (the defaults are the same A / B / C); `lead.strategy` defaults to `inherit`, so the plugin never changes the session model on its own.
 - The soft line is only displayed in the state of `relay_status`.
-- The failover applies to verified bootstrap sessions only.
+- The failover applies to verified bootstrap sessions only; with several models under one provider it locates the actual failing model and falls back only when that is unknowable (recorded in the ledger).
+- **`worker.enabled` defaults to on**: after upgrading, `relay_due` gains a division-of-labour line; change the candidates or turn the role off when `智谱-glm-a` / `智谱-glm-b` are absent.
 - Full access only honours **exact paths** in the host authorization file and only for `path` rules; the file must be
   maintained by the user, and the plugin offers no way to create or edit it. It bypasses the approval gate; see
   [Security and privacy](#security-and-privacy).
@@ -699,13 +770,28 @@ plugin never makes a model inference call.
 - A real probe of quota and credentials (it needs a real call).
 - The `round-robin` reviewer strategy.
 - Authentication and an explicit opt-in for non-loopback deployments.
-- A configurable route chain.
-- A configurable review rubric and a `relay_handoff_check` tool (A2); the semantic review stays with an external
-  reviewer subagent.
+- The `round-robin` reviewer strategy (the lead chain already has `round-robin`).
+- A configurable review rubric (the semantic review stays with an external reviewer subagent); the read-only pre-flight
+  tool `relay_handoff_check` shipped in 0.5.0.
 - Presentation and filtering of `handoff_seen`; screenshots and further polish of the light/dark themes.
 
 Not planned (non-goals): replacing the project script `session_relay.py`, creating review subagents automatically,
 a file-system browser, multi-user / remote authentication, self-update.
+
+## Upgrading from 0.4.5
+
+- **New `lead` / `worker` config sections**: both have built-in defaults and need no migration; `lead.strategy`
+  defaults to `inherit`, so the main model behaves exactly as in 0.4.5.
+- **`worker.enabled` defaults to on**: after upgrading, `relay_due` for a matched workspace gains a
+  "division of labour (lead command chain)" line telling the lead to call `relay_worker(action=pick)` before creating
+  the implementation subagent. Without the default `智谱-glm-a` / `智谱-glm-b`, change the candidates under
+  Settings → Worker model or turn the role off.
+- **The provider / model pattern is now Unicode**: CJK provider ids such as `智谱-glm-a` can be saved; existing ASCII
+  values are unaffected.
+- **New read-only tools `relay_lead` / `relay_worker`** and two new Settings cards (Lead command chain / Worker
+  model); the tool count is now 7.
+- **More precise failover**: with several models under one provider the plugin no longer reselects the model that just
+  failed, and records `meta.fromModel` / `meta.exactRoute` in the ledger.
 
 ## Upgrading from 0.4.0
 
@@ -809,6 +895,7 @@ schema against the real `@deepseek-ai/schemastery` when it resolves and skips ot
 | `test/backfill.test.mjs` | Multi-frame log parsing, the watermark, repeated backfills, `bootstrap_seen`, a read-only sample of the real store (skipped when absent) |
 | `test/handoffs.test.mjs` | Ledger scan, approval parsing, sha de-duplication, scan bounds |
 | `test/reviewers.test.mjs` | Both strategies, the catalog cache, the `catalogAvailable` / `probed` semantics |
+| `test/lead.test.mjs` | The four lead strategies, worker selection, both read-only tools, the `relay_due` division-of-labour line, one attempt per session (no retry), the round-robin cursor, config-driven failover |
 | `test/api.test.mjs` | Status codes of every route, the same-origin guard, body rules, error sanitising, and the read-only `fullAccess` boundary (HTTP drops it, `/state` reports the host file) |
 | `test/host-wiring.test.mjs` | Route registration and removal, config editor wiring, assembly in both persistence modes |
 | `test/native-schema.test.mjs` | Defaults, volatile fields and bounds of the schema against the real schemastery |
@@ -822,17 +909,18 @@ backfill would make of them. It writes nothing, and its output names no path, us
 
 | Path | Role |
 | --- | --- |
-| `index.js` | Host entry: configuration, guard, bootstrap grant, failover, the four tools, HTTP routes |
+| `index.js` | Host entry: configuration, guard, bootstrap grant, lead selection, failover, the seven tools, HTTP routes |
 | `client.js` | Client entry: sidebar entry, main panel, copy and styles |
 | `src/config.js` | Defaults, semantic validation, schema, file fallback |
 | `src/workspaces.js` | Workspace matching and cache |
-| `src/protocol.js` | Markers, decoding and builders of the injected messages; the built-in route chain |
+| `src/protocol.js` | Markers, decoding and builders of the injected messages (the route chain is driven by the configuration) |
 | `src/handoff-gate.js` | Bootstrap approval gate: threefold path checks, bounded reads, receipt binding |
 | `src/stats.js` | Event ledger, session index, aggregates |
 | `src/backfill.js` | Session-log listing and parsing |
 | `src/zstd-frames.js` | Multi-frame zstd decoding |
 | `src/handoffs.js` | Handoff document scan |
 | `src/reviewers.js` | Reviewer candidates, catalog visibility, selection strategy |
+| `src/lead.js` | Lead strategies (inherit / lock / availability / round-robin), the candidate directory and worker account selection |
 | `src/http.js` | Same-origin guard, route table, shared JSON and error handling |
 | `locale/{zh,en}.json` | Title and description shown in Plugin Manager |
 | `docs/DETAIL.md` | Plugin detail page |

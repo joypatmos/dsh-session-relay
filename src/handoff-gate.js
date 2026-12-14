@@ -362,6 +362,82 @@ function evaluateAt(base, info, approvalSuffix) {
 }
 
 /**
+ * Read-only pre-flight check of the handoff, its approval record and the
+ * bound reviewer receipt against a workspace root. Uses the exact same path,
+ * bounded-read and binding rules as `evaluateBootstrap`, without writing any
+ * file or ledger entry.
+ *
+ * @param {{ root?: string, handoff?: string, sha256?: string, approvalSuffix?: string }} options
+ * @returns {{ ok: false, status: 'deny', handoff: string, sha: string|null, reasons: Array<{code: string, message: string}> }
+ *   | { ok: true, status: 'grant', handoff: string, sha: string, proof: object }}
+ */
+export function checkApproval({ root, handoff, sha256, approvalSuffix = '.approval.json' } = {}) {
+  const handoffRel = typeof handoff === 'string' ? handoff.trim() : ''
+  const fail = (sha, reasons, rel = handoffRel) => ({
+    ok: false,
+    status: 'deny',
+    handoff: rel,
+    sha,
+    reasons: reasons.slice(0, REASON_LIMIT),
+  })
+
+  const resolvedHandoff = resolveFile({ root, base: root, path: handoff })
+  if (!resolvedHandoff.ok) return fail(null, [pathReason('handoff', resolvedHandoff.code)])
+
+  const relHandoff = relative(root, resolvedHandoff.abs).split(sep).join('/') || handoffRel
+  const handoffRead = readBounded(resolvedHandoff, HANDOFF_MAX_BYTES)
+  if (!handoffRead.ok) return fail(null, [pathReason('handoff', handoffRead.code)], relHandoff)
+  const actualSha = createHash('sha256').update(handoffRead.buffer).digest('hex')
+
+  if (sha256 !== undefined && sha256 !== null) {
+    if (!isSha256(sha256)) {
+      return fail(actualSha, [reason('expected-sha-invalid', '调用方给的 sha256 不是 64 位十六进制')], relHandoff)
+    }
+    if (sha256.trim().toLowerCase() !== actualSha) {
+      return fail(actualSha, [reason('handoff-sha-mismatch', '调用方给的 sha256 与实际 handoff 不一致')], relHandoff)
+    }
+  }
+
+  const approvalCandidate = resolveFile({ root, base: root, path: `${resolvedHandoff.abs}${approvalSuffix}` })
+  if (!approvalCandidate.ok) {
+    if (approvalCandidate.code === 'missing') {
+      return fail(actualSha, [reason('approval-missing', `审批记录不存在（${approvalSuffix}）；先运行 approve 生成审批记录`)], relHandoff)
+    }
+    return fail(actualSha, [pathReason('approval', approvalCandidate.code)], relHandoff)
+  }
+  const approvalRead = readBounded(approvalCandidate, APPROVAL_MAX_BYTES)
+  if (!approvalRead.ok) return fail(actualSha, [pathReason('approval', approvalRead.code)], relHandoff)
+
+  let approval
+  try {
+    approval = JSON.parse(approvalRead.buffer.toString('utf8'))
+  } catch {
+    return fail(actualSha, [reason('approval-unreadable', '审批记录不是合法 JSON')], relHandoff)
+  }
+  if (approval === null || typeof approval !== 'object' || Array.isArray(approval)) {
+    return fail(actualSha, [reason('approval-unreadable', '审批记录必须是 JSON 对象')], relHandoff)
+  }
+
+  const binding = checkBinding({ base: root, handoffAbs: resolvedHandoff.abs, actualSha, approval })
+  if (binding.reasons.length > 0) return fail(actualSha, binding.reasons, relHandoff)
+
+  return {
+    ok: true,
+    status: 'grant',
+    handoff: relHandoff,
+    sha: actualSha,
+    proof: {
+      handoff: relHandoff,
+      sha: actualSha,
+      reviewer: approval.reviewer.trim(),
+      verdict: READY_VERDICT,
+      relayId: typeof approval.relay_id === 'string' ? approval.relay_id : null,
+      review: binding.review,
+    },
+  }
+}
+
+/**
  * Evaluate a bootstrap prompt.
  *
  * @param {{ root?: string, cwd?: string, prompt?: string, approvalSuffix?: string }} options

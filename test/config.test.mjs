@@ -38,6 +38,14 @@ test('defaults match the documented v0.2.0 values', () => {
       { id: 'kimi-c/k3.1-pro', provider: 'kimi-c', model: 'k3.1-pro', label: 'Kimi C · K3.1 Pro', enabled: true },
     ],
   })
+  assert.equal(config.lead.strategy, 'inherit')
+  assert.deepEqual(config.lead.candidates.map(candidate => `${candidate.provider}/${candidate.model}@${candidate.effort}`), [
+    'ollama/deepseek-v4.1-flash:1017@high', 'ollama-b/deepseek-v4.1-flash:1017@high', 'deepseek-account/deepseek-flash@max',
+  ])
+  assert.equal(config.worker.enabled, true)
+  assert.deepEqual(config.worker.candidates.map(candidate => `${candidate.provider}/${candidate.model}`), [
+    '智谱-glm-a/glm-5.4', '智谱-glm-b/glm-5.4',
+  ])
   assert.deepEqual(config.decision, { enabled: true, enforce: true })
   assert.deepEqual(config.stats, { retentionDays: 180, maxSessions: 2_000, rescanMinutes: 5, autoBackfill: true })
   assert.deepEqual(config.ui, { refreshMs: 15_000 })
@@ -130,6 +138,33 @@ test('reviewer strategy and effort are enums; effort is case-normalized', () => 
   assert.deepEqual(codes(validateConfig({ reviewers: { strategy: 'lottery', effort: 5 } })), ['reviewers.strategy:enum', 'reviewers.effort:enum'])
   assert.equal(validateConfig({ reviewers: { effort: ' MAX ' } }).config.reviewers.effort, 'max')
   assert.equal(validateConfig({ reviewers: { strategy: 'priority' } }).config.reviewers.strategy, 'priority')
+})
+
+test('lead: strategy enum, per-route effort, CJK provider ids, at least one enabled', () => {
+  assert.deepEqual(codes(validateConfig({ lead: { strategy: 'lottery' } })), ['lead.strategy:enum'])
+  assert.deepEqual(codes(validateConfig({ lead: { candidates: [] } })), ['lead.candidates:count'])
+  assert.deepEqual(codes(validateConfig({ lead: { candidates: [{ provider: 'p', model: 'm', effort: 'ultra' }] } })), ['lead.candidates[0].effort:enum'])
+  assert.deepEqual(codes(validateConfig({ lead: { candidates: [{ provider: 'bad provider', model: 'm' }] } })), ['lead.candidates[0].provider:pattern'])
+  assert.deepEqual(codes(validateConfig({ lead: { candidates: [{ provider: 'p', model: 'm', enabled: false }] } })), ['lead.candidates:none_enabled'])
+  const cjk = validateConfig({ lead: { strategy: 'lock', candidates: [{ provider: '智谱-glm-a', model: 'glm-5.4' }] } })
+  assert.equal(cjk.ok, true)
+  assert.equal(cjk.config.lead.candidates[0].effort, 'high', 'a missing effort defaults to high')
+  assert.equal(cjk.config.lead.candidates[0].label, '智谱-glm-a / glm-5.4')
+  assert.equal(validateConfig({ lead: { candidates: [{ provider: 'p', model: 'm', effort: ' MAX ' }] } }).config.lead.candidates[0].effort, 'max')
+})
+
+test('worker: one effort for the list, candidates validated like reviewers', () => {
+  assert.deepEqual(codes(validateConfig({ worker: { enabled: 'yes' } })), ['worker.enabled:not_boolean'])
+  assert.deepEqual(codes(validateConfig({ worker: { effort: 'ultra' } })), ['worker.effort:enum'])
+  assert.deepEqual(
+    validateConfig({ worker: { candidates: [{ provider: 'p', model: 'm', effort: 'max' }] } }).warnings.map(issue => `${issue.field}:${issue.code}`),
+    ['worker.candidates[0].effort:unknown_field'],
+  )
+  assert.deepEqual(codes(validateConfig({ worker: { candidates: [] } })), ['worker.candidates:count'])
+  const disabled = validateConfig({ worker: { enabled: false, effort: 'max', candidates: [{ provider: 'p', model: 'm' }] } })
+  assert.equal(disabled.ok, true)
+  assert.equal(disabled.config.worker.enabled, false)
+  assert.equal(disabled.config.worker.candidates[0].provider, 'p')
 })
 
 test('policy strings and the approval suffix', () => {
@@ -411,7 +446,7 @@ test('buildConfigSchema mirrors the semantic bounds (verified against the real s
   })
   const schema = buildConfigSchema(Schema)
   assert.equal(typeof schema, 'object')
-  assert.equal(calls.filter(call => call === 'volatile()').length, 15, 'every top-level field is volatile')
+  assert.equal(calls.filter(call => call === 'volatile()').length, 17, 'every top-level field is volatile')
   assert.ok(calls.includes('step(1000)') && calls.includes('min(10000)') && calls.includes('max(1048576)'))
   assert.ok(calls.includes('pattern(^[A-Za-z0-9._-]{1,64}$)'))
 })

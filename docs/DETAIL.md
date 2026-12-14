@@ -14,19 +14,23 @@ A DeepSeek Harness plugin that tells the model to hand a session over to a fresh
   已提权的会话不回滚。`project-id` 规则不可授权，cwd 包含该文件的会话也不会被提权。
 - **三条阈值**：软线 / 硬线 / 紧急线均可调，保存后热生效。
 - **复核方候选**：可选、可排序、可自定义 provider / model；支持「任意已注册（自动探测）」与「固定优先级」两种策略。
+- **Lead 指挥链**：继承 / 锁定 / 可用性 / 轮询四种策略；候选顺序即故障转移顺序，每条路由自带思考强度；命中工作区的非子代理会话每会话自动选择一次，失败不按 step 重试，轮询游标按会话而非 step 推进。
+- **干活模型（worker）**：默认开启；`relay_due` 会写入分工行，建议先 `relay_worker(action=pick)` 再派实现子代理。`relay_worker` 只读，绝不创建子代理。
 - **bootstrap 提权**：由 schedule 投递、且 handoff 文件、审批记录与复核回执按 sha256 完整绑定的会话，才会自动授予完全访问。
   路径做词法 + 实路径双重 containment 并拒绝符号链接；三类文件都有大小上限，打开时核对 `dev` / `ino`、读取时校验未变化。拒绝的只是自动提权。
   判定逻辑集中在 `src/handoff-gate.js`。
-- **路由故障转移**：路由失败时按 A → B → C 有界切换（仅对已校验的 bootstrap 会话）。
+- **路由故障转移**：路由失败时沿配置的 Lead 链有界切换（仅对已校验的 bootstrap 会话）；同一 provider 多模型时按实际失败 model 定位，不重选刚失败的模型。
 - **统计与台账**：按日 / 会话 / 工作区 / 复核方的统计，事件台账与 HANDOFF 文件台账，可回填已有会话日志。
 - **检查更新**：设置页的只读按钮，按需请求 GitHub 最新 Release 并与当前版本比较；只展示、不下载，结果缓存 10 分钟。
-- **Agent 工具**：`relay_status`、`relay_route`、`relay_stats`、`relay_reviewers`。
+- **Agent 工具**：`relay_status`、`relay_route`、`relay_stats`、`relay_reviewers`、`relay_handoff_check`（只读封包前预检，与 bootstrap 门禁同口径，不授权、不写台账）、`relay_lead` 与 `relay_worker`（只读查看 Lead 策略与干活模型候选）。
 
 ## 用法
 
 1. 在侧边栏点击「会话接力」打开面板。
 2. 在「设置 → 工作区规则」里添加自己的路径规则或项目标记规则，保存。
 3. 按需调整阈值；在「复核方候选」里把示例候选换成自己已注册的 provider / model，保存后点「探测」。
+4. 在「Lead 指挥链」选择策略（默认 `inherit` 不改会话模型）与每条路由的思考强度；没有默认的
+   `智谱-glm-a` / `智谱-glm-b` 时，在「干活模型」里改候选或关闭。
 4. 在「概览」点「回填历史」导入已有会话日志。启动 30 秒后也会自动回填。
 
 ## 关闭后
@@ -39,7 +43,9 @@ A DeepSeek Harness plugin that tells the model to hand a session over to a fresh
 - 复核方的「探测」只表示模型目录里登记了该模型，**不代表额度或凭据可用**；插件从不发起真实调用来验证。
 - 0.2.x 的旧审批没有回执绑定，不再自动提权（`approval-review-unbound`）：重新复核并写入带绑定的审批，或由用户手工授权。
 - 「完全权限」只认宿主授权文件里的精确路径，且只能授权 `path` 规则；HTTP 配置不接受 `fullAccess`。它不经审批门禁，且文件必须由用户维护。只对可信路径启用。
-- 路由链 A / B / C 是内置常量，不能修改。软线只用于状态展示。故障转移只对已校验的 bootstrap 会话生效。
+- Lead 链在「设置 → Lead 指挥链」配置，默认仍是 A / B / C；`lead.strategy` 默认 `inherit`。软线只用于状态展示。
+  故障转移只对已校验的 bootstrap 会话生效，同一 provider 多模型时按实际失败 model 定位。
+- `worker.enabled` 默认开启，升级后 `relay_due` 会多一行分工提示；没有对应 provider 时请改候选或关闭。
 - 「累计交接」来自工作区里 `docs` 下的 `HANDOFF_*.md` 文件扫描，没有这些文件时为 0。
 - 接口没有鉴权，只适用于本机回环地址的部署；写请求需带同源 `Origin` 或经服务端自己的回环地址到达
   （Desktop 外壳转发时会删掉 `Origin`）；Web 服务绑定非回环地址时所有写操作都会被拒绝。
@@ -60,20 +66,23 @@ A DeepSeek Harness plugin that tells the model to hand a session over to a fresh
   rolls a lifted session back. `project-id` rules cannot be authorized, and a cwd containing the file is never lifted.
 - **Three lines**: soft / hard / emergency, adjustable, applied without a restart.
 - **Reviewer candidates**: enable, reorder, add your own provider / model; strategies "first available (probed)" and "fixed priority".
+- **Lead command chain**: inherit / lock / availability / round-robin; the candidate order is also the failover order, each route carries its own reasoning effort, and a matched non-subagent session is auto-selected at most once (no per-step retry; the round-robin cursor advances per session, not per step).
+- **Worker model**: enabled by default; `relay_due` adds a division-of-labour line suggesting `relay_worker(action=pick)` before spawning the implementation subagent. `relay_worker` is read-only and never creates a subagent.
 - **Bootstrap grant**: a scheduled bootstrap whose handoff, approval record and reviewer receipt bind completely by
   sha256 is granted full access. Paths pass lexical and realpath containment and may not be a symlink; all three
   files have a size cap and the read verifies they did not change. Only the auto-grant is denied, never execution.
   The decision lives in `src/handoff-gate.js`.
-- **Route failover**: bounded A → B → C on a route failure, for verified bootstrap sessions only.
+- **Route failover**: bounded switching along the configured lead chain on a route failure, for verified bootstrap sessions only; with several models under one provider it locates the actual failing model and never reselects it.
 - **Update check**: a read-only Settings button asks GitHub for the latest release only when pressed; it displays the result and caches it for 10 minutes, and never downloads or installs anything.
 - **Statistics and ledgers**: by day / session / workspace / reviewer, an event ledger, a handoff document ledger, and a backfill of the existing session logs.
-- **Agent tools**: `relay_status`, `relay_route`, `relay_stats`, `relay_reviewers`.
+- **Agent tools**: `relay_status`, `relay_route`, `relay_stats`, `relay_reviewers`, `relay_handoff_check` (a read-only pre-flight check that shares the bootstrap gate's binding rules; it grants nothing and writes no ledger entry), plus `relay_lead` and `relay_worker` (read-only views of the lead strategy and the worker candidates).
 
 ## Usage (English)
 
 1. Click "Session Relay" in the sidebar.
 2. Under Settings → Workspace rules add a path rule or a project-marker rule of your own and save.
 3. Adjust the lines; replace the example reviewer candidates with your own registered provider / model, save, then press "Probe".
+4. Under "Lead command chain" choose the strategy (the default `inherit` leaves the session model alone) and the per-route effort; when the default `智谱-glm-a` / `智谱-glm-b` are absent, change the worker candidates or turn the role off.
 4. Press "Backfill history" on the Overview tab. A backfill also runs automatically 30 seconds after start.
 
 ## Limitations (English)
@@ -83,7 +92,8 @@ A DeepSeek Harness plugin that tells the model to hand a session over to a fresh
   review with a bound approval, or let the user grant access by hand.
 - Full access only honours exact paths in the host authorization file and only for `path` rules; the HTTP config does not
   accept `fullAccess`. It bypasses the approval gate, and the file must be maintained by the user. Trusted paths only.
-- The route chain A / B / C is a built-in constant. The soft line is display only. The failover applies to verified bootstrap sessions only.
+- The lead chain is configured under Settings → Lead command chain (the default is still A / B / C); `lead.strategy` defaults to `inherit`. The soft line is display only. The failover applies to verified bootstrap sessions only, and with several models under one provider it locates the actual failing model.
+- `worker.enabled` defaults to on, so after upgrading `relay_due` gains a division-of-labour line; change the candidates or turn the role off when the providers are absent.
 - "Handoffs" comes from a scan of `HANDOFF_*.md` files under `docs` in the workspace; without them it is 0.
 - The API has no authentication and is meant for a loopback deployment; writes are refused on a non-loopback address.
 - Read responses contain working-directory paths, session ids and model names; do not paste them in public.

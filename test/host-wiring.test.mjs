@@ -2,7 +2,7 @@
  * Host wiring (docs/PLAN.md §16): the plugin as cordis and the DSH Loader see
  * it. `index.js` is mounted through its public `apply` on a minimal fake
  * context — the route under the web-server prefix, its removal when the
- * effect is disposed, the four tools, the three listeners — with the two
+ * effect is disposed, the five tools, the three listeners — with the two
  * persistence paths: the config editor (native) and the file fallback when
  * the optional `@deepseek-ai/schemastery` peer is absent.
  *
@@ -40,7 +40,7 @@ import {
 const ORIGIN = 'http://127.0.0.1:54216'
 const JSON_HEADERS = { origin: ORIGIN, 'content-type': 'application/json' }
 const SCHEMA = '@deepseek-ai/schemastery'
-const TOOL_NAMES = ['relay_status', 'relay_route', 'relay_stats', 'relay_reviewers']
+const TOOL_NAMES = ['relay_status', 'relay_route', 'relay_lead', 'relay_worker', 'relay_stats', 'relay_reviewers', 'relay_handoff_check']
 const EVENTS = ['agent/pre-step', 'agent/turn-stopping', 'agent/request-error', 'loader/volatile-update']
 const relayNotices = decision => decision.messages.filter(item => item.source?.kind === 'session-relay')
 /** The write side of a cosmokit volatile reference (what `updateVolatile` calls). */
@@ -138,7 +138,7 @@ test('apply hands cordis a mountable plugin: route, tools and listeners on a min
   assert.equal(state.persistence.mode, 'file', 'a plain config has no volatile references: the fallback is used and reported')
   assert.equal(state.persistence.reason, entry.Config === undefined ? 'schemastery-not-resolvable' : 'no-volatile-refs')
 
-  // Four tools with a closed parameter schema and a render hook.
+  // Five tools with a closed parameter schema and a render hook.
   assert.deepEqual([...made.tools.keys()], TOOL_NAMES)
   for (const tool of made.tools.values()) {
     assert.equal(tool.parameters.type, 'object', tool.name)

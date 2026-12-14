@@ -1399,9 +1399,14 @@ describe('client.js: tabs', () => {
     assert.equal(buttons(tree, '默认 430k / 450k / 480k').length + buttons(tree, '提前 380k / 400k / 430k').length + buttons(tree, '延后 560k / 600k / 640k').length, 3)
     assert.equal(byType(tree, 'progressbar').length, 0, 'the settings tab shows ratios, not session bars')
     assert.ok(byProp(tree, 'role', 'img').length >= 1, 'the ratio track')
-    assert.equal(byClass(tree, 'sr-check-wrap').length, 3, 'three reviewer candidates')
-    assert.deepEqual(checkboxStates(tree), [true, true, false])
-    assert.equal(byType(tree, 'input').filter(node => node.props.type === 'radio').length, 2)
+    const reviewerCard = byProp(tree, 'aria-labelledby', 'sr-reviewers-title')[0]
+    assert.equal(byClass(reviewerCard, 'sr-check-wrap').length, 3, 'three reviewer candidates')
+    assert.deepEqual(
+      byType(reviewerCard, 'input').filter(node => node.props.type === 'checkbox').map(node => node.props.checked),
+      [true, true, false],
+    )
+    // Reviewer strategies (2) + lead strategies (4).
+    assert.equal(byType(tree, 'input').filter(node => node.props.type === 'radio').length, 6)
     assert.match(flatText(tree), /目录已登记/)
     assert.match(flatText(tree), /目录未见/)
     assert.match(flatText(tree), /未探测/)
@@ -1579,10 +1584,10 @@ describe('client.js: settings form and writes', () => {
   it('workspace rules can be added, edited, reordered and removed', async () => {
     let tree = await openSettings(world)
     const writes = posts(world, '/config').length
-    assert.equal(byClass(tree, 'sr-row').length, 5, '2 workspace rows + 3 reviewer rows')
+    assert.equal(byClass(tree, 'sr-row').length, 10, '2 workspace + 3 reviewer + 3 lead + 2 worker rows')
     click(button(tree, '添加路径规则'))
     tree = await world.settle()
-    assert.equal(byClass(tree, 'sr-row').length, 6)
+    assert.equal(byClass(tree, 'sr-row').length, 11)
     assert.equal(byId(tree, 'sr-ws-2-value').props.value, '')
     click(saveButton(tree))
     tree = await world.settle()
@@ -1606,7 +1611,7 @@ describe('client.js: settings form and writes', () => {
     assert.ok(saved.workspaces[1].id, 'the new rule carries the generated id')
     click(byType(byClass(tree, 'sr-row')[1], 'button').find(node => node.props['aria-label'] === '删除'))
     tree = await world.settle()
-    assert.equal(byClass(tree, 'sr-row').length, 5)
+    assert.equal(byClass(tree, 'sr-row').length, 10)
     click(saveButton(tree))
     tree = await world.settle()
     assert.equal(posts(world, '/config').at(-1).body.workspaces.length, 2)
@@ -1620,7 +1625,9 @@ describe('client.js: settings form and writes', () => {
     tree = await world.settle()
     change(byType(tree, 'input').filter(node => node.props.type === 'checkbox')[2], true)
     tree = await world.settle()
-    assert.deepEqual(checkboxStates(tree), [true, false, true])
+    const reviewerChecks = () => byType(byProp(tree, 'aria-labelledby', 'sr-reviewers-title')[0], 'input')
+      .filter(node => node.props.type === 'checkbox').map(node => node.props.checked)
+    assert.deepEqual(reviewerChecks(), [true, false, true])
     assert.match(flatText(tree), /请先保存再探测/)
 
     change(byId(tree, 'sr-reviewer-provider'), 'bad provider!')
@@ -1633,7 +1640,7 @@ describe('client.js: settings form and writes', () => {
     tree = await world.settle()
     key(byId(tree, 'sr-reviewer-provider'), 'Enter')
     tree = await world.settle()
-    assert.equal(checkboxStates(tree).length, 4)
+    assert.equal(reviewerChecks().length, 4)
     assert.equal(byId(tree, 'sr-reviewer-provider').props.value, '', 'the form resets after adding')
     click(button(tree, '添加候选'))
     tree = await world.settle()
@@ -1654,6 +1661,67 @@ describe('client.js: settings form and writes', () => {
     assert.ok(tags.includes('目录未见'))
     assert.ok(tags.includes('未探测'))
     for (const tag of tags) assert.doesNotMatch(tag, /可用|已验证/, 'the catalog answer never claims a candidate works')
+  })
+
+  it('the lead chain: strategy, per-route effort and an added candidate are saved', async () => {
+    let tree = await openSettings(world)
+    const leadCard = () => byProp(tree, 'aria-labelledby', 'sr-lead-title')[0]
+    const leadRadios = () => byType(tree, 'input').filter(node => node.props.type === 'radio' && node.props.name === 'lead.strategy')
+    assert.equal(leadRadios().length, 4, 'inherit / lock / availability / round-robin')
+    change(leadRadios()[2], 'availability')
+    tree = await world.settle()
+    assert.equal(leadRadios().find(node => node.props.checked === true).props.value, 'availability')
+
+    const effortSelect = byType(leadCard(), 'select')[0]
+    assert.equal(effortSelect.props.value, 'high')
+    change(effortSelect, 'max')
+    tree = await world.settle()
+
+    change(byId(tree, 'sr-lead-provider'), 'ollama-b')
+    tree = await world.settle()
+    change(byId(tree, 'sr-lead-model'), 'demo-lead')
+    tree = await world.settle()
+    click(button(tree, '添加 lead 候选'))
+    tree = await world.settle()
+    assert.equal(byId(tree, 'sr-lead-provider').props.value, '', 'the form resets after adding')
+
+    click(saveButton(tree))
+    tree = await world.settle()
+    const body = posts(world, '/config').at(-1).body
+    assert.equal(body.lead.strategy, 'availability')
+    assert.equal(body.lead.candidates[0].effort, 'max', 'the per-route effort is saved')
+    assert.deepEqual(
+      [body.lead.candidates.at(-1).provider, body.lead.candidates.at(-1).model, body.lead.candidates.at(-1).effort],
+      ['ollama-b', 'demo-lead', 'high'],
+    )
+    assert.match(statusText(tree), /所有更改均已保存/)
+  })
+
+  it('the worker role: the switch, its effort and an added account are saved', async () => {
+    let tree = await openSettings(world)
+    const workerCard = () => byProp(tree, 'aria-labelledby', 'sr-worker-title')[0]
+    const workerSwitch = () => byProp(workerCard(), 'role', 'switch')[0]
+    assert.equal(workerSwitch().props['aria-checked'], 'true')
+    click(workerSwitch())
+    tree = await world.settle()
+    assert.equal(workerSwitch().props['aria-checked'], 'false')
+
+    change(byId(tree, 'sr-worker-provider'), 'demo-w')
+    tree = await world.settle()
+    change(byId(tree, 'sr-worker-model'), 'demo-w-model')
+    tree = await world.settle()
+    click(button(tree, '添加 worker 候选'))
+    tree = await world.settle()
+    change(byId(tree, 'sr-worker-effort'), 'max')
+    tree = await world.settle()
+
+    click(saveButton(tree))
+    tree = await world.settle()
+    const body = posts(world, '/config').at(-1).body
+    assert.equal(body.worker.enabled, false)
+    assert.equal(body.worker.effort, 'max')
+    assert.deepEqual(body.worker.candidates.at(-1), { provider: 'demo-w', model: 'demo-w-model', enabled: true, id: 'demo-w/demo-w-model' })
+    assert.match(statusText(tree), /所有更改均已保存/)
   })
 
   it('the top-bar switch and the refresh select write at once', async () => {

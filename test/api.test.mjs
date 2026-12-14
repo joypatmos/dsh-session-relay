@@ -8,7 +8,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer, request } from 'node:http'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -20,7 +20,7 @@ import {
   BODY_LIMIT, HttpError, PREFIX, checkRequestGuard, createRouter, hostnameOfHostHeader, isLoopbackHost, originOfHost, resolveOrigin,
   sameOrigin, sanitizeError, sanitizeMessage,
 } from '../src/http.js'
-import { demoConfig, fakeWebServer, makeAgent, makeCtx, mountPlugin, preStep, tempHome, writeFullAccess } from './helpers.mjs'
+import { demoConfig, fakeWebServer, makeAgent, makeCtx, mountPlugin, preStep, sha256, tempHome, writeFullAccess } from './helpers.mjs'
 
 /** A fixed local "now": 2026-12-10 12:00:00 local time. */
 const NOW = new Date(2026, 11, 10, 12, 0, 0).getTime()
@@ -611,4 +611,65 @@ test('the router alone: a missing dependency is a 500, the guard runs before the
   assert.equal((await call(router, 'GET', `${PREFIX}/nope`)).status, 404)
   assert.equal((await call(router, 'POST', `${PREFIX}/state`, { body: '{}', headers: { host: 'evil.example' } })).status, 403, 'no Origin and a foreign Host: refused before the dependency is touched')
   assert.equal((await call(router, 'POST', `${PREFIX}/health`, { body: '{}', headers: JSON_HEADERS })).status, 405)
+})
+
+test('relay_handoff_check is a read-only pre-flight: registered, scoped to a matched workspace, grant or deny with a next step', async () => {
+  const env = setup()
+  const { made, workspace, plugin } = env
+  const tool = made.tools.get('relay_handoff_check')
+  assert.ok(tool, 'the tool is registered')
+  assert.deepEqual([tool.parameters.type, tool.parameters.additionalProperties, tool.parameters.required], ['object', false, ['handoff']])
+  assert.deepEqual(Object.keys(tool.parameters.properties), ['handoff', 'sha256', 'approval_suffix'])
+  assert.match(tool.description, /read-only dry-run/i)
+  assert.match(tool.description, /after approve and before schedule_create/)
+  assert.deepEqual(tool.output.render({}, { ok: true }), [{ type: 'text', text: '{\n  "ok": true\n}' }])
+
+  // Outside every workspace rule the tool refuses to check anything.
+  const elsewhere = makeAgent({ cwd: tempHome('api-elsewhere') })
+  const unmatched = await tool.execute({ handoff: 'docs/relay/HANDOFF.md' }, { agent: elsewhere })
+  assert.deepEqual([unmatched.ok, unmatched.status], [false, undefined])
+  assert.match(unmatched.reason, /no workspace rule matched this cwd/)
+  assert.deepEqual(plugin.stats.recent({ limit: 100 }), [], 'a pre-flight writes no ledger row')
+
+  // A handoff with a bound approval and a fenced READY receipt: grant.
+  const file = 'docs/relay/HANDOFF.md'
+  const review = 'docs/relay/HANDOFF_K3_REVIEW.md'
+  const handoff = '# handoff (fixture)\n\nrelay_status: COMPLETE\n'
+  const receipt = `# K3 review (fixture)\n\n- 被审 handoff sha256：\`${sha256(handoff)}\`\n\n\`\`\`yaml\nverdict: READY\np0: 0\n\`\`\`\n`
+  mkdirSync(join(workspace, 'docs/relay'), { recursive: true })
+  writeFileSync(join(workspace, file), handoff)
+  writeFileSync(join(workspace, review), receipt)
+  writeFileSync(join(workspace, `${file}.approval.json`), JSON.stringify({
+    schema: 'session-relay-approval/v2', relay_id: 'relay-fixture-check-0001', handoff: file, handoff_sha256: sha256(handoff),
+    reviewer: 'kimi-a/k3.1-pro', verdict: 'READY', review_file: review, review_sha256: sha256(receipt),
+  }))
+  const inside = makeAgent({ cwd: join(workspace, 'docs'), id: 'session-fixture-check' })
+  const granted = await tool.execute({ handoff: file, sha256: sha256(handoff) }, { agent: inside })
+  assert.deepEqual([granted.ok, granted.status, granted.handoff, granted.sha], [true, 'grant', file, sha256(handoff)])
+  assert.deepEqual([granted.proof.reviewer, granted.proof.verdict, granted.proof.relayId, granted.proof.review.file], ['kimi-a/k3.1-pro', 'READY', 'relay-fixture-check-0001', review])
+  assert.match(granted.next, /预检通过.*schedule_create\(target=new_once, \+1min\)/)
+  assert.equal(made.calls.fullAccess, 0, 'a pre-flight never grants full access')
+  assert.deepEqual(plugin.stats.recent({ limit: 100 }), [], 'a grant writes no ledger row either')
+
+  // The incident shape: the verdict lines sit outside the yaml fence.
+  const bare = `# K3 review (fixture)\n\n- 被审 handoff sha256：\`${sha256(handoff)}\`\n\nverdict: READY\np0: 0\n`
+  writeFileSync(join(workspace, review), bare)
+  writeFileSync(join(workspace, `${file}.approval.json`), JSON.stringify({
+    schema: 'session-relay-approval/v2', handoff: file, handoff_sha256: sha256(handoff), reviewer: 'kimi-a/k3.1-pro', verdict: 'READY',
+    review_file: review, review_sha256: sha256(bare),
+  }))
+  const denied = await tool.execute({ handoff: file }, { agent: inside })
+  assert.deepEqual([denied.ok, denied.status, denied.handoff, denied.sha], [false, 'deny', file, sha256(handoff)])
+  assert.deepEqual(denied.reasons.map(item => item.code), ['review-verdict-block-missing'])
+  assert.match(denied.next, /```yaml 代码块（verdict: READY \/ p0: 0）后重新 approve/)
+  assert.equal(made.calls.fullAccess, 0)
+
+  // The other next-step hints follow the first reason code.
+  const hint = async (code, args) => (await tool.execute(args, { agent: inside })).next
+  unlinkSync(join(workspace, `${file}.approval.json`))
+  assert.equal(await hint('approval-missing', { handoff: file }), '先运行 approve 生成审批记录。')
+  assert.match(await hint('handoff-sha-mismatch', { handoff: file, sha256: '0'.repeat(64) }), /不要用排程前的旧 sha/)
+  assert.match(await hint('expected-sha-invalid', { handoff: file, sha256: 'abc' }), /按 reasons 修复后重新 approve/)
+  assert.match(await hint('other', { handoff: 'docs/relay/NOPE.md' }), /按 reasons 修复后重新 approve/)
+  plugin.dispose()
 })

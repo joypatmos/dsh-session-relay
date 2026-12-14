@@ -44,11 +44,13 @@
 | 决策交互约束 | 命中工作区的会话默认每回合首步注入约束（独立 `source.kind`），要求拍板事项调用 `ask_user_question` 给 2–4 个选项；回合终态不是规范化完成句「已完成，无需决策」时至多尝试催办一次，成功记 `decision_nudge` |
 | 三条阈值 | 软线 / 硬线 / 紧急线均可调（默认 430k / 450k / 480k），前后端双重校验 |
 | 复核方候选 | 多选、排序、自定义 provider/model；策略「任意已注册（自动探测）」或「固定优先级」 |
+| Lead 指挥链 | 继承 / 锁定 / 可用性 / 轮询四种策略；候选顺序即故障转移顺序，每条路由自带思考强度；命中工作区的非子代理会话每会话自动选择一次（失败不重试） |
+| 干活模型（worker） | 默认开启：`relay_due` 写入分工行，建议把主实现交给目录可见的账号；`relay_worker` 只读探测，绝不创建子代理 |
 | 面板 | 侧边栏「会话接力」：概览 / 统计 / 设置 / 台账四个页签，中英双语，跟随亮暗主题 |
 | 检查更新 | 设置页的只读按钮：检查 GitHub 最新 Release，只展示、不下载；唯一的按需联网功能 |
 | 统计 | 按日、按会话、按工作区、按复核方；CSV / JSON 导出 |
 | 历史回填 | 读取 DSH 会话日志补齐历史，支持多帧 zstd；启动后自动执行，也可手动触发 |
-| Agent 工具 | `relay_status`、`relay_route`、`relay_stats`、`relay_reviewers` |
+| Agent 工具 | `relay_status`、`relay_route`、`relay_stats`、`relay_reviewers`、`relay_handoff_check`、`relay_lead`、`relay_worker` |
 
 ### 工作区规则
 
@@ -150,6 +152,27 @@ project:
 
 注入的接力提醒会按顺序列出当前生效的复核方链，并明确标注「目录可见仅表示模型目录已登记」。
 
+### Lead 指挥链与干活模型
+
+「Lead 指挥链」决定本会话的主模型怎么选；候选顺序同时就是故障转移顺序，每条候选可单独设置思考强度：
+
+| 策略 | 行为 |
+| --- | --- |
+| `inherit`（默认） | 插件不选，会话保持启动时的模型；升级前后行为一致 |
+| `lock` | 首个 step 固定到第一个启用候选；`relay_route` 拒绝切到其他候选，故障转移仍走整条链 |
+| `availability` | 按顺序取第一个模型目录可见、且声明了该思考档的候选；找不到则保持原模型并只告警一次 |
+| `round-robin` | 进程内游标按会话轮转起点，再向后取第一个目录可见候选；进程重启后归零 |
+
+- 自动选择只在命中工作区的**非子代理**会话的 `agent/pre-step` 发生，**每会话最多一次**：目录没有可用候选、宿主没有
+  `model.select`、选择被拒绝或抛错时都不会在后续 step 重试；改配置触发热重载后会重新尝试一次。
+- `round-robin` 的游标按**会话**占用，不按 step 增长（失败或拒绝也不额外消耗）。
+- 每条候选的 `effort` 是该路由的思考强度，`relay_route` 只接受链内候选，且 effort 必须与配置一致。
+
+「干活模型（worker）」默认开启（`worker.enabled: true`），候选默认是 `智谱-glm-a`、`智谱-glm-b` 的 `glm-5.4`。
+开启后 `relay_due` 会多一行「分工（Lead 指挥链）」，提示先调用 `relay_worker(action=pick)` 选账号，再用 `subagent`
+显式指定 provider / model 创建实现子代理。没有这些 provider 时请在设置里改成自己的候选或关闭；`relay_worker`
+只返回建议，**不会**创建子代理。目录可见仍不代表额度、凭据或思考档可用。
+
 ### 面板
 
 侧边栏点击「会话接力」（Session Relay）打开主面板。顶栏有版本号、启用开关、手动刷新与自动刷新间隔（5 / 15 / 30 / 60 秒 / 关）。
@@ -159,7 +182,7 @@ project:
 | --- | --- |
 | 概览 | 4 个 KPI（监控会话、接力触发（硬线）、累计交接、平均活跃时长）、最近 20 个会话、最近 30 条事件、回填状态条与「回填历史」按钮 |
 | 统计 | 范围切换（24 小时 / 7 天 / 30 天 / 全部）、按日柱状图（接力触发 / 交接）、按工作区 / 按复核方 / 会话明细三张表、导出 CSV（会话明细）或 JSON（完整统计结果） |
-| 设置 | 常规、阈值、工作区规则、复核方候选、高级选项；底部有粘性保存条（保存 / 放弃更改 / 恢复默认） |
+| 设置 | 常规、阈值、工作区规则、复核方候选、Lead 指挥链、干活模型（Worker）、高级选项；底部有粘性保存条（保存 / 放弃更改 / 恢复默认） |
 | 台账 | 交接文件台账（RELAY_STATUS、审批人、结论、sha256、审批时间、旧会话，可复制路径与 sha）与事件台账（可按类型筛选，最近 100 条） |
 
 ### 历史回填
@@ -309,13 +332,22 @@ p0: 0
 **门禁证明的是流程一致性，不是复核质量**：审批记录与回执由同一个封包会话写入，所以它提高的是「漏做或写得不一致」
 的成本，无法证明复核真的发生过。详见[安全与隐私](#安全与隐私)。
 
+#### 封包前预检（`relay_handoff_check`）
+
+bootstrap 审批门禁只在**下一会话启动（turn 1 / step 1）时**才执行校验；若复核回执漏写 ` ```yaml ` 终审块、签批后又改动回执或审批记录缺失，直接排程会白跑一轮排程并产生一个未提权的废弃会话。
+
+因此封包排程的推荐顺序为：`approve` → `relay_handoff_check`（确认返回 `ok: true`）→ `schedule_create(target=new_once, +1min)`。
+`relay_handoff_check` 是纯只读 dry-run 工具，直接复用 `src/handoff-gate.js` 的路径、读取与绑定校验（与门禁同口径、不写文件/台账、不放宽门禁、不授权），拒绝时按首个 reason code 给出可执行的修复建议。
+
 ### 路由故障转移（`agent/request-error`）
 
 只对**已校验的 bootstrap 会话**生效：遇到路由类失败（配额、鉴权、限流、凭据、传输、5xx 等）时，
-沿内置链向后找第一个已注册的路由并切换，再追加一条后续消息让模型继续，记 `failover`。
+沿配置的 Lead 链向后找第一个已注册的路由并切换，再追加一条后续消息让模型继续，记 `failover`。
 每个会话最多切换 `maxFailovers` 次（默认 2）。非路由类错误不切换；链尾不再切换。
 
-内置链（当前版本仍为常量，不可配置）：
+Lead 链来自「设置 → Lead 指挥链」（默认即下表三组，顺序可改）。同一 provider 配置多个模型时，按 `current()`
+返回的实际失败 model 精确定位，**不会**重选刚失败的模型；只有当前 model 无法确定时才回退到该 provider 的第一条候选，
+并在台账 `meta.fromModelKnown` / `meta.exactRoute` 里记录这次兼容回退。
 
 | 顺位 | provider | model | effort |
 | --- | --- | --- | --- |
@@ -328,11 +360,14 @@ p0: 0
 | 工具 | 参数 | 用途 |
 | --- | --- | --- |
 | `relay_status` | 无 | 读取本会话的接力状态：压力与三阈值、`state`（`NORMAL` / `SOFT` / `RELAY_DUE` / `UNKNOWN`）、是否已注入、是否 bootstrap 会话、权限预设、当前路由是否在白名单内、工作区命中详情、复核方目录、统计摘要、持久化模式与回填状态 |
-| `relay_route` | `{provider, model, reasoningEffort?}` | 为下一步选择主模型路由。只接受上表 A / B / C；`reasoningEffort` 省略或等于该路由的档位；provider 需已注册 |
+| `relay_route` | `{provider, model, reasoningEffort?}` | 为下一步选择主模型路由。只接受配置的 Lead 链（默认上表 A / B / C；`lock` 只放行第一条启用候选）；`reasoningEffort` 省略或等于该路由的档位；provider 需已注册 |
 | `relay_stats` | `{action: summary\|sessions\|ledger, range?, limit?}` | 聚合统计（默认 `summary` + `all`）、会话列表或最近事件，`limit` 1–500 |
 | `relay_reviewers` | `{action: list\|pick}` | 列出候选及 `catalogAvailable`；`pick` 按策略选定一个，成功时记 `reviewer_pick` 并返回创建只读复核子代理的提示 |
+| `relay_handoff_check` | `{handoff, sha256?, approval_suffix?}` | 纯只读封包前预检：复用 `src/handoff-gate.js` 与 bootstrap 门禁同口径校验 handoff、审批记录与复核回执绑定，不授权、不写台账；通过返回 `ok: true` 与 `proof`，拒绝返回 `reasons`（如 `review-verdict-block-missing`、`review-sha-mismatch`、`approval-missing`、`handoff-sha-mismatch`、`expected-sha-invalid` 等）与 `next` 修复建议 |
+| `relay_lead` | `{probe?}` | 只读查看 Lead 策略、候选（含目录事实）、当前会选中的候选、当前会话路由是否允许，以及 worker 角色；`probe: true` 先刷新目录缓存 |
+| `relay_worker` | `{action: list\|pick}` | 只读探测干活模型候选；`pick` 返回第一个目录可见且 effort 受支持的账号，**不会**创建子代理 |
 
-四个工具不受 `enabled` 开关影响。
+七个工具不受 `enabled` 开关影响。
 
 ## 配置
 
@@ -357,6 +392,22 @@ p0: 0
       { "id": "kimi-a/k3.1-pro", "provider": "kimi-a", "model": "k3.1-pro", "label": "Kimi A · K3.1 Pro", "enabled": true },
       { "id": "kimi-b/k3.1-pro", "provider": "kimi-b", "model": "k3.1-pro", "label": "Kimi B · K3.1 Pro", "enabled": true },
       { "id": "kimi-c/k3.1-pro", "provider": "kimi-c", "model": "k3.1-pro", "label": "Kimi C · K3.1 Pro", "enabled": true }
+    ]
+  },
+  "lead": {
+    "strategy": "inherit",
+    "candidates": [
+      { "id": "ollama/deepseek-v4.1-flash:1017", "provider": "ollama", "model": "deepseek-v4.1-flash:1017", "label": "A · Ollama · DeepSeek V4.1 Flash", "effort": "high", "enabled": true },
+      { "id": "ollama-b/deepseek-v4.1-flash:1017", "provider": "ollama-b", "model": "deepseek-v4.1-flash:1017", "label": "B · Ollama B · DeepSeek V4.1 Flash", "effort": "high", "enabled": true },
+      { "id": "deepseek-account/deepseek-flash", "provider": "deepseek-account", "model": "deepseek-flash", "label": "C · DeepSeek Account · Flash", "effort": "max", "enabled": true }
+    ]
+  },
+  "worker": {
+    "enabled": true,
+    "effort": "high",
+    "candidates": [
+      { "id": "智谱-glm-a/glm-5.4", "provider": "智谱-glm-a", "model": "glm-5.4", "label": "智谱 GLM A · GLM-5.4", "enabled": true },
+      { "id": "智谱-glm-b/glm-5.4", "provider": "智谱-glm-b", "model": "glm-5.4", "label": "智谱 GLM B · GLM-5.4", "enabled": true }
     ]
   },
   "policy": {
@@ -388,7 +439,15 @@ p0: 0
 | `autoFullAccess` | `true` | 布尔 | bootstrap 校验通过后是否授予完全访问 |
 | `autoFailover` | `true` | 布尔 | 路由失败时是否自动切换 |
 | `maxFailovers` | `2` | 0–5 的整数 | 每个会话最多切换次数 |
-| `excludeSubagents` | `true` | 布尔 | 子代理会话不注入、不切换、不统计 |
+| `excludeSubagents` | `true` | 布尔 | 子代理会话不注入、不切换、不统计；Lead 自动选择也跳过子代理 |
+| `lead.strategy` | `inherit` | `inherit` \| `lock` \| `availability` \| `round-robin` | Lead 选择策略；候选顺序即故障转移顺序 |
+| `lead.candidates` | 3 个默认候选（A/B/C） | 1–8 项，至少 1 项启用 | 有序候选列表，每项自带 `effort` |
+| `lead.candidates[].effort` | 候选自带（A/B `high`，C `max`） | `off` \| `low` \| `medium` \| `high` \| `max` | 该路由的思考强度；`relay_route` 校验一致 |
+| `lead.candidates[].provider` / `.model` | — | `^[\p{L}\p{N}._:/@+-]{1,80}$`（Unicode） | provider 路由名与模型 id |
+| `lead.candidates[].id` / `.label` / `.enabled` | `provider/model` / `provider / model` / `true` | 同复核方候选 | 候选 id、显示名与启停 |
+| `worker.enabled` | `true` | 布尔 | 是否启用干活模型分工；开启会改变 `relay_due` 文案 |
+| `worker.effort` | `high` | `off` \| `low` \| `medium` \| `high` \| `max` | worker 统一思考档 |
+| `worker.candidates` | `智谱-glm-a` / `智谱-glm-b` 的 `glm-5.4` | 1–8 项，至少 1 项启用 | 按顺序取第一个目录可见且 effort 受支持的账号 |
 
 `fullAccess` **不是**配置字段：HTTP 写入会被语义校验器丢弃并告警；真实 schemastery 会保留未知字段，但插件挂载后的
 `sanitizeConfig` 会把它清洗掉，所以 profile patch 也不能授权。完全权限只由
@@ -396,7 +455,7 @@ p0: 0
 | `reviewers.strategy` | `first-available` | `first-available` \| `priority` | 复核方选择策略 |
 | `reviewers.effort` | `high` | `off` \| `low` \| `medium` \| `high` \| `max` | 写入接力提醒与 `relay_reviewers` 建议的思考档位 |
 | `reviewers.candidates` | 3 个示例候选 | 1–8 项，至少 1 项启用 | 有序候选列表 |
-| `reviewers.candidates[].provider` / `.model` | — | `^[A-Za-z0-9._:/@+-]{1,80}$` | provider 路由名与模型 id |
+| `reviewers.candidates[].provider` / `.model` | — | `^[\p{L}\p{N}._:/@+-]{1,80}$`（Unicode，支持 CJK provider id） | provider 路由名与模型 id |
 | `reviewers.candidates[].id` | `provider/model` | ≤ 160 字符，不可重复 | 候选 id |
 | `reviewers.candidates[].label` | `provider / model` | ≤ 80 字符 | 显示名称 |
 | `reviewers.candidates[].enabled` | `true` | 布尔 | 是否参与选择 |
@@ -606,9 +665,10 @@ sha256 只覆盖前 512 KB（超出时标为「部分哈希」）。同目录的
 ### 已知限制（当前行为）
 
 - 复核方的「探测」只是目录可见，额度、凭据、思考档位均未验证。
-- 路由链 A / B / C 与各自的档位是内置常量，不能通过面板修改。
+- Lead 链与各路由的思考档在「设置 → Lead 指挥链」配置，默认即原来的 A / B / C；`lead.strategy` 默认 `inherit`，不会擅自改会话模型。
 - 软线只用于 `relay_status` 的状态展示。
-- 故障转移只对已校验的 bootstrap 会话生效。
+- 故障转移只对已校验的 bootstrap 会话生效；同一 provider 多模型时按实际失败 model 定位，无法确定时才回退并记台账。
+- **`worker.enabled` 默认开启**：升级后命中工作区的 `relay_due` 会多一行分工提示；没有 `智谱-glm-a` / `智谱-glm-b` 时请改候选或关闭。
 - 工作区「完全权限」只认宿主授权文件里的**精确路径**，且只能授权 `path` 规则；文件必须由用户维护，插件不提供
   创建或修改它的入口。它同样不经审批门禁，见[安全与隐私](#安全与隐私)。
 - **0.2.x 的弱审批不再自动提权**：没有 `review_file` / `review_sha256` 的旧审批会以 `approval-review-unbound`
@@ -627,11 +687,19 @@ sha256 只覆盖前 512 KB（超出时标为「部分哈希」）。同目录的
 - 真实的额度 / 凭据探测（需要发起真实调用）。
 - `round-robin` 复核方策略。
 - 非 loopback 部署下的鉴权与显式放行。
-- 可配置的路由链。
-- 可配置的复核 rubric 与 `relay_handoff_check` 工具（A2），语义复核仍由外部复核子代理负责。
+- 复核方候选的 `round-robin` 策略（Lead 链已有 `round-robin`）。
+- 可配置的复核 rubric（语义复核仍由外部复核子代理负责）；只读预检工具 `relay_handoff_check` 已于 0.5.0 实现。
 - `handoff_seen` 的界面呈现与筛选；界面截图与亮暗主题细节的进一步打磨。
 
 不会做（非目标）：替代项目脚本 `session_relay.py`、自动创建复核子代理、文件系统浏览器、多用户 / 远程鉴权、自更新。
+
+## 从 0.4.5 升级
+
+- **新增 `lead` / `worker` 配置段**：都有内置默认值，无需迁移；`lead.strategy` 默认 `inherit`，升级后主模型行为与 0.4.5 一致。
+- **`worker.enabled` 默认开启**：命中工作区的 `relay_due` 会多一行「分工（Lead 指挥链）」，提示先 `relay_worker(action=pick)` 再派实现子代理。没有默认的 `智谱-glm-a` / `智谱-glm-b` 时，请在「设置 → 干活模型」改候选或关闭。
+- **provider / model 正则放宽为 Unicode**：`智谱-glm-a` 这类 CJK provider id 现在可以保存；原有 ASCII 值不受影响。
+- **新增只读工具 `relay_lead` / `relay_worker`** 与设置页两张卡片（Lead 指挥链 / 干活模型）；工具总数变为 7 个。
+- **故障转移更精确**：同一 provider 配置多个模型时不再重选刚失败的 model，并在台账记录 `meta.fromModel` / `meta.exactRoute`。
 
 ## 从 0.4.0 升级
 
@@ -725,6 +793,7 @@ npm test        # 只跑测试：node --test test/*.test.mjs
 | `test/backfill.test.mjs` | 多帧日志解析、水位、重复回填、`bootstrap_seen`、真实会话库只读抽样（没有时跳过） |
 | `test/handoffs.test.mjs` | 台账扫描、审批解析、sha 去重、扫描边界 |
 | `test/reviewers.test.mjs` | 两种策略、目录探测缓存、`catalogAvailable` / `probed` 语义 |
+| `test/lead.test.mjs` | Lead 四种策略、worker 选择、两个只读工具、`relay_due` 分工行、失败不重试与轮询游标、配置驱动故障转移 |
 | `test/api.test.mjs` | 每条路由的状态码、同源门卫、请求体规则、错误脱敏、`fullAccess` 只读（HTTP 丢弃该字段，`/state` 报告宿主文件） |
 | `test/host-wiring.test.mjs` | 路由注册与注销、config editor 接线、两种持久化模式的装配 |
 | `test/native-schema.test.mjs` | 用真实 schemastery 校验 schema 的默认值、volatile 与取值范围 |
@@ -738,17 +807,18 @@ npm test        # 只跑测试：node --test test/*.test.mjs
 
 | 路径 | 作用 |
 | --- | --- |
-| `index.js` | 宿主入口：配置、守卫、bootstrap 提权、故障转移、四个工具、HTTP 路由 |
+| `index.js` | 宿主入口：配置、守卫、bootstrap 提权、Lead 选择、故障转移、七个工具、HTTP 路由 |
 | `client.js` | 客户端入口：侧边栏入口、主面板、文案与样式 |
 | `src/config.js` | 默认值、语义校验、schema、文件回退 |
 | `src/workspaces.js` | 工作区匹配与缓存 |
-| `src/protocol.js` | 注入消息的标记、解码与构造，内置路由链 |
+| `src/protocol.js` | 注入消息的标记、解码与构造（路由链由配置驱动） |
 | `src/handoff-gate.js` | bootstrap 审批门禁：路径三重校验、有界读取、回执绑定 |
 | `src/stats.js` | 事件台账、会话索引、聚合 |
 | `src/backfill.js` | 会话日志扫描与解析 |
 | `src/zstd-frames.js` | 多帧 zstd 解压 |
 | `src/handoffs.js` | HANDOFF 文件扫描 |
 | `src/reviewers.js` | 复核方候选、目录可见性、选择策略 |
+| `src/lead.js` | Lead 策略（继承 / 锁定 / 可用性 / 轮询）、候选目录与 worker 账号选择 |
 | `src/http.js` | 同源门卫、路由表、统一的 JSON 与错误处理 |
 | `locale/{zh,en}.json` | 插件管理里显示的标题与描述 |
 | `docs/DETAIL.md` | 插件详情页 |

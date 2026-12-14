@@ -20,8 +20,9 @@
  *    rule per turn, and `agent/turn-stopping` steers one decision nudge when
  *    a turn's terminal text is not the documented completion line.
  *    `agent/request-error`
- *    performs the bounded A → B → C failover.
- * 3. Tools: `relay_status`, `relay_route`, `relay_stats`, `relay_reviewers`.
+ *    performs the bounded failover along the configured lead chain.
+ * 3. Tools: `relay_status`, `relay_route`, `relay_stats`, `relay_reviewers`,
+ *    `relay_handoff_check`, `relay_lead`, `relay_worker`.
  * 4. HTTP API under `/api/dsh-session-relay` (same-origin guarded) for the
  *    web client, plus the backfill and handoff scans behind the statistics.
  *
@@ -42,14 +43,15 @@ import {
   sanitizeConfig, unwrapVolatile, validateAndMerge,
 } from './src/config.js'
 import { FULL_ACCESS_FILE, fullAccessFilePath, readFullAccessFile } from './src/full-access.js'
-import { evaluateBootstrap } from './src/handoff-gate.js'
+import { checkApproval, evaluateBootstrap } from './src/handoff-gate.js'
 import { SCAN_CACHE_MS, handoffRoots, scanHandoffs } from './src/handoffs.js'
 import { HttpError, PREFIX, createRouter, sanitizeMessage } from './src/http.js'
 import {
-  ROUTES, alreadyInjected, bootstrapMessageOf, buildDecisionNudgeMessage, buildDecisionRuleMessage,
+  alreadyInjected, bootstrapMessageOf, buildDecisionNudgeMessage, buildDecisionRuleMessage,
   buildFailoverMessage, buildHandoffGateMessage, buildRelayDueMessage, hasDecisionMessage, isRouteFailure,
   surfaceMessages, scheduledPrompt, textOf,
 } from './src/protocol.js'
+import { RouteDirectory, enabledRoutes, normalizeRoutes, priorityOf, routeMatches, selectableRoutes } from './src/lead.js'
 import { ReviewerDirectory } from './src/reviewers.js'
 import { SESSIONS_LIMIT, StatsStore, rangeStart } from './src/stats.js'
 import { UpdateCheckError, createUpdateChecker } from './src/update-check.js'
@@ -58,7 +60,7 @@ import { WorkspaceMatcher, createdAtOf, isSubagentHeader, pathWithin } from './s
 export const name = 'session-relay'
 export const inject = ['tools', 'tokenMeter', 'llm']
 /** Keep in sync with package.json (the packaging test asserts it). */
-export const version = '0.4.5'
+export const version = '0.5.0'
 export const REPOSITORY_URL = 'https://github.com/joypatmos/dsh-session-relay'
 export const START_DELAY_MS = 30_000
 const DECISION_MAP_LIMIT = 5_000
@@ -163,6 +165,24 @@ function modelOf(agent) {
   return { model: typeof route?.model === 'string' ? route.model : undefined, provider: typeof route?.provider === 'string' ? route.provider : undefined }
 }
 
+/** The configured lead chain: enabled candidates in order, with A/B/C priorities. */
+function leadChainOf(cfg) {
+  return enabledRoutes(cfg.lead).map((route, index) => ({ ...route, priority: priorityOf(index) }))
+}
+
+/** The optional worker block, or `{ enabled: false }` when the role is off. */
+function workerOf(cfg) {
+  if (cfg.worker?.enabled !== true) return { enabled: false }
+  return { enabled: true, effort: cfg.worker.effort, candidates: enabledRoutes(cfg.worker) }
+}
+
+/** Whether the session's current route is one the configured lead chain allows (and its effort matches). */
+function leadAllowed(cfg, current) {
+  if (current === null || current === undefined) return false
+  const index = enabledRoutes(cfg.lead).findIndex(route => routeMatches(route, current))
+  return index >= 0 && current.reasoningEffort === enabledRoutes(cfg.lead)[index].effort
+}
+
 function okRender(_args, value) {
   return [{ type: 'text', text: JSON.stringify(value, null, 2) }]
 }
@@ -219,6 +239,11 @@ export function mount(ctx, config, options = {}) {
     listModels: provider => ctx.llm.listModels(provider),
     listProviders: () => ctx.llm.listProviders?.(),
   })
+  /** Catalog cache for the lead / worker routes (a separate cache from reviewers). */
+  const routeDirectory = new RouteDirectory({
+    now,
+    listModels: provider => ctx.llm.listModels(provider),
+  })
   const backfill = new Backfill({ sessionsDir, stats, matcher, config: () => current, dataDir, logger: ctx?.logger, now })
   const verifiedBootstrapSessions = new Set()
   /**
@@ -233,6 +258,16 @@ export function mount(ctx, config, options = {}) {
   /** Last authorisation-file error announced, so a bad file warns once. */
   let fullAccessWarned = null
   const failoverCounts = new Map()
+  /**
+   * Sessions the lead strategy already attempted (at most once per session and
+   * mount). Marked before the first async step, so a missing catalog, a
+   * refused selection or a thrown error is never retried on a later step.
+   */
+  const leadAttempted = new Set()
+  /** Sessions whose lead selection already warned, so an unavailable chain does not flood the log. */
+  const leadSelectionWarned = new Set()
+  /** In-process round-robin cursor for `lead.strategy = round-robin`. */
+  let leadRotation = 0
   /** Per-session last turn that received the decision rule (bounded to 5000). */
   const decisionRuleTurns = new Map()
   /** Per-session last turn that received a turn-stopping decision nudge (bounded to 5000). */
@@ -275,6 +310,10 @@ export function mount(ctx, config, options = {}) {
   /** Re-read the configuration from its live source and re-derive cached state. */
   function resync(reason = 'startup', { quiet = false } = {}) {
     applyConfig()
+    // A strategy change must reach sessions a previous strategy already
+    // handled: forget the per-session selection marks (the catalog cache stays).
+    leadAttempted.clear()
+    leadSelectionWarned.clear()
     scheduleBackfillTimer()
     if (!quiet) safeWarn(ctx, `session-relay: configuration reloaded (${reason})`)
   }
@@ -689,6 +728,57 @@ export function mount(ctx, config, options = {}) {
 
   // --- agent hooks ---------------------------------------------------------
 
+  /**
+   * Apply the configured lead strategy once per matched session. `inherit`
+   * never selects; subagents are always skipped because they may be the
+   * worker and must keep the explicit provider/model the lead spawned them
+   * with.
+   *
+   * The attempt is recorded before the first `await`: a session whose chain
+   * has no catalog-visible candidate, whose host has no `model.select` or
+   * whose selection is refused must not re-probe and re-warn on every later
+   * step (and must not advance the round-robin cursor per step).
+   */
+  async function applyLeadStrategy(agent, cfg, sessionId) {
+    if (cfg.lead.strategy === 'inherit' || leadAttempted.has(sessionId)) return
+    if (isSubagentHeader(agent?.session?.header)) return
+    leadAttempted.add(sessionId)
+    // Only a real round-robin session consumes a cursor slot, exactly once.
+    const rotation = cfg.lead.strategy === 'round-robin' ? leadRotation++ : 0
+    let result
+    try {
+      result = await routeDirectory.selectLead(cfg.lead, { rotation })
+    } catch (error) {
+      safeWarn(ctx, 'session-relay: lead selection failed', error)
+      return
+    }
+    if (!result.ok || result.candidate === null) {
+      if (!leadSelectionWarned.has(sessionId)) {
+        leadSelectionWarned.add(sessionId)
+        safeWarn(ctx, `session-relay: lead strategy ${cfg.lead.strategy} selected no route (${result.reason})`)
+      }
+      return
+    }
+    const target = result.candidate
+    const current = currentRouteOf(agent)
+    if (current !== null && routeMatches(target, current) && current.reasoningEffort === target.effort) return
+    if (typeof agent?.model?.select !== 'function') {
+      if (!leadSelectionWarned.has(sessionId)) {
+        leadSelectionWarned.add(sessionId)
+        safeWarn(ctx, 'session-relay: lead strategy cannot select a route (the host exposes no model.select)')
+      }
+      return
+    }
+    try {
+      agent.model.select({ provider: target.provider, model: target.model, reasoningEffort: target.effort })
+    } catch (error) {
+      if (!leadSelectionWarned.has(sessionId)) {
+        leadSelectionWarned.add(sessionId)
+        safeWarn(ctx, 'session-relay: lead route selection was refused', error)
+      }
+    }
+  }
+
   ctx.on('agent/pre-step', async (payload, next) => {
     const decision = await next()
     try {
@@ -712,6 +802,10 @@ export function mount(ctx, config, options = {}) {
         pressure: pressure ?? undefined,
         firstSeen: createdAtOf(header),
       })
+
+      // The lead strategy runs before the threshold notice so the reported
+      // route and the next model step agree.
+      await applyLeadStrategy(agent, cfg, sessionId)
 
       /** Messages folded into this step after the entering batch. */
       const folded = []
@@ -811,11 +905,14 @@ export function mount(ctx, config, options = {}) {
           safeWarn(ctx, 'session-relay: reviewer lookup failed', error)
           chain = reviewerDirectory.chainLines(cfg.reviewers, reviewerDirectory.describe(cfg.reviewers, null))
         }
+        const workerConfig = workerOf(cfg)
+        const workerLine = workerConfig.enabled ? (workerConfig.candidates[0] ?? null) : null
         const message = buildRelayDueMessage({
           pressure,
           thresholds: { soft: cfg.softThresholdTokens, hard: cfg.thresholdTokens, emergency: cfg.emergencyThresholdTokens },
           policyPath: cfg.policy.policyPath,
           reviewerLines: chain,
+          worker: workerLine === null ? null : { ...workerLine, effort: workerConfig.effort },
           emergency: pressure >= cfg.emergencyThresholdTokens,
           relayTool: existsSync(join(workspace.root, 'tools', 'session_relay.py')),
         })
@@ -927,11 +1024,26 @@ export function mount(ctx, config, options = {}) {
       if (!workspace.matched) return next()
       const sessionId = agent.session.id
       if (!isBootstrapSession({ ctx, agent, workspace, cfg }) || !isRouteFailure(failure)) return next()
-      const fromIndex = ROUTES.findIndex(route => route.provider === provider)
+      const chain = leadChainOf(cfg)
+      // A provider may carry several models: locate the exact route that
+      // failed instead of the first candidate of that provider. `current()`
+      // answers the model when it still matches the failure's provider;
+      // only when that is unknowable do we fall back to the first candidate
+      // of the provider (recorded in the ledger meta).
+      const current = currentRouteOf(agent)
+      const failedModel = current !== null && current.provider === provider && typeof current.model === 'string' ? current.model : null
+      let fromIndex = failedModel === null
+        ? chain.findIndex(route => route.provider === provider)
+        : chain.findIndex(route => route.provider === provider && route.model === failedModel)
+      const exactRoute = failedModel !== null && fromIndex >= 0
+      if (fromIndex < 0) fromIndex = chain.findIndex(route => route.provider === provider)
       const attempts = failoverCounts.get(sessionId) ?? 0
       if (fromIndex < 0 || attempts >= cfg.maxFailovers) return next()
       let target = null
-      for (const route of ROUTES.slice(fromIndex + 1)) {
+      for (const route of chain.slice(fromIndex + 1)) {
+        // Never retry the route that just failed, even when the fallback had
+        // to start from the provider's first candidate.
+        if (failedModel !== null && route.provider === provider && route.model === failedModel) continue
         if (await routeAvailable(ctx, route)) {
           target = route
           break
@@ -952,6 +1064,7 @@ export function mount(ctx, config, options = {}) {
         from: provider,
         to: target,
         code: failure?.code,
+        meta: { fromModel: failedModel ?? '', fromModelKnown: failedModel !== null, exactRoute },
       })
       return undefined
     } catch (error) {
@@ -1013,7 +1126,8 @@ export function mount(ctx, config, options = {}) {
               ? 'SOFT'
               : 'NORMAL'
         const currentRoute = currentRouteOf(agent)
-        const matchedRoute = currentRoute === null ? undefined : ROUTES.find(route => route.provider === currentRoute.provider && route.model === currentRoute.model)
+        const chain = leadChainOf(cfg)
+        const matchedRoute = currentRoute === null ? undefined : chain.find(route => routeMatches(route, currentRoute))
         const workspace = matcher.match(cwd)
         let reviewers
         try {
@@ -1039,12 +1153,19 @@ export function mount(ctx, config, options = {}) {
           permissionPreset: preset,
           currentRoute,
           currentRouteAllowed: matchedRoute !== undefined && currentRoute.reasoningEffort === matchedRoute.effort,
+          lead: {
+            strategy: cfg.lead.strategy,
+            autoSelect: cfg.lead.strategy !== 'inherit',
+            candidates: chain,
+            lockedTo: cfg.lead.strategy === 'lock' ? (chain[0] ?? null) : null,
+          },
+          worker: workerOf(cfg),
           injectOnThreshold: cfg.injectOnThreshold,
           autoFullAccess: cfg.autoFullAccess,
           autoFailover: cfg.autoFailover,
           maxFailovers: cfg.maxFailovers,
           decision: { enabled: cfg.decision.enabled, enforce: cfg.decision.enforce },
-          routes: ROUTES.map(route => ({ ...route })),
+          routes: chain.map(route => ({ ...route })),
           persistence: persistence().mode,
           configSource: persistence().mode === 'native' ? 'profile patch (config editor)' : 'file fallback',
           workspace: { ...workspace },
@@ -1059,35 +1180,47 @@ export function mount(ctx, config, options = {}) {
     ctx.tools.register({
       name: 'relay_route',
       description:
-        'Select the lead model route for the next model step in this session. Only the relay route chain is accepted: A ollama/deepseek-v4.1-flash:1017 '
-        + 'high, B ollama-b/deepseek-v4.1-flash:1017 high (pending), C deepseek-account/deepseek-flash max. '
+        'Select the lead model route for the next model step in this session. Only the configured lead chain is accepted; call relay_lead first to see it. '
+        + 'Each candidate has its own reasoning effort and that exact effort must be passed. With lead.strategy = lock only the locked candidate is accepted: '
+        + 'a route failure still triggers the bounded automatic failover, but a manual switch to another candidate is refused. '
         + 'Record the actual route and reason in the handoff/ledger; never downgrade to an unlisted model.',
       parameters: {
         type: 'object',
         additionalProperties: false,
         required: ['provider', 'model'],
         properties: {
-          provider: { type: 'string', description: 'Registered provider route: ollama | ollama-b | deepseek-account.' },
-          model: { type: 'string', description: 'Provider-owned model id from the relay chain.' },
-          reasoningEffort: { type: 'string', description: 'high for A/B, max for C. Omitted uses the route default.' },
+          provider: { type: 'string', description: 'A provider id from the configured lead chain.' },
+          model: { type: 'string', description: 'A model id from the configured lead chain.' },
+          reasoningEffort: { type: 'string', description: 'The candidate\'s configured effort on / low / medium / high / max. Omitted uses the candidate default.' },
         },
       },
       output: { schema: OPEN_OUTPUT, render: okRender },
       execute: async (args, exec) => {
         const agent = exec.agent
         if (!agent) return { ok: false, reason: 'relay_route requires an owning agent session' }
+        const cfg = get()
         const input = args ?? {}
-        const route = ROUTES.find(candidate => candidate.provider === input.provider && candidate.model === input.model)
+        const chain = enabledRoutes(cfg.lead)
+        const allowed = selectableRoutes(cfg.lead)
+        const route = allowed.find(candidate => candidate.provider === input.provider && candidate.model === input.model)
         if (!route) {
+          const inChain = chain.find(candidate => candidate.provider === input.provider && candidate.model === input.model)
+          if (cfg.lead.strategy === 'lock' && inChain !== undefined) {
+            return {
+              ok: false,
+              reason: 'lead is locked to the first enabled candidate',
+              locked: { provider: allowed[0].provider, model: allowed[0].model, effort: allowed[0].effort },
+            }
+          }
           return {
             ok: false,
-            reason: 'route not in the relay chain (A/B/C only)',
-            allowed: ROUTES.map(candidate => ({ provider: candidate.provider, model: candidate.model, effort: candidate.effort })),
+            reason: 'route not in the configured lead chain',
+            allowed: allowed.map(candidate => ({ provider: candidate.provider, model: candidate.model, effort: candidate.effort })),
           }
         }
         const effort = input.reasoningEffort ?? route.effort
         if (effort !== route.effort) {
-          return { ok: false, reason: `effort ${effort} is not the highest allowed for ${route.priority}`, allowedEffort: route.effort }
+          return { ok: false, reason: `effort ${effort} is not the configured effort for ${route.provider}/${route.model}`, allowedEffort: route.effort }
         }
         if (!(await routeAvailable(ctx, route))) {
           return { ok: false, reason: `provider ${route.provider} is not registered` }
@@ -1095,6 +1228,105 @@ export function mount(ctx, config, options = {}) {
         const selection = { provider: route.provider, model: route.model, reasoningEffort: route.effort }
         agent.model.select(selection)
         return { ok: true, selection, appliedTo: 'next model step' }
+      },
+    })
+
+    ctx.tools.register({
+      name: 'relay_lead',
+      description:
+        'Read-only view of the lead command chain: the lead strategy (inherit / lock / availability / round-robin), the configured lead candidates '
+        + 'with what the provider catalog proves about each, the route the strategy would pick now, the current session route and whether it is allowed, '
+        + 'and the worker role (the model the lead hands the main implementation to). Catalog availability is registration only; quota, credentials '
+        + 'and the reasoning tier are never probed. Use relay_route to switch the lead and relay_worker to pick an implementation account.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          probe: { type: 'boolean', description: 'Refresh the provider catalogs (cached 60 s by the host).' },
+        },
+      },
+      output: { schema: OPEN_OUTPUT, render: okRender },
+      execute: async (args, exec) => {
+        const agent = exec.agent
+        const cfg = get()
+        if (args?.probe === true) routeDirectory.invalidate()
+        const chain = normalizeRoutes(cfg.lead)
+        let selection
+        try {
+          selection = await routeDirectory.selectLead(cfg.lead, { rotation: leadRotation })
+        } catch {
+          selection = { ok: false, reason: 'lead-catalog-failed', candidate: null }
+        }
+        const current = agent ? currentRouteOf(agent) : null
+        const worker = workerOf(cfg)
+        return {
+          ok: true,
+          strategy: cfg.lead.strategy,
+          autoSelect: cfg.lead.strategy !== 'inherit',
+          semantics: 'catalog-only: listModels registration; quota, credentials and reasoning tier are NOT probed',
+          candidates: selection.candidates ?? chain.map(candidate => ({ ...candidate, catalogAvailable: null, catalogState: 'not-probed' })),
+          selected: selection.candidate ?? null,
+          selectionReason: selection.reason,
+          current,
+          currentAllowed: agent ? leadAllowed(cfg, current) : null,
+          worker,
+          lockedTo: cfg.lead.strategy === 'lock' ? (enabledRoutes(cfg.lead)[0] ?? null) : null,
+          next: cfg.lead.strategy === 'inherit'
+            ? 'The plugin does not select a lead route (inherit): the session keeps its own model. Use relay_route to switch inside the configured chain.'
+            : selection.ok
+              ? 'The next model step uses `selected`. Failover walks the remaining candidates in order.'
+              : 'No lead candidate is catalog-visible: fix the chain or the provider catalogs before relying on automatic selection.',
+        }
+      },
+    })
+
+    ctx.tools.register({
+      name: 'relay_worker',
+      description:
+        'List or pick the worker account for the next implementation subagent. action=list returns every configured worker candidate with what the '
+        + 'provider catalog proves; action=pick returns the first enabled candidate the catalog lists (and whose declared efforts include the configured '
+        + 'effort). Catalog availability is registration only: quota, credentials and the reasoning tier are never probed. Create the implementation '
+        + 'subagent with that provider/model and the configured effort; the lead keeps decomposition, command, verification and closure.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          action: { type: 'string', description: 'list | pick (default list).' },
+        },
+      },
+      output: { schema: OPEN_OUTPUT, render: okRender },
+      execute: async (args) => {
+        const input = args ?? {}
+        const cfg = get()
+        const worker = cfg.worker
+        if (input.action === undefined || input.action === 'list') {
+          if (worker?.enabled !== true) return { ok: true, action: 'list', enabled: false, candidates: [], note: 'the worker role is disabled' }
+          const routes = normalizeRoutes(worker)
+          const catalog = await routeDirectory.catalog(routes.filter(candidate => candidate.enabled))
+          return {
+            ok: true,
+            action: 'list',
+            enabled: true,
+            probed: false,
+            semantics: 'catalog-only: listModels registration; quota, credentials and reasoning tier are NOT probed',
+            effort: worker.effort,
+            probedAt: catalog.probedAt,
+            candidates: routeDirectory.describe({ ...worker, effort: worker.effort }, catalog),
+          }
+        }
+        if (input.action !== 'pick') return { ok: false, reason: 'action must be list or pick' }
+        let result
+        try {
+          result = await routeDirectory.pickWorker(worker)
+        } catch {
+          return { ok: false, reason: 'worker-catalog-failed' }
+        }
+        return {
+          ...result,
+          next: result.ok
+            ? `Create the implementation subagent with provider "${result.candidate.provider}", model "${result.candidate.model}", reasoningEffort "${worker.effort}" (write access), then verify its result yourself.`
+            : 'Nothing to delegate to: enable a worker candidate whose model the provider catalog lists, or turn the worker role off and implement the work in this session.',
+        }
       },
     })
 
@@ -1173,6 +1405,61 @@ export function mount(ctx, config, options = {}) {
             ? `Create the review subagent with provider "${result.candidate.provider}", model "${result.candidate.model}", reasoningEffort "${cfg.reviewers.effort}", read-only.`
             : 'Fix the reviewer configuration (enable a candidate whose model the provider catalog lists) before starting the review.',
         }
+      },
+    })
+
+    ctx.tools.register({
+      name: 'relay_handoff_check',
+      description:
+        'Read-only dry-run pre-flight check of a handoff document, its approval record, and the bound reviewer receipt against the matched workspace root. '
+        + 'Uses the exact same binding rules as the bootstrap approval gate without granting full access, relaxing gate semantics, or writing any file/ledger entry. '
+        + 'Call this after approve and before schedule_create(target=new_once, +1min) to verify ok=true.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['handoff'],
+        properties: {
+          handoff: { type: 'string', description: 'Workspace-relative path to the handoff document.' },
+          sha256: { type: 'string', description: 'Optional expected 64-hex sha256 of the handoff document.' },
+          approval_suffix: { type: 'string', description: 'Optional approval file suffix (defaults to policy.approvalSuffix).' },
+        },
+      },
+      output: { schema: OPEN_OUTPUT, render: okRender },
+      execute: async (args, exec) => {
+        const agent = exec?.agent
+        const cwd = agent?.session?.header?.cwd
+        const workspace = matcher.match(cwd)
+        if (!workspace.matched) {
+          return { ok: false, reason: 'no workspace rule matched this cwd; relay_handoff_check runs against a matched workspace root' }
+        }
+        const cfg = get()
+        const input = args ?? {}
+        const result = checkApproval({
+          root: workspace.root,
+          handoff: input.handoff,
+          sha256: typeof input.sha256 === 'string' && input.sha256.trim() !== '' ? input.sha256.trim() : undefined,
+          approvalSuffix: typeof input.approval_suffix === 'string' && input.approval_suffix.trim() !== ''
+            ? input.approval_suffix.trim()
+            : cfg.policy.approvalSuffix,
+        })
+        let next
+        if (result.ok) {
+          next = '预检通过：审批记录、handoff 与复核回执相互匹配，可以 schedule_create(target=new_once, +1min)。'
+        } else {
+          const firstCode = result.reasons[0]?.code
+          if (firstCode === 'review-verdict-block-missing') {
+            next = '回执末尾补 ```yaml 代码块（verdict: READY / p0: 0）后重新 approve；不要改正文结论。'
+          } else if (firstCode === 'review-sha-mismatch') {
+            next = '回执在签批后又被改过：重新 approve 绑定新 sha。'
+          } else if (firstCode === 'approval-missing') {
+            next = '先运行 approve 生成审批记录。'
+          } else if (firstCode === 'handoff-sha-mismatch') {
+            next = '确认预检的是当前 handoff，不要用排程前的旧 sha。'
+          } else {
+            next = '按 reasons 修复后重新 approve，再预检。'
+          }
+        }
+        return { ...result, next }
       },
     })
   }
