@@ -30,7 +30,8 @@ A DeepSeek Harness plugin that tells the model to hand a session over to a fresh
 2. 在「设置 → 工作区规则」里添加自己的路径规则或项目标记规则，保存。
 3. 按需调整阈值；在「复核方候选」里把示例候选换成自己已注册的 provider / model，保存后点「探测」。
    「Lead 指挥链」与「干活模型（Worker）」卡片同样有「探测」按钮，按当前列表（含未保存的候选）查询目录登记。
-4. 在「Lead 指挥链」选择策略（默认 `inherit` 不改会话模型）与每条路由的思考强度；没有默认的
+4. 在「Lead 指挥链」选择策略（默认 `inherit` 不改会话模型）与每条路由的思考强度；选「按可用性顺序」或「按会话轮询」时下方多出
+   「额度耗尽自动切换」勾选框（默认勾选，与「高级」里的「路由失败时自动切换」是同一个开关）；没有默认的
    `智谱-glm-a` / `智谱-glm-b` 时，在「干活模型」里改候选或关闭。
 4. 在「概览」点「回填历史」导入已有会话日志。启动 30 秒后也会自动回填。
 
@@ -84,7 +85,7 @@ A DeepSeek Harness plugin that tells the model to hand a session over to a fresh
 2. Under Settings → Workspace rules add a path rule or a project-marker rule of your own and save.
 3. Adjust the lines; replace the example reviewer candidates with your own registered provider / model, save, then press "Probe".
    The "Lead command chain" and "Worker model" cards carry the same button and probe the list the card shows, unsaved candidates included.
-4. Under "Lead command chain" choose the strategy (the default `inherit` leaves the session model alone) and the per-route effort; when the default `智谱-glm-a` / `智谱-glm-b` are absent, change the worker candidates or turn the role off.
+4. Under "Lead command chain" choose the strategy (the default `inherit` leaves the session model alone) and the per-route effort; with "First available" or "Round-robin per session" a "Switch on quota exhaustion" checkbox appears below (checked by default; the same switch as "Fail over on route errors" under Advanced); when the default `智谱-glm-a` / `智谱-glm-b` are absent, change the worker candidates or turn the role off.
 4. Press "Backfill history" on the Overview tab. A backfill also runs automatically 30 seconds after start.
 
 ## Limitations (English)

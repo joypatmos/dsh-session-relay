@@ -1792,7 +1792,7 @@ describe('client.js: settings form and writes', () => {
     click(button(workerCard(), '探测'))
     tree = await fresh.settle()
     assert.match(flatText(workerCard()), /探测于 [^—]/)
-    change(byType(leadCard(), 'input').find(node => node.props.type === 'checkbox'), false)
+    change(byClass(leadCard(), 'sr-check')[0], false)
     tree = await fresh.settle()
     assert.doesNotMatch(flatText(leadCard()), /探测于 /, 'the lead answer described the previous list')
     assert.match(flatText(workerCard()), /探测于 /, 'the worker answer stays')
@@ -1811,7 +1811,7 @@ describe('client.js: settings form and writes', () => {
     assert.equal(typeof fresh.backend.state.releaseProbeRoutes, 'function', 'the answer is still pending')
 
     // Edit the card while the answer is pending: the list it described no longer exists.
-    change(byType(leadCard(), 'input').find(node => node.props.type === 'checkbox'), false)
+    change(byClass(leadCard(), 'sr-check')[0], false)
     tree = await fresh.settle()
     assert.doesNotMatch(flatText(leadCard()), /探测中/, 'the abandoned probe no longer holds the card')
     fresh.backend.state.releaseProbeRoutes()
@@ -1933,6 +1933,56 @@ describe('client.js: settings form and writes', () => {
       [body.lead.candidates.at(-1).provider, body.lead.candidates.at(-1).model, body.lead.candidates.at(-1).effort],
       ['ollama-b', 'demo-lead', 'high'],
     )
+    assert.match(statusText(tree), /所有更改均已保存/)
+  })
+
+  it('the lead chain: "switch on quota exhaustion" rides on availability / round-robin and shares the Advanced switch', async () => {
+    let tree = await openSettings(world)
+    const leadCard = () => byProp(tree, 'aria-labelledby', 'sr-lead-title')[0]
+    const leadRadios = () => byType(tree, 'input').filter(node => node.props.type === 'radio' && node.props.name === 'lead.strategy')
+    const checkbox = () => byId(tree, 'sr-lead-auto-failover')
+    // The Advanced card's switch is labelled by its title id; `SwitchRow` puts the id there.
+    const advancedFailover = () => byProp(tree, 'aria-labelledby', 'sr-failover-label')[0]
+    // Start from a known state: inherit shows no checkbox (the plugin picks no route).
+    change(leadRadios()[0], 'inherit')
+    tree = await world.settle()
+    assert.equal(checkbox(), null, 'inherit: the plugin picks no route, so the checkbox is not shown')
+    change(leadRadios()[1], 'lock')
+    tree = await world.settle()
+    assert.equal(checkbox(), null, 'lock: one pinned candidate, nothing to fail over to')
+    change(leadRadios()[2], 'availability')
+    tree = await world.settle()
+    assert.equal(checkbox().props.checked, true, 'default on: autoFailover defaults to true')
+    assert.match(flatText(leadCard()), /额度耗尽自动切换/)
+    // The checkbox is the Advanced card's switch: both read the same draft field.
+    assert.equal(advancedFailover().props['aria-checked'], 'true')
+    change(checkbox(), false)
+    tree = await world.settle()
+    assert.equal(checkbox().props.checked, false)
+    assert.equal(advancedFailover().props['aria-checked'], 'false', 'Advanced follows')
+    // ...and the other way round: the Advanced switch drives the checkbox.
+    click(advancedFailover())
+    tree = await world.settle()
+    assert.equal(advancedFailover().props['aria-checked'], 'true')
+    assert.equal(checkbox().props.checked, true, 'the checkbox follows the Advanced switch back on')
+    click(advancedFailover())
+    tree = await world.settle()
+    assert.equal(checkbox().props.checked, false, 'and off again: one field, two doors')
+    // Switching the strategy away hides the checkbox but keeps the setting.
+    change(leadRadios()[3], 'round-robin')
+    tree = await world.settle()
+    assert.equal(checkbox().props.checked, false, 'round-robin shows the same shared switch')
+    change(leadRadios()[0], 'inherit')
+    tree = await world.settle()
+    assert.equal(checkbox(), null)
+    assert.equal(advancedFailover().props['aria-checked'], 'false', 'the setting survives the hidden checkbox')
+    change(leadRadios()[1], 'lock')
+    tree = await world.settle()
+    click(saveButton(tree))
+    tree = await world.settle()
+    const body = posts(world, '/config').at(-1).body
+    assert.equal(body.lead.strategy, 'lock')
+    assert.equal(body.autoFailover, false, 'the checkbox saved the global switch')
     assert.match(statusText(tree), /所有更改均已保存/)
   })
 

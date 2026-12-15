@@ -1038,6 +1038,8 @@ window.__ModuleLoader__.load({
       'lead.strategyAvailability': '按可用性顺序',
       'lead.strategyRoundRobin': '按会话轮询',
       'lead.strategyHint': '继承：插件不选，会话保持启动时的模型；锁定：匹配会话首个 step 固定到第一个启用候选，relay_route 拒绝切到其他候选；可用性：按顺序取第一个模型目录可见的候选；轮询：按会话轮转候选，把负载分散到不同账号。',
+      'lead.autoFailoverTitle': '额度耗尽自动切换',
+      'lead.autoFailoverHint': '路由失败（额度 / 限流 / 鉴权 / 传输 / 5xx）时按候选顺序切到下一个可用路由并自动继续；与「高级」里的「路由失败时自动切换」是同一个开关',
       'lead.semantics': '「目录可见」只表示 provider 模型目录登记了该模型；额度、凭据与思考档均未探测。lead 负责拆解、指挥、验收、收口，不包办主力实现。',
       'lead.enabledLabel': '启用候选 {name}',
       'lead.rank': '第 {n} 顺位',
@@ -1434,6 +1436,8 @@ window.__ModuleLoader__.load({
       'lead.strategyAvailability': 'First available',
       'lead.strategyRoundRobin': 'Round-robin per session',
       'lead.strategyHint': 'Inherit: the plugin never selects, the session keeps the model it started with. Lock: the first enabled candidate is pinned on the first step and relay_route refuses other candidates. Availability: the first candidate whose model the provider catalog lists. Round-robin: rotate candidates across sessions to spread accounts.',
+      'lead.autoFailoverTitle': 'Switch on quota exhaustion',
+      'lead.autoFailoverHint': 'On a route failure (quota, rate limit, auth, transport, 5xx) take the next available candidate in order and continue by itself. This is the same switch as "Fail over on route errors" under Advanced',
       'lead.semantics': '"Listed" only means the provider catalog registers the model; quota, credentials and the reasoning tier are not probed. The lead decomposes, commands, verifies and closes; it does not do the main implementation.',
       'lead.enabledLabel': 'Enable candidate {name}',
       'lead.rank': 'No. {n}',
@@ -2480,6 +2484,21 @@ window.__ModuleLoader__.load({
 .sr-switchrow-main { flex: 1 1 auto; min-width: 0; }
 .sr-switchrow-title { font-size: 13px; }
 .sr-switchrow .sr-switch { margin-top: 1px; }
+.sr-lead-autofailover { padding-left: 2px; }
+.sr-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: 8px;
+  background: var(--dsw-alias-bg-layer-1);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.sr-checkbox[data-on='true'] { border-color: var(--dsw-alias-brand-primary); }
+.sr-checkbox input { margin: 0; accent-color: var(--dsw-alias-brand-primary); }
+.sr-checkbox:focus-within { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
 .sr-numrow {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 130px;
@@ -3728,11 +3747,15 @@ window.__ModuleLoader__.load({
       'round-robin': 'lead.strategyRoundRobin',
     }
 
-    function LeadCard({ lead, probe, leadDirty, groupIssues, canAdd, form, formError, probing, t, locale, onStrategy, onPatch, onMove, onRemove, onProbe, onForm, onAdd }) {
+    /** Strategies whose candidates the plugin picks itself: the failover checkbox rides on them. */
+    const LEAD_AUTO_STRATEGIES = ['availability', 'round-robin']
+
+    function LeadCard({ lead, probe, leadDirty, groupIssues, canAdd, form, formError, probing, t, locale, autoFailover, onAutoFailover, onStrategy, onPatch, onMove, onRemove, onProbe, onForm, onAdd }) {
       const candidates = Array.isArray(lead.candidates) ? lead.candidates : []
       // `/probe-routes` answers the described block under its own name.
       const probedById = probedByIdOf(probeDataOf(probe)?.lead)
       const rankOf = index => candidates.slice(0, index + 1).filter(candidate => candidate?.enabled === true).length
+      const autoStrategy = LEAD_AUTO_STRATEGIES.includes(lead.strategy)
       return h('section', { className: 'sr-card', 'aria-labelledby': 'sr-lead-title' },
         h('h3', { className: 'sr-card-title', id: 'sr-lead-title' }, t('settings.lead'), ` (${formatInt(candidates.length, locale)}/${formatInt(LIMITS.maxCandidates, locale)})`),
         h('p', { className: 'sr-card-hint' }, t('settings.leadHint')),
@@ -3750,6 +3773,19 @@ window.__ModuleLoader__.load({
               }),
               t(LEAD_STRATEGY_LABEL_KEYS[strategy])))),
           h('span', { className: 'sr-hint' }, t('lead.strategyHint'))),
+        // The checkbox is the Advanced card's `autoFailover` shown where the
+        // strategies that pick a route themselves live; one switch, two doors.
+        autoStrategy ? h('div', { className: 'sr-field sr-lead-autofailover' },
+          h('label', { className: 'sr-checkbox', 'data-on': autoFailover === true ? 'true' : 'false' },
+            h('input', {
+              id: 'sr-lead-auto-failover',
+              type: 'checkbox',
+              name: 'autoFailover',
+              checked: autoFailover === true,
+              onChange: event => onAutoFailover(event?.target?.checked === true),
+            }),
+            h('span', { className: 'sr-checkbox-title' }, t('lead.autoFailoverTitle'))),
+          h('span', { className: 'sr-hint' }, t('lead.autoFailoverHint'))) : null,
         h('div', { className: 'sr-note', role: 'note' },
           h('span', { 'aria-hidden': true }, 'ℹ'),
           h('span', null, t('lead.semantics'))),
@@ -5213,6 +5249,8 @@ window.__ModuleLoader__.load({
               probing: leadProbing,
               t,
               locale,
+              autoFailover: draft.autoFailover === true,
+              onAutoFailover: value => setField('autoFailover', value),
               onStrategy: setLeadStrategy,
               onPatch: patchLeadCandidate,
               onMove: moveLeadCandidate,

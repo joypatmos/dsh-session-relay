@@ -170,6 +170,10 @@ project:
   `model.select`、选择被拒绝或抛错时都不会在后续 step 重试；改配置触发热重载后会重新尝试一次。
 - `round-robin` 的游标按**会话**占用，不按 step 增长（失败或拒绝也不额外消耗）。
 - 每条候选的 `effort` 是该路由的思考强度，`relay_route` 只接受链内候选，且 effort 必须与配置一致。
+- 选择 `availability` 或 `round-robin` 时，单选项下方多出一个勾选框**「额度耗尽自动切换」**（默认勾选）。它和「高级」里的
+  「路由失败时自动切换」是同一个开关（`autoFailover`，两处联动）：勾选后，bootstrap 会话的路由遇到额度 / 限流 / 鉴权 / 传输 / 5xx
+  失败时按候选顺序切到下一个可用路由并自动继续（见[路由故障转移](#路由故障转移agentrequest-error)）；取消勾选则任何策略下都不切换。
+  `inherit` 与 `lock` 下不显示该勾选框，但开关值保留且依旧生效（`lock` 只钉死 `relay_route` 的首选，故障转移仍走整条链）；要在这两个策略下改它，去「高级」卡片。
 
 「干活模型（worker）」默认开启（`worker.enabled: true`），候选默认是 `智谱-glm-a`、`智谱-glm-b` 的 `glm-5.4`。
 开启后 `relay_due` 会多一行「分工（Lead 指挥链）」，提示先调用 `relay_worker(action=pick)` 选账号，再用 `subagent`

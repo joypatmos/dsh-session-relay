@@ -192,6 +192,11 @@ order, and each candidate carries its own reasoning effort:
   later step; a config hot-reload lets the next step try again.
 - The `round-robin` cursor is consumed per **session**, not per step (failures and refusals do not consume an extra slot).
 - `relay_route` only accepts candidates of the configured chain, and the effort must match the route's configured tier.
+- With `availability` or `round-robin` selected, a checkbox **"Switch on quota exhaustion"** appears under the
+  radio group (checked by default). It is the same switch as "Fail over on route errors" under Advanced (`autoFailover`;
+  the two stay in sync): with it on, a bootstrap session whose route fails on quota, rate limit, auth, transport or 5xx
+  takes the next available candidate in order and continues by itself (see [Route failover](#route-failover-agentrequest-error));
+  with it off, no strategy switches. `inherit` and `lock` do not show the checkbox, but the setting is kept and still applies (`lock` only pins the `relay_route` candidate; failover still walks the whole chain); to change it under those two strategies, use the Advanced card.
 
 The **worker model** is enabled by default (`worker.enabled: true`); its default candidates are `glm-5.4` under
 `智谱-glm-a` and `智谱-glm-b`. When enabled, `relay_due` gains a "division of labour (lead command chain)" line
