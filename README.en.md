@@ -244,7 +244,7 @@ plugin_manager install_bundle <plugin-dir>
 `dsh-session-relay` is a different, unrelated plugin — do not install it. Ask the agent in DSH to run:
 
 ```
-plugin_manager install_bundle @joypatmos/dsh-session-relay@0.4.4
+plugin_manager install_bundle @joypatmos/dsh-session-relay@0.6.0
 ```
 
 Since 0.4.2 the npm name equals the `name` in this repository's `package.json`; before that, a local installation
@@ -778,10 +778,10 @@ plugin never makes a model inference call.
 Not planned (non-goals): replacing the project script `session_relay.py`, creating review subagents automatically,
 a file-system browser, multi-user / remote authentication, self-update.
 
-## Upgrading from 0.4.5
+## Upgrading from 0.5.0
 
 - **New `lead` / `worker` config sections**: both have built-in defaults and need no migration; `lead.strategy`
-  defaults to `inherit`, so the main model behaves exactly as in 0.4.5.
+  defaults to `inherit`, so the main model behaves exactly as in 0.5.0.
 - **`worker.enabled` defaults to on**: after upgrading, `relay_due` for a matched workspace gains a
   "division of labour (lead command chain)" line telling the lead to call `relay_worker(action=pick)` before creating
   the implementation subagent. Without the default `智谱-glm-a` / `智谱-glm-b`, change the candidates under
@@ -790,6 +790,7 @@ a file-system browser, multi-user / remote authentication, self-update.
   values are unaffected.
 - **New read-only tools `relay_lead` / `relay_worker`** and two new Settings cards (Lead command chain / Worker
   model); the tool count is now 7.
+- Upgrading from 0.4.5 or earlier also brings the 0.5.0 `relay_handoff_check`; a restart of DSH is still required.
 - **More precise failover**: with several models under one provider the plugin no longer reselects the model that just
   failed, and records `meta.fromModel` / `meta.exactRoute` in the ledger.
 

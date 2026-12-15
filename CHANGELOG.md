@@ -8,16 +8,13 @@
 ### Backlog
 
 - 复核方的真实额度 / 凭据探测（需要发起真实调用）。
-- `round-robin` 复核方策略。
+- `round-robin` 复核方策略（Lead 链已有 `round-robin`）。
 - 非 loopback 部署下的鉴权与显式放行。
-- 可配置的路由链。
 
-## [0.5.0] - 2026-12-14
+## [0.6.0] - 2026-12-15
 
 ### 新增
 
-- **只读预检工具 `relay_handoff_check`**：bootstrap 审批门禁只在下一会话启动时才校验「handoff + 审批记录 + 复核回执」的绑定；回执格式错误（`verdict:` / `p0:` 写在 ```yaml 围栏外）此前要浪费一轮排程 + 一个废弃会话才暴露。新工具在 `src/handoff-gate.js` 新增导出 `checkApproval({ root, handoff, sha256, approvalSuffix })`，复用既有的路径解析、有界读取与 `checkBinding`，不写文件、不写台账、不授权、不放宽门禁（`parseReceiptVerdict` 语义不变）。拒绝码包括 `expected-sha-invalid`、`handoff-sha-mismatch`、`approval-missing`、`approval-unreadable`、`review-verdict-block-missing`、`review-sha-mismatch` 等；`index.js` 注册同名工具，并按首个 reason code 返回可执行的 `next` 修复建议。
-- **流程文案**：`relay_due` 交接第 4 步改为「approve 后先调 `relay_handoff_check` 预检（必须 `ok=true`），再用 `schedule_create(target=new_once, +1min)` 自动开启下一会话」；`[DSH-RELAY-GATE]` 门禁通知的「下一步」补充「先在当前会话运行 `relay_handoff_check` 预检，通过再重新排程」。
 - **Lead 指挥链**：新增 `lead` 配置段与 `src/lead.js`。四种策略——`inherit`（默认，插件不选，保持会话模型）、`lock`（首个 step 固定到第一个启用候选，`relay_route` 只放行它）、`availability`（按顺序取第一个目录可见且思考档受支持的候选）、`round-robin`（进程内游标按会话轮转起点）。候选顺序同时是故障转移顺序，每条候选自带 `effort`；自动选择只在命中工作区的非子代理会话的 `agent/pre-step` 发生，每会话最多一次，子代理与未命中会话不受影响；配置热重载会清空标记，使策略改动对已处理会话重新生效。新增只读工具 `relay_lead`（策略、候选目录事实、当前会选中的候选、当前路由是否允许、worker 角色）。设置页新增「Lead 指挥链」卡片（策略单选、行内 effort、增删改排序）。
 - **干活模型（worker）**：新增 `worker` 配置段，默认开启，候选默认 `智谱-glm-a` / `智谱-glm-b` 的 `glm-5.4`（统一 `effort: high`）。开启后 `relay_due` 多一行「分工（Lead 指挥链）」，提示先 `relay_worker(action=pick)` 再创建实现子代理；新增只读工具 `relay_worker(action=list|pick)`，只做目录探测，**绝不创建子代理**。设置页新增「干活模型（Worker）」卡片（启停、全局 effort、候选行内编辑）。
 - **provider / model 正则放宽为 Unicode**：`PROVIDER_MODEL_PATTERN` 由 ASCII 改为 `/^[\p{L}\p{N}._:/@+-]{1,80}$/u`，使 `智谱-glm-a` 这类 CJK provider id 可以保存（host 与 client 两处同步）；原有 ASCII 值不受影响。
@@ -30,19 +27,36 @@
 
 ### 测试
 
-- `test/handoff-gate.test.mjs` 新增 `checkApproval` 用例：合法 fenced READY/0 回执 → `grant`；裸行回执（本次事故形态）→ `review-verdict-block-missing`；审批记录缺失 → `approval-missing`；错误 `sha256` → `handoff-sha-mismatch`、非法格式 → `expected-sha-invalid`；handoff 路径越界（`../x`）→ 拒绝且不抛异常。
-- `test/api.test.mjs` 断言 `relay_handoff_check` 已注册、未命中工作区时返回 `ok:false` 且 reason 含 `no workspace rule`，并对命中工作区的 fixture 断言一次 `grant` 与一次 `deny`。
 - 新增 `test/lead.test.mjs`：四种策略、`lock` 白名单、worker 选择、`relay_lead` / `relay_worker`、`relay_due` 分工行、配置驱动故障转移。
 - 新增 K3 P1-1 回归：availability 无候选时跨 60 秒目录缓存 TTL 的两个 step 仍只探测一次、只告警一次；选择被拒绝时不重试，且失败的 round-robin 会话只消耗一个游标槽。
 - 新增 K3 P1-2 回归：`p/m1 → p/m2 → p2/m3` 链上 `p/m2` 失败切到 `p2/m3` 而非重选 `p/m2`；`p/m2` 为链尾时保持终端；当前 model 不可知时走 provider 回退并在台账记录 `fromModelKnown:false` / `exactRoute:false`。
+- 完整套件 `npm run check`：351 tests / 20 files / 0 fail，hygiene 0 findings。
 
 ### 升级注意
 
-- **新增 `lead` / `worker` 配置段**，都有内置默认值，无需迁移；`lead.strategy` 默认 `inherit`，升级后主模型行为与 0.4.5 一致。事件类型与数据格式不变。
+- **新增 `lead` / `worker` 配置段**，都有内置默认值，无需迁移；`lead.strategy` 默认 `inherit`，升级后主模型行为与 0.5.0 一致。事件类型与数据格式不变。
 - **`worker.enabled` 默认开启**：升级后命中工作区的 `relay_due` 会多一行「分工（Lead 指挥链）」；没有默认的 `智谱-glm-a` / `智谱-glm-b` 时，请在「设置 → 干活模型」改候选或关闭，否则该行只是建议、不会失败。
 - **provider / model 正则放宽为 Unicode**：CJK provider id 现在可以保存；原有 ASCII 值不受影响。
 - **工具数变为 7 个**（新增 `relay_lead` / `relay_worker`），设置页新增两张卡片。
 - **故障转移更精确**：同一 provider 多模型时不再重选刚失败的 model，并在台账记录 `meta.fromModel` / `meta.exactRoute`。
+- 从 0.5.0 升级的安装步骤：`plugin_manager install_bundle <仓库目录>` 或 `@joypatmos/dsh-session-relay@0.6.0`，然后重启 DSH；继续用 `link:` 指向本仓库时同样需要重启。从 0.4.5 或更早版本升级会同时获得 0.5.0 的 `relay_handoff_check`。
+- 旧会话里已经注入的 `relay_due` / gate 文案不变；新文案只对升级后新注入的通知生效。
+
+## [0.5.0] - 2026-12-14
+
+### 新增
+
+- **只读预检工具 `relay_handoff_check`**：bootstrap 审批门禁只在下一会话启动时才校验「handoff + 审批记录 + 复核回执」的绑定；回执格式错误（`verdict:` / `p0:` 写在 ```yaml 围栏外）此前要浪费一轮排程 + 一个废弃会话才暴露。新工具在 `src/handoff-gate.js` 新增导出 `checkApproval({ root, handoff, sha256, approvalSuffix })`，复用既有的路径解析、有界读取与 `checkBinding`，不写文件、不写台账、不授权、不放宽门禁（`parseReceiptVerdict` 语义不变）。拒绝码包括 `expected-sha-invalid`、`handoff-sha-mismatch`、`approval-missing`、`approval-unreadable`、`review-verdict-block-missing`、`review-sha-mismatch` 等；`index.js` 注册同名工具，并按首个 reason code 返回可执行的 `next` 修复建议。
+- **流程文案**：`relay_due` 交接第 4 步改为「approve 后先调 `relay_handoff_check` 预检（必须 `ok=true`），再用 `schedule_create(target=new_once, +1min)` 自动开启下一会话」；`[DSH-RELAY-GATE]` 门禁通知的「下一步」补充「先在当前会话运行 `relay_handoff_check` 预检，通过再重新排程」。
+
+### 测试
+
+- `test/handoff-gate.test.mjs` 新增 `checkApproval` 用例：合法 fenced READY/0 回执 → `grant`；裸行回执（本次事故形态）→ `review-verdict-block-missing`；审批记录缺失 → `approval-missing`；错误 `sha256` → `handoff-sha-mismatch`、非法格式 → `expected-sha-invalid`；handoff 路径越界（`../x`）→ 拒绝且不抛异常。
+- `test/api.test.mjs` 断言 `relay_handoff_check` 已注册、未命中工作区时返回 `ok:false` 且 reason 含 `no workspace rule`，并对命中工作区的 fixture 断言一次 `grant` 与一次 `deny`。
+
+### 升级注意
+
+- 本版不改配置键与数据格式；从 0.4.5 升级无需迁移配置。
 - 重装插件并重启 DSH 后新工具与新文案才生效（`plugin_manager install_bundle <仓库目录>` 或 `@joypatmos/dsh-session-relay@0.5.0`，然后重启 DSH；继续用 `link:` 指向本仓库时同样需要重启）。
 - 旧会话里已经注入的 `relay_due` / gate 文案不变；新文案只对升级后新注入的通知生效。
 

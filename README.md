@@ -218,7 +218,7 @@ plugin_manager install_bundle <plugin-dir>
 `dsh-session-relay` 是另一个不相关的插件，不要安装它。让 DSH 里的 agent 执行：
 
 ```
-plugin_manager install_bundle @joypatmos/dsh-session-relay@0.4.4
+plugin_manager install_bundle @joypatmos/dsh-session-relay@0.6.0
 ```
 
 从 0.4.2 起，npm 包名与仓库里的 `package.json` 一致；在此之前本地安装的包名是不带 scope 的
@@ -693,13 +693,14 @@ sha256 只覆盖前 512 KB（超出时标为「部分哈希」）。同目录的
 
 不会做（非目标）：替代项目脚本 `session_relay.py`、自动创建复核子代理、文件系统浏览器、多用户 / 远程鉴权、自更新。
 
-## 从 0.4.5 升级
+## 从 0.5.0 升级
 
-- **新增 `lead` / `worker` 配置段**：都有内置默认值，无需迁移；`lead.strategy` 默认 `inherit`，升级后主模型行为与 0.4.5 一致。
+- **新增 `lead` / `worker` 配置段**：都有内置默认值，无需迁移；`lead.strategy` 默认 `inherit`，升级后主模型行为与 0.5.0 一致。
 - **`worker.enabled` 默认开启**：命中工作区的 `relay_due` 会多一行「分工（Lead 指挥链）」，提示先 `relay_worker(action=pick)` 再派实现子代理。没有默认的 `智谱-glm-a` / `智谱-glm-b` 时，请在「设置 → 干活模型」改候选或关闭。
 - **provider / model 正则放宽为 Unicode**：`智谱-glm-a` 这类 CJK provider id 现在可以保存；原有 ASCII 值不受影响。
 - **新增只读工具 `relay_lead` / `relay_worker`** 与设置页两张卡片（Lead 指挥链 / 干活模型）；工具总数变为 7 个。
 - **故障转移更精确**：同一 provider 配置多个模型时不再重选刚失败的 model，并在台账记录 `meta.fromModel` / `meta.exactRoute`。
+- 从 0.4.5 或更早版本升级会同时获得 0.5.0 的 `relay_handoff_check`；安装后仍需重启 DSH。
 
 ## 从 0.4.0 升级
 
