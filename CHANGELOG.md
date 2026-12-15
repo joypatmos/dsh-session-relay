@@ -5,6 +5,14 @@
 
 ## [Unreleased]
 
+### Backlog
+
+- 复核方的真实额度 / 凭据探测（需要发起真实调用）。
+- `round-robin` 复核方策略（Lead 链已有 `round-robin`）。
+- 非 loopback 部署下的鉴权与显式放行。
+
+## [0.7.0] - 2026-12-15
+
 ### 新增
 
 - **「Lead 指挥链」与「干活模型（Worker）」卡片新增「探测」按钮**：新增只读接口 `POST /probe-routes`，按面板当前草稿的 `lead` / `worker` 块（含未保存的候选，按保存规则校验，失败返回 400 `invalid_routes`）逐行报告 provider 目录登记情况——启用或未启用的路由都会查询，`source` 为 `draft` / `saved`；探测只读取目录、从不写入，`relay_lead` / `relay_worker` / `relay_route` 仍只读取已保存配置。两张卡片的探测答案各自独立：编辑某张卡片只清空该卡片的答案，保存、放弃、恢复默认或重新加载配置会清空三张卡片的答案；界面文案中英同步，并补 host / client 测试（含迟到响应不得回填已清空答案的回归用例）。
@@ -13,11 +21,17 @@
 
 - **「探测」改为描述面板当前列表（含未保存候选）**：`POST /probe` 此前只读取已保存配置，新增候选后点「探测」，新行永远停在「未探测」，看起来像探测失效。现在面板把当前 `reviewers` 草稿随请求提交（仍然只读，并走保存校验），返回 `source: 'draft'`；`relay_reviewers` / `relay_lead` 仍只读取已保存配置，未保存的候选在保存前不会进入接力链。界面文案改为说明这一区别（中英同步），并补 host / client 测试。
 
-### Backlog
+### 测试
 
-- 复核方的真实额度 / 凭据探测（需要发起真实调用）。
-- `round-robin` 复核方策略（Lead 链已有 `round-robin`）。
-- 非 loopback 部署下的鉴权与显式放行。
+- 新增 host 用例：`/probe-routes` 的草稿 lead / worker 描述、只读证明、空 body 回落到已保存配置、非法块 400 `invalid_routes`、`force` 绕过缓存，以及 lead-only / worker-only 只读取各自 provider。
+- 新增 client 用例：三张卡片的探测请求体（含未保存草稿）、逐行目录标签、未保存标记、按卡片清空、失败路径，以及「迟到的探测响应不得回填已清空答案 / 不得阻塞下一次探测」的令牌回归（去掉守卫或用例失败）。
+- 完整套件 `npm run check`：358 tests / 20 files / 0 fail，hygiene 0 findings。
+
+### 升级注意
+
+- **新增只读接口 `POST /api/dsh-session-relay/probe-routes`**，只用于面板三张候选卡片的「探测」；配置格式不变，无需迁移。
+- 面板刷新后会多出 Lead / 干活模型两张卡片的「探测」按钮；探测按当前（含未保存）列表返回目录可见性，`relay_lead` / `relay_worker` / `relay_route` 仍只读取已保存配置，保存后才进入接力链。
+- 安装：`plugin_manager install_bundle <仓库目录>` 或 `@joypatmos/dsh-session-relay@0.7.0`，然后重启 DSH；继续用 `link:` 指向本仓库时同样需要重启。
 
 ## [0.6.0] - 2026-12-15
 
