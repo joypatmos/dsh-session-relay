@@ -200,6 +200,10 @@ provider / model. Without those providers, change the candidates in Settings or 
 only returns advice and **never** creates a subagent. Catalog visibility still does not prove quota, credentials or
 the reasoning tier.
 
+The **Lead command chain** and **Worker model** cards each have a "Probe" button (`POST /probe-routes`): like the
+reviewer probe it only reads the model catalogs, makes no real call, and covers the **list the card currently shows**,
+unsaved candidates included; `relay_lead` / `relay_worker` / `relay_route` still read the saved configuration only.
+
 ### Panel
 
 Click "Session Relay" in the sidebar to open the panel. The header carries the version, the enabled switch, a manual
@@ -210,7 +214,7 @@ refresh and the auto-refresh interval (5 / 15 / 30 / 60 s / off). The chosen int
 | --- | --- |
 | Overview | 4 KPIs (monitored sessions, relay due (hard line), handoffs, average active time), the latest 20 sessions, the latest 30 events, a backfill status strip with a "Backfill history" button |
 | Statistics | Range switch (24 hours / 7 days / 30 days / all), a column chart by day (relay due / handoffs), tables by workspace, by reviewer and the session detail, CSV export (session detail) or JSON export (the whole statistics result) |
-| Settings | General, thresholds, workspace rules, reviewer candidates, lead command chain, worker model, advanced options; a sticky save bar (Save / Discard changes / Reset to defaults) |
+| Settings | General, thresholds, workspace rules, reviewer candidates, lead command chain, worker model, advanced options; a sticky save bar (Save / Discard changes / Reset to defaults). Each of the three candidate cards has its own "Probe" button and shows the catalog visibility per row |
 | Ledger | The handoff document ledger (RELAY_STATUS, reviewer, verdict, sha256, approval time, old session; path and sha can be copied) and the event ledger (filter by kind, latest 100) |
 
 ### History backfill
@@ -588,6 +592,7 @@ Every response is JSON with `Cache-Control: no-store`.
 | `POST` | `/config` | Save the configuration | A complete or **partial** configuration object; merged onto the stored one, then validated, persisted and applied. Returns `{ok, config, warnings, persistence}` |
 | `POST` | `/config/reset` | Back to the defaults | Requires `{"confirm": true}` |
 | `POST` | `/probe` | Refresh the catalog visibility of the candidates | `{"force": true}` skips the 60-second cache; an optional `reviewers` block describes the panel's current (unsaved) list and the answer's `source` is `draft` or `saved` |
+| `POST` | `/probe-routes` | Refresh the catalog visibility of the lead / worker routes | `{"force": true}` skips the 60-second cache; optional `lead` / `worker` blocks describe the panel's current (unsaved) configuration (validated like a save; a bad block is 400 `invalid_routes`) and come back as `lead?` / `worker?` with their `candidates`' catalog facts, `source` being `draft` or `saved`; with neither, the saved blocks are described |
 | `POST` | `/backfill` | Backfill now | `{"force": true}` ignores the watermark (keys still de-duplicate). While a pass is running it returns `started: false`, `reason: "already-running"` |
 | `POST` | `/stats/reset` | Clears events, the session index and the backfill watermark (the configuration is untouched) | Requires `{"confirm": true}`. The next backfill imports the logs afresh |
 
@@ -626,6 +631,7 @@ An error returns `{"error": {"code": "...", "message": "...", "details": {}}}`.
 | 400 | `invalid_json` | The body is not valid JSON |
 | 400 | `invalid_range` | `range` is not one of the four values |
 | 400 | `invalid_config` | The configuration failed validation; `details` names the fields |
+| 400 | `invalid_routes` | A `lead` / `worker` block sent to `/probe-routes` failed the save validation; `message` is that block's first error |
 | 400 | `confirmation_required` | An endpoint that needs confirmation got no `confirm: true` |
 | 409 | `config_edit_failed` | The config editor refused the write (for example because a higher layer overrides it) |
 | 502 | `update_check_*` | The Check-for-updates call failed: `timeout` / `network` / `rate_limited` / `refused` / `no_release` / `bad_response` / `failed` / `unavailable`; `message` is short and path-free |

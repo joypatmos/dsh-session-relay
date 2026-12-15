@@ -67,6 +67,8 @@ const DECISION_MAP_LIMIT = 5_000
 const TURN_SCAN_LIMIT = 20_000
 /** The only terminal text that exempts a turn from the decision nudge. */
 const DECISION_DONE_LINE = '已完成，无需决策'
+/** The one sentence every lead / worker catalog answer carries: registration only, never a probe. */
+const ROUTE_SEMANTICS = 'catalog-only: listModels registration; quota, credentials and reasoning tier are NOT probed'
 
 // ---------------------------------------------------------------------------
 // Native schema (optional peer)
@@ -655,6 +657,58 @@ export function mount(ctx, config, options = {}) {
   }
 
   /**
+   * The lead or worker block `/probe-routes` should describe. The route never
+   * writes, so the panel may hand over the card's current (possibly unsaved)
+   * block and see the catalog for exactly what it shows. The block still runs
+   * through the save validator, so a probed chain is one that could actually
+   * persist; only that block's errors count here (the rest of the saved
+   * configuration is not re-judged).
+   */
+  function probeRouteBlock(group, input) {
+    if (!isPlainObject(input)) throw new HttpError(400, 'invalid_routes', `${group} must be an object`)
+    const result = validateConfig({ ...get(), [group]: input })
+    const issue = result.errors.find(item => item.field === group || item.field.startsWith(`${group}.`))
+    if (issue !== undefined) throw new HttpError(400, 'invalid_routes', issue.message)
+    return result.config[group]
+  }
+
+  /**
+   * Refresh the route catalogs (cached 60 s; `force` bypasses the cache) and
+   * describe the lead and/or worker blocks. Without a block in the body the
+   * saved lead and worker are described and `source` is `saved`; with one or
+   * both, exactly the supplied drafts are and it is `draft`. Every route of a
+   * block is probed, enabled or not, so each row of the card can carry its
+   * catalog fact. The blocks are validated before anything is read, so a
+   * refused probe leaves the cache as it was.
+   */
+  async function probeRoutesView({ force = false, lead = null, worker = null } = {}) {
+    const cfg = get()
+    const draftLead = lead !== null && lead !== undefined
+    const draftWorker = worker !== null && worker !== undefined
+    const blocks = {
+      lead: draftLead || !draftWorker ? (draftLead ? probeRouteBlock('lead', lead) : cfg.lead) : null,
+      worker: draftWorker || !draftLead ? (draftWorker ? probeRouteBlock('worker', worker) : cfg.worker) : null,
+    }
+    if (force) routeDirectory.invalidate()
+    const routes = [...normalizeRoutes(blocks.lead), ...normalizeRoutes(blocks.worker)]
+    const catalog = await routeDirectory.catalog(routes)
+    const view = {
+      ok: true,
+      source: draftLead || draftWorker ? 'draft' : 'saved',
+      probed: false,
+      semantics: ROUTE_SEMANTICS,
+      probedAt: catalog.probedAt,
+    }
+    if (blocks.lead !== null) {
+      view.lead = { strategy: blocks.lead.strategy, candidates: routeDirectory.describe(blocks.lead, catalog) }
+    }
+    if (blocks.worker !== null) {
+      view.worker = { enabled: blocks.worker.enabled, effort: blocks.worker.effort, candidates: routeDirectory.describe({ ...blocks.worker, effort: blocks.worker.effort }, catalog) }
+    }
+    return view
+  }
+
+  /**
    * The read-only release check. It runs only when the panel asks for it, and
    * its failure is a 502 with a classed code rather than a generic 500: the
    * message is short and carries no path, so it is safe to show in the panel.
@@ -728,6 +782,7 @@ export function mount(ctx, config, options = {}) {
     saveConfig: body => nativeWrite(() => saveConfig(body)),
     resetConfig: () => nativeWrite(() => resetConfig()),
     probe: body => probeView({ force: body?.force === true, reviewers: body?.reviewers ?? null }),
+    probeRoutes: body => probeRoutesView({ force: body?.force === true, lead: body?.lead ?? null, worker: body?.worker ?? null }),
     backfill: async body => {
       const result = await runBackfill({ force: body?.force === true })
       handoffs.at = 0
@@ -1288,7 +1343,7 @@ export function mount(ctx, config, options = {}) {
           ok: true,
           strategy: cfg.lead.strategy,
           autoSelect: cfg.lead.strategy !== 'inherit',
-          semantics: 'catalog-only: listModels registration; quota, credentials and reasoning tier are NOT probed',
+          semantics: ROUTE_SEMANTICS,
           candidates: selection.candidates ?? chain.map(candidate => ({ ...candidate, catalogAvailable: null, catalogState: 'not-probed' })),
           selected: selection.candidate ?? null,
           selectionReason: selection.reason,
@@ -1333,7 +1388,7 @@ export function mount(ctx, config, options = {}) {
             action: 'list',
             enabled: true,
             probed: false,
-            semantics: 'catalog-only: listModels registration; quota, credentials and reasoning tier are NOT probed',
+            semantics: ROUTE_SEMANTICS,
             effort: worker.effort,
             probedAt: catalog.probedAt,
             candidates: routeDirectory.describe({ ...worker, effort: worker.effort }, catalog),

@@ -295,6 +295,7 @@ const ROUTES = {
   '/config': { get: (deps) => deps.config(), post: (deps, ctx) => deps.saveConfig(ctx.body) },
   '/config/reset': { post: (deps, ctx) => { requireConfirm(ctx.body); return deps.resetConfig() } },
   '/probe': { post: (deps, ctx) => deps.probe(ctx.body) },
+  '/probe-routes': { post: (deps, ctx) => deps.probeRoutes(ctx.body) },
   '/backfill': { post: (deps, ctx) => deps.backfill(ctx.body) },
   '/stats/reset': { post: (deps, ctx) => { requireConfirm(ctx.body); return deps.resetStats() } },
   '/handoffs': { get: (deps, ctx) => deps.handoffs(ctx.query) },

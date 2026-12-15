@@ -110,6 +110,7 @@ test('every route answers 200 with a JSON body that is never cached and never na
     ['/config', '{}'],
     ['/config/reset', '{"confirm":true}'],
     ['/probe', '{"force":true}'],
+    ['/probe-routes', '{"force":true}'],
     ['/backfill', '{"force":true}'],
     ['/stats/reset', '{"confirm":true}'],
   ]
@@ -122,7 +123,8 @@ test('every route answers 200 with a JSON body that is never cached and never na
     seen.push(response)
   }
   assert.deepEqual(seen[2].json().candidates.map(candidate => candidate.provider), ['kimi-a', 'kimi-b', 'kimi-c'])
-  assert.deepEqual([seen[3].json().started, seen[3].json().summary.forced, seen[4].json()], [true, true, { ok: true }])
+  assert.deepEqual([seen[3].json().source, seen[3].json().probed, Object.keys(seen[3].json().lead), Object.keys(seen[3].json().worker)], ['saved', false, ['strategy', 'candidates'], ['enabled', 'effort', 'candidates']])
+  assert.deepEqual([seen[4].json().started, seen[4].json().summary.forced, seen[5].json()], [true, true, { ok: true }])
 
   // The very same handler answers through the prefix route the web server holds.
   const res = { headersSent: false, status: 0, writeHead(status) { this.status = status }, end(text) { this.text = text } }
@@ -270,6 +272,7 @@ test('a write without an Origin is accepted only through the server\'s own loopb
   // (and reset / probe / backfill) fails in the Desktop app.
   const shell = { 'content-type': 'application/json' }
   assert.equal((await env.post('/probe', '{}', shell)).status, 200)
+  assert.equal((await env.post('/probe-routes', '{}', shell)).status, 200)
   assert.equal((await env.post('/config', JSON.stringify({ thresholdTokens: 460_000, softThresholdTokens: 440_000, emergencyThresholdTokens: 490_000 }), shell)).status, 200)
   assert.equal(plugin.get().thresholdTokens, 460_000, 'the save went through')
 
@@ -398,6 +401,7 @@ test('unknown routes are 404 and unsupported methods 405 with an Allow header', 
     ['POST', '/state', 'GET'],
     ['GET', '/config/reset', 'POST'],
     ['GET', '/probe', 'POST'],
+    ['GET', '/probe-routes', 'POST'],
     ['DELETE', '/state', 'GET'],
     ['PUT', '/config', 'GET, POST'],
     ['PATCH', '/backfill', 'POST'],

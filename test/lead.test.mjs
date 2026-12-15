@@ -1,6 +1,7 @@
 /**
  * Lead command chain: the configurable lead strategy, the worker role and the
- * two read-only tools that expose them.
+ * two read-only tools that expose them — plus `POST /probe-routes`, the
+ * panel's catalog probe of the lead and worker cards.
  *
  * The catalog vocabulary is the same as the reviewers': `catalogAvailable`
  * only means the provider catalog lists the model.
@@ -9,6 +10,7 @@
 import assert from 'node:assert/strict'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
+import { Readable } from 'node:stream'
 import { test } from 'node:test'
 
 import { LEAD_STRATEGIES, defaultConfig } from '../src/config.js'
@@ -20,6 +22,7 @@ import {
 } from './helpers.mjs'
 
 const T0 = 1_766_000_000_000
+const ORIGIN = 'http://127.0.0.1:54216'
 
 const LEAD_A = { id: 'p1/m1', provider: 'p1', model: 'm1', label: 'P1 · M1', effort: 'high', enabled: true }
 const LEAD_B = { id: 'p2/m2', provider: 'p2', model: 'm2', label: 'P2 · M2', effort: 'max', enabled: true }
@@ -51,6 +54,23 @@ function setup({ models = CATALOG, config = configWith(), pressure = 100_000, su
     plugin,
     agent: (extra = {}) => makeAgent({ cwd: root, surface: events.map(event => ({ ...event })), ...extra }),
   }
+}
+
+/** Drive the plugin router with a fake request and response; answers the status and the parsed body. */
+async function request(plugin, method, path, body) {
+  const req = Readable.from(body === undefined ? [] : [Buffer.from(body)])
+  req.url = path
+  req.method = method
+  req.headers = { host: '127.0.0.1:54216', ...(method === 'GET' ? {} : { origin: ORIGIN, 'content-type': 'application/json' }) }
+  const res = {
+    headersSent: false,
+    status: 0,
+    text: '',
+    writeHead(status) { this.status = status },
+    end(text) { this.text = String(text ?? ''); this.headersSent = true },
+  }
+  await plugin.router(req, res)
+  return { status: res.status, body: JSON.parse(res.text) }
 }
 
 test('route vocabulary: order, priorities and the lock-only whitelist', () => {
@@ -148,6 +168,97 @@ test('relay_worker lists and picks a catalog-visible account', async () => {
   assert.equal(pick.candidate.effort, 'high')
   assert.match(pick.next, /Create the implementation subagent/)
   assert.equal((await tool.execute({ action: 'export' }, {})).ok, false)
+})
+
+test('POST /probe-routes describes the lead and worker drafts, unsaved routes included, and never persists', async () => {
+  const models = { ...CATALOG }
+  const ticker = clock(T0)
+  const { made, plugin } = setup({ models, config: configWith({ strategy: 'availability' }), now: ticker.fn })
+  const probe = payload => request(plugin, 'POST', '/api/dsh-session-relay/probe-routes', JSON.stringify(payload))
+  /** id, enabled and the catalog facts of a described block. */
+  const facts = block => block.candidates.map(candidate => [candidate.id, candidate.enabled, candidate.catalogAvailable, candidate.catalogState, candidate.effortSupported])
+
+  // A draft lead chain: an unsaved route without an adapter, a disabled route
+  // (probed like any other so its row can be described) and a wrong effort.
+  const draftLead = {
+    strategy: 'lock',
+    candidates: [
+      { id: 'p9/m9', provider: 'p9', model: 'm9', label: 'P9 · M9', effort: 'max', enabled: true },
+      { ...LEAD_A, enabled: false },
+      { ...LEAD_B, effort: 'low' },
+    ],
+  }
+  const lead = await probe({ force: true, lead: draftLead })
+  assert.equal(lead.status, 200)
+  assert.deepEqual([lead.body.ok, lead.body.source, lead.body.probed, lead.body.probedAt], [true, 'draft', false, T0])
+  assert.match(lead.body.semantics, /NOT probed/, 'the same catalog-only sentence as relay_lead / relay_worker')
+  assert.equal(lead.body.worker, undefined, 'only the supplied block is described')
+  assert.equal(lead.body.lead.strategy, 'lock', 'the draft strategy, not the saved one')
+  assert.deepEqual(facts(lead.body.lead), [
+    ['p9/m9', true, false, 'provider-error', null],
+    ['p1/m1', false, true, 'listed', true],
+    ['p2/m2', true, true, 'listed', false],
+  ], 'm2 declares high / max, so the drafted low effort is not supported')
+  assert.deepEqual(lead.body.lead.candidates[2].efforts, ['high', 'max'])
+  assert.deepEqual([...new Set(made.calls.listModels)].sort(), ['p1', 'p2', 'p9'], 'a lead-only probe reads only the lead providers')
+
+  // A draft worker block: the shared effort is what the catalog is asked about.
+  const draftWorker = { enabled: true, effort: 'max', candidates: [{ id: 'x/y', provider: 'x', model: 'y', label: 'X · Y', enabled: true }, WORKER_A] }
+  made.calls.listModels.length = 0
+  const worker = await probe({ worker: draftWorker })
+  assert.deepEqual([worker.body.source, worker.body.lead], ['draft', undefined])
+  assert.deepEqual([worker.body.worker.enabled, worker.body.worker.effort], [true, 'max'])
+  assert.deepEqual(facts(worker.body.worker), [
+    ['x/y', true, false, 'provider-error', null],
+    // glm-5.4 declares low / high only: listed, but not with the configured effort.
+    ['智谱-glm-a/glm-5.4', true, true, 'listed', false],
+  ])
+  assert.deepEqual([...new Set(made.calls.listModels)].sort(), ['x', '智谱-glm-a'], 'a worker-only probe reads only the worker providers')
+
+  // Both blocks at once answer both.
+  const both = await probe({ lead: draftLead, worker: draftWorker })
+  assert.equal(both.body.source, 'draft')
+  assert.deepEqual([Object.keys(both.body.lead), Object.keys(both.body.worker)], [['strategy', 'candidates'], ['enabled', 'effort', 'candidates']])
+
+  // Read-only: the saved blocks are still the ones the plugin mounted with.
+  const saved = (await request(plugin, 'GET', '/api/dsh-session-relay/config')).body.config
+  assert.equal(saved.lead.strategy, 'availability')
+  assert.deepEqual(saved.lead.candidates.map(route => [route.id, route.enabled, route.effort]), [['p1/m1', true, 'high'], ['p2/m2', true, 'max']])
+  assert.deepEqual([saved.worker.enabled, saved.worker.effort, saved.worker.candidates.map(route => route.id)], [true, 'high', ['智谱-glm-a/glm-5.4', '智谱-glm-b/glm-5.4']])
+
+  // An empty body describes the saved lead and worker.
+  const empty = await probe({})
+  assert.deepEqual([empty.status, empty.body.source, empty.body.lead.strategy, empty.body.worker.effort], [200, 'saved', 'availability', 'high'])
+  assert.deepEqual(facts(empty.body.lead).map(fact => fact.slice(0, 4)), [['p1/m1', true, true, 'listed'], ['p2/m2', true, true, 'listed']])
+  assert.deepEqual(facts(empty.body.worker).map(fact => fact.slice(0, 4)), [['智谱-glm-a/glm-5.4', true, true, 'listed'], ['智谱-glm-b/glm-5.4', true, true, 'listed']])
+
+  // `force` bypasses the 60 s cache; without it the earlier answer stands.
+  models.p2 = []
+  const cached = await probe({ lead: draftLead })
+  assert.equal(cached.body.lead.candidates[2].catalogAvailable, true, 'inside the cache window nothing is re-read')
+  const forced = await probe({ force: true, lead: draftLead })
+  assert.deepEqual(facts(forced.body.lead)[2].slice(2, 4), [false, 'model-missing'], 'force re-reads the catalogs')
+
+  // A malformed block is a 400 `invalid_routes` naming the block's first
+  // error, and it reads no catalog.
+  const reads = made.calls.listModelsCalls
+  for (const [payload, message] of [
+    [{ lead: 'nope' }, /lead must be an object/],
+    [{ lead: { strategy: 'lottery' } }, /lead\.strategy must be one of/],
+    [{ lead: { candidates: [] } }, /lead\.candidates must contain 1 to 8 entries/],
+    [{ lead: { candidates: [{ provider: 'p1', model: 'm1', effort: 'ultra' }] } }, /lead\.candidates\[0\]\.effort must be one of/],
+    [{ worker: { effort: 'ultra' } }, /worker\.effort must be one of/],
+    [{ worker: { candidates: [{ provider: 'bad provider!', model: 'm' }] } }, /worker\.candidates\[0\]\.provider must match/],
+    [{ lead: draftLead, worker: 'nope' }, /worker must be an object/],
+  ]) {
+    const refused = await probe(payload)
+    assert.equal(refused.status, 400, JSON.stringify(payload))
+    assert.equal(refused.body.ok, undefined)
+    assert.deepEqual([refused.body.error.code, Object.keys(refused.body.error).sort()], ['invalid_routes', ['code', 'details', 'message']])
+    assert.match(refused.body.error.message, message)
+  }
+  assert.equal(made.calls.listModelsCalls, reads, 'a refused probe reads no catalog')
+  assert.equal((await request(plugin, 'GET', '/api/dsh-session-relay/probe-routes')).status, 405, 'reads are not a route')
 })
 
 test('the relay_due notice names the worker and its effort', async () => {

@@ -164,6 +164,11 @@ window.__ModuleLoader__.load({
       stats: ['retentionDays', 'maxSessions', 'rescanMinutes', 'autoBackfill'],
       ui: ['refreshMs'],
     })
+    /**
+     * The cards with a catalog probe and the host route each one asks: the
+     * reviewers card `/probe`, the lead and worker cards `/probe-routes`.
+     */
+    const PROBE_PATHS = Object.freeze({ reviewers: '/probe', lead: '/probe-routes', worker: '/probe-routes' })
 
     // -----------------------------------------------------------------------
     // Small helpers
@@ -1043,6 +1048,13 @@ window.__ModuleLoader__.load({
       'lead.workerEffort': 'worker 思考强度',
       'lead.workerEffortHint': '写入 relay_due 与 relay_worker 的建议档位',
       'lead.workerSemantics': '按顺序取第一个目录可见的账号（GLM A 优先，GLM B 备用）；只表示模型目录已登记，不代表额度或凭据可用。',
+      'lead.probe': '探测',
+      'lead.probeHint': '查询各 provider 的模型目录（主机缓存 60 秒）',
+      'lead.probedAt': '探测于 {time}',
+      'lead.probedDraftAt': '探测于 {time}（当前列表，含未保存修改）',
+      'lead.probeFailed': '探测失败：{message}',
+      'lead.probeUsesSaved': '当前列表有未保存的修改：探测按这份列表查询目录，但 relay_lead / relay_route 仍只读取已保存配置，保存后才生效。',
+      'lead.workerProbeUsesSaved': '当前列表有未保存的修改：探测按这份列表查询目录，但 relay_worker 仍只读取已保存配置，保存后才生效。',
       'settings.advanced': '高级',
       'settings.advancedHint': '这些选项保留原有守卫行为，一般无需修改。',
       'settings.autoFullAccessTitle': 'bootstrap 自动授予完全访问',
@@ -1427,6 +1439,13 @@ window.__ModuleLoader__.load({
       'lead.workerEffort': 'Worker effort',
       'lead.workerEffortHint': 'Suggested tier written into relay_due and relay_worker',
       'lead.workerSemantics': 'The first listed account wins (GLM A first, GLM B as backup); listed only means the catalog registers the model — not that quota or credentials work.',
+      'lead.probe': 'Probe',
+      'lead.probeHint': 'Reads the provider catalogs (cached 60 s by the host)',
+      'lead.probedAt': 'Probed {time}',
+      'lead.probedDraftAt': 'Probed {time} (current list, unsaved changes included)',
+      'lead.probeFailed': 'Probe failed: {message}',
+      'lead.probeUsesSaved': 'The current list has unsaved changes: probe reads this list, but relay_lead / relay_route still read the saved configuration until you save.',
+      'lead.workerProbeUsesSaved': 'The current list has unsaved changes: probe reads this list, but relay_worker still reads the saved configuration until you save.',
       'settings.advanced': 'Advanced',
       'settings.advancedHint': 'These options keep the original guard behaviour; they rarely need to change.',
       'settings.autoFullAccessTitle': 'Grant full access on bootstrap',
@@ -3500,11 +3519,34 @@ window.__ModuleLoader__.load({
       return h(Tag, { tone: 'ok', title: t('reviewers.listedHint') }, t('reviewers.listed'))
     }
 
+    /** The data of a finished probe; null while running, failed or never asked. */
+    const probeDataOf = probe => (probe !== null && probe !== undefined && probe.status === 'done' && probe.data !== null ? probe.data : null)
+
+    /** The described entries of a probe by candidate id. */
+    const probedByIdOf = probed => new Map((Array.isArray(probed?.candidates) ? probed.candidates : []).map(entry => [entry?.id, entry]))
+
+    /**
+     * The probe line under a candidate list: the button, then its hint — the
+     * failure, or the time of the last answer (marked when it described an
+     * unsaved draft), or what the button does. The reviewer, lead and worker
+     * cards share it, so their layout cannot drift; `prefix` picks the keys.
+     */
+    function ProbeBar({ prefix, probe, dirty, probing, onProbe, t, locale }) {
+      const probed = probeDataOf(probe)
+      return h('div', { className: 'sr-row-fields' },
+        h(Btn, { onClick: onProbe, disabled: probing === true }, probing === true ? t('common.probing') : t(`${prefix}.probe`)),
+        h('span', { className: 'sr-hint' },
+          probe?.status === 'error'
+            ? t(`${prefix}.probeFailed`, { message: errorText(probe.error, t) })
+            : typeof probed?.probedAt === 'number' && probed.probedAt > 0
+              ? t(probed.source === 'draft' && dirty ? `${prefix}.probedDraftAt` : `${prefix}.probedAt`, { time: formatDateTime(probed.probedAt, locale) })
+              : t(`${prefix}.probeHint`)))
+    }
+
     function ReviewerCard({ reviewers, probe, cached, reviewersDirty, groupIssues, form, formError, canAdd, probing, t, locale, onToggle, onMove, onRemove, onStrategy, onEffort, onProbe, onForm, onAdd }) {
       const candidates = Array.isArray(reviewers.candidates) ? reviewers.candidates : []
-      const probed = probe !== null && probe !== undefined && probe.status === 'done' && probe.data !== null ? probe.data : null
       const cacheById = new Map((Array.isArray(cached) ? cached : []).map(entry => [entry?.id, entry]))
-      const probedById = new Map((Array.isArray(probed?.candidates) ? probed.candidates : []).map(entry => [entry?.id, entry]))
+      const probedById = probedByIdOf(probeDataOf(probe))
       // 1-based order among the enabled candidates: the order the strategies walk.
       const rankOf = index => candidates.slice(0, index + 1).filter(candidate => candidate?.enabled === true).length
       const enterKey = (event) => {
@@ -3578,14 +3620,7 @@ window.__ModuleLoader__.load({
               h(Btn, { icon: true, danger: true, 'aria-label': t('common.remove'), title: t('common.remove'), onClick: () => onRemove(index) }, '×')))
         })),
         candidates.length === 0 ? h('p', { className: 'sr-error' }, t('v.atLeastOne')) : null,
-        h('div', { className: 'sr-row-fields' },
-          h(Btn, { onClick: onProbe, disabled: probing === true }, probing === true ? t('common.probing') : t('reviewers.probe')),
-          h('span', { className: 'sr-hint' },
-            probe?.status === 'error'
-              ? t('reviewers.probeFailed', { message: errorText(probe.error, t) })
-              : typeof probed?.probedAt === 'number' && probed.probedAt > 0
-                ? t(probed.source === 'draft' && reviewersDirty ? 'reviewers.probedDraftAt' : 'reviewers.probedAt', { time: formatDateTime(probed.probedAt, locale) })
-                : t('reviewers.probeHint'))),
+        h(ProbeBar, { prefix: 'reviewers', probe, dirty: reviewersDirty, probing, onProbe, t, locale }),
         h('div', { className: 'sr-addbar' },
           h(Field, { label: t('reviewers.provider'), htmlFor: 'sr-reviewer-provider', children: h(TextInput, { id: 'sr-reviewer-provider', name: 'reviewer.provider', value: form.provider, placeholder: 'kimi-a', onChange: value => onForm('provider', value), onKeyDown: enterKey }) }),
           h(Field, { label: t('reviewers.model'), htmlFor: 'sr-reviewer-model', children: h(TextInput, { id: 'sr-reviewer-model', name: 'reviewer.model', value: form.model, placeholder: 'k3.1-pro', onChange: value => onForm('model', value), onKeyDown: enterKey }) }),
@@ -3595,8 +3630,8 @@ window.__ModuleLoader__.load({
     }
 
 
-    /** One lead/worker route row: enable, label, effort (lead only), order, remove. */
-    function RouteRow({ index, route, withEffort, rank, isFirst, isLast, t, locale, onPatch, onMove, onRemove }) {
+    /** One lead/worker route row: enable, label, effort (lead only), order, remove; `catalog` is its probed entry. */
+    function RouteRow({ index, route, withEffort, rank, isFirst, isLast, catalog, t, locale, onPatch, onMove, onRemove }) {
       const path = `${route.provider ?? ''}/${route.model ?? ''}`
       const effort = EFFORTS.includes(route?.effort) ? route.effort : 'high'
       return h('div', { className: 'sr-row', 'data-disabled': route.enabled === true ? 'false' : 'true' },
@@ -3615,7 +3650,11 @@ window.__ModuleLoader__.load({
             route.label && route.label !== path ? h('span', { className: 'sr-mono sr-muted' }, path) : null,
             route.enabled === true
               ? h(Tag, { tone: 'brand', title: t('lead.rankHint') }, t('lead.rank', { n: formatInt(rank, locale) }))
-              : h(Tag, { tone: 'muted' }, t('reviewers.disabledTag')))),
+              : h(Tag, { tone: 'muted' }, t('reviewers.disabledTag')),
+            catalogTag(catalog, t)),
+          catalog?.catalogAvailable === true && Array.isArray(catalog.efforts)
+            ? h('div', { className: 'sr-hint' }, t('reviewers.effortsDeclared', { efforts: catalog.efforts.join(', ') }))
+            : null),
         h('div', { className: 'sr-row-actions' },
           withEffort
             ? h('select', {
@@ -3670,8 +3709,10 @@ window.__ModuleLoader__.load({
       'round-robin': 'lead.strategyRoundRobin',
     }
 
-    function LeadCard({ lead, groupIssues, canAdd, form, formError, t, locale, onStrategy, onPatch, onMove, onRemove, onForm, onAdd }) {
+    function LeadCard({ lead, probe, leadDirty, groupIssues, canAdd, form, formError, probing, t, locale, onStrategy, onPatch, onMove, onRemove, onProbe, onForm, onAdd }) {
       const candidates = Array.isArray(lead.candidates) ? lead.candidates : []
+      // `/probe-routes` answers the described block under its own name.
+      const probedById = probedByIdOf(probeDataOf(probe)?.lead)
       const rankOf = index => candidates.slice(0, index + 1).filter(candidate => candidate?.enabled === true).length
       return h('section', { className: 'sr-card', 'aria-labelledby': 'sr-lead-title' },
         h('h3', { className: 'sr-card-title', id: 'sr-lead-title' }, t('settings.lead'), ` (${formatInt(candidates.length, locale)}/${formatInt(LIMITS.maxCandidates, locale)})`),
@@ -3693,6 +3734,7 @@ window.__ModuleLoader__.load({
         h('div', { className: 'sr-note', role: 'note' },
           h('span', { 'aria-hidden': true }, 'ℹ'),
           h('span', null, t('lead.semantics'))),
+        leadDirty ? h('p', { className: 'sr-warn', role: 'status' }, t('lead.probeUsesSaved')) : null,
         h('div', { className: 'sr-list' }, candidates.map((route, index) => h(RouteRow, {
           key: route.id ?? index,
           index,
@@ -3701,6 +3743,7 @@ window.__ModuleLoader__.load({
           rank: rankOf(index),
           isFirst: index === 0,
           isLast: index === candidates.length - 1,
+          catalog: probedById.get(route.id),
           t,
           locale,
           onPatch,
@@ -3708,12 +3751,14 @@ window.__ModuleLoader__.load({
           onRemove,
         }))),
         candidates.length === 0 ? h('p', { className: 'sr-error' }, t('v.atLeastOne')) : null,
+        h(ProbeBar, { prefix: 'lead', probe, dirty: leadDirty, probing, onProbe, t, locale }),
         h(RouteAddBar, { group: 'lead', withEffort: true, canAdd, addLabel: t('lead.addLead'), providerPlaceholder: 'ollama-b', form, error: formError, onForm, onAdd, t }))
     }
 
-    function WorkerCard({ worker, groupIssues, canAdd, form, formError, t, locale, onField, onPatch, onMove, onRemove, onForm, onAdd }) {
+    function WorkerCard({ worker, probe, workerDirty, groupIssues, canAdd, form, formError, probing, t, locale, onField, onPatch, onMove, onRemove, onProbe, onForm, onAdd }) {
       const candidates = Array.isArray(worker.candidates) ? worker.candidates : []
       const effortKnown = EFFORTS.includes(worker.effort)
+      const probedById = probedByIdOf(probeDataOf(probe)?.worker)
       const rankOf = index => candidates.slice(0, index + 1).filter(candidate => candidate?.enabled === true).length
       return h('section', { className: 'sr-card', 'aria-labelledby': 'sr-worker-title' },
         h('h3', { className: 'sr-card-title', id: 'sr-worker-title' }, t('settings.worker')),
@@ -3744,6 +3789,7 @@ window.__ModuleLoader__.load({
         h('div', { className: 'sr-note', role: 'note' },
           h('span', { 'aria-hidden': true }, 'ℹ'),
           h('span', null, t('lead.workerSemantics'))),
+        workerDirty ? h('p', { className: 'sr-warn', role: 'status' }, t('lead.workerProbeUsesSaved')) : null,
         h('div', { className: 'sr-list' }, candidates.map((route, index) => h(RouteRow, {
           key: route.id ?? index,
           index,
@@ -3752,6 +3798,7 @@ window.__ModuleLoader__.load({
           rank: rankOf(index),
           isFirst: index === 0,
           isLast: index === candidates.length - 1,
+          catalog: probedById.get(route.id),
           t,
           locale,
           onPatch,
@@ -3759,6 +3806,8 @@ window.__ModuleLoader__.load({
           onRemove,
         }))),
         candidates.length === 0 ? h('p', { className: 'sr-error' }, t('v.atLeastOne')) : null,
+        // Both route cards share the `lead.*` probe keys, as they share `lead.worker*`.
+        h(ProbeBar, { prefix: 'lead', probe, dirty: workerDirty, probing, onProbe, t, locale }),
         h(RouteAddBar, { group: 'worker', withEffort: false, canAdd, addLabel: t('lead.addWorker'), providerPlaceholder: '智谱-glm-a', form, error: formError, onForm, onAdd, t }))
     }
 
@@ -4261,6 +4310,11 @@ window.__ModuleLoader__.load({
       const [resetError, setResetError] = useState(null)
       const [resetting, setResetting] = useState(false)
       const [probeView, setProbeView] = useState(null)
+      // The lead and worker cards each keep their own probe answer.
+      const [leadProbeView, setLeadProbeView] = useState(null)
+      const [workerProbeView, setWorkerProbeView] = useState(null)
+      /** The setter of each card's probe answer, by card; made once (useState setters are stable). */
+      const probeSetters = useMemo(() => ({ reviewers: setProbeView, lead: setLeadProbeView, worker: setWorkerProbeView }), [])
       const [reviewerForm, setReviewerForm] = useState({ provider: '', model: '', label: '' })
       const [reviewerFormIssue, setReviewerFormIssue] = useState(null)
       const [leadForm, setLeadForm] = useState({ provider: '', model: '', label: '', effort: 'high' })
@@ -4286,7 +4340,15 @@ window.__ModuleLoader__.load({
       const dialogRef = useRef(null)
       const tabRefs = useRef([])
       const copyTimer = useRef(null)
-      const inFlight = useRef({ state: false, stats: false, ledger: false, handoffs: false, config: false, save: false, toggle: false, refresh: false, probe: false, backfill: false, reset: false, update: false })
+      const inFlight = useRef({ state: false, stats: false, ledger: false, handoffs: false, config: false, save: false, toggle: false, refresh: false, reviewersProbe: false, leadProbe: false, workerProbe: false, backfill: false, reset: false, update: false })
+      /**
+       * Generation token per probed card (`reviewers` / `lead` / `worker`). A
+       * probe captures its card's token and applies its answer only while it
+       * still owns it; clearing the card (an edit, discard, save, reset) or a
+       * newer probe bumps the token, so a late answer never refills the card
+       * with facts about a list it did not describe.
+       */
+      const probeToken = useRef({ reviewers: 0, lead: 0, worker: 0 })
       const latest = useRef({})
       const viewRef = useRef(configView)
       const formRef = useRef(reviewerForm)
@@ -4393,6 +4455,23 @@ window.__ModuleLoader__.load({
           })
       }, [])
 
+      /**
+       * Drop one card's probe answer and disown its pending request: the
+       * answer would describe a list that no longer exists. The in-flight
+       * slot is released too, so the next probe starts at once instead of
+       * waiting for a request whose result is already destined for the bin.
+       */
+      const clearProbe = useCallback((group) => {
+        probeToken.current[group] += 1
+        inFlight.current[`${group}Probe`] = false
+        probeSetters[group](null)
+      }, [])
+
+      /** Drop every probe answer: the lists they described are gone (saved, discarded or reloaded). */
+      const clearProbes = useCallback(() => {
+        for (const group of Object.keys(PROBE_PATHS)) clearProbe(group)
+      }, [clearProbe])
+
       const reloadConfig = useCallback(function run() {
         if (inFlight.current.config) return Promise.resolve()
         inFlight.current.config = true
@@ -4407,7 +4486,7 @@ window.__ModuleLoader__.load({
             setServerIssues([])
             setSaveStatus('idle')
             setSaveResult(null)
-            setProbeView(null)
+            clearProbes()
           }, (error) => {
             if (mountedRef.current !== true) return
             setConfigError(errorInfo(error))
@@ -4416,7 +4495,7 @@ window.__ModuleLoader__.load({
           .finally(() => {
             inFlight.current.config = false
           })
-      }, [])
+      }, [clearProbes])
 
       const refreshAll = useCallback(async ({ quiet = false } = {}) => {
         const current = latest.current
@@ -4500,8 +4579,8 @@ window.__ModuleLoader__.load({
         setConfigView(previous => (previous.draft === null
           ? previous
           : { ...previous, draft: { ...previous.draft, reviewers: update(previous.draft.reviewers) } }))
-        setProbeView(null)
-      }, [])
+        clearProbe('reviewers')
+      }, [clearProbe])
 
       const setField = useCallback((key, value) => patchDraft(draft => ({ ...draft, [key]: value })), [patchDraft])
       const setGroupField = useCallback((group, key, value) => (
@@ -4573,9 +4652,17 @@ window.__ModuleLoader__.load({
       }, [patchReviewers])
 
       // Lead and worker route lists: same edit verbs as a reviewer candidate,
-      // but the lead list also carries the per-candidate effort.
-      const patchLead = useCallback((update) => patchDraft(draft => ({ ...draft, lead: update(draft.lead) })), [patchDraft])
-      const patchWorker = useCallback((update) => patchDraft(draft => ({ ...draft, worker: update(draft.worker) })), [patchDraft])
+      // but the lead list also carries the per-candidate effort. Like reviewer
+      // edits, each one drops that card's probe answer: it described the
+      // previous list.
+      const patchLead = useCallback((update) => {
+        patchDraft(draft => ({ ...draft, lead: update(draft.lead) }))
+        clearProbe('lead')
+      }, [patchDraft, clearProbe])
+      const patchWorker = useCallback((update) => {
+        patchDraft(draft => ({ ...draft, worker: update(draft.worker) }))
+        clearProbe('worker')
+      }, [patchDraft, clearProbe])
       const setLeadStrategy = useCallback((strategy) => patchLead(lead => ({ ...lead, strategy })), [patchLead])
       const patchLeadCandidate = useCallback((index, patch) => patchLead(lead => ({
         ...lead,
@@ -4735,7 +4822,7 @@ window.__ModuleLoader__.load({
             detail: persistenceText(result.persistence, t),
             warnings: Array.isArray(result.warnings) ? result.warnings.slice(0, 5) : [],
           })
-          setProbeView(null)
+          clearProbes()
           void loadState({ quiet: true })
         } catch (error) {
           // The draft stays exactly as typed; only the error is added.
@@ -4752,7 +4839,7 @@ window.__ModuleLoader__.load({
         } finally {
           inFlight.current.save = false
         }
-      }, [t, locale, loadState])
+      }, [t, locale, loadState, clearProbes])
 
       const resetConfig = useCallback(async () => {
         if (inFlight.current.reset) return
@@ -4767,7 +4854,7 @@ window.__ModuleLoader__.load({
           setServerIssues([])
           setSaveStatus('idle')
           setSaveResult({ level: 'ok', title: t('save.resetOk'), warnings: [] })
-          setProbeView(null)
+          clearProbes()
           setResetAsk(false)
           void loadState({ quiet: true })
         } catch (error) {
@@ -4777,7 +4864,7 @@ window.__ModuleLoader__.load({
           inFlight.current.reset = false
           if (mountedRef.current === true) setResetting(false)
         }
-      }, [t, loadState])
+      }, [t, loadState, clearProbes])
 
       const discard = useCallback(() => {
         setReviewerFormIssue(null)
@@ -4786,26 +4873,37 @@ window.__ModuleLoader__.load({
 
       /**
        * Catalog registration only — the answer never says a candidate works.
-       * The panel's current list is sent along, so an unsaved candidate is
-       * described too; `relay_reviewers` keeps reading the saved block.
+       * The card's current draft block is sent along (`reviewers`, `lead` or
+       * `worker`), so an unsaved candidate is described too; the relay tools
+       * keep reading the saved blocks. The request is read-only and never writes.
+       *
+       * The answer is applied only while the request still owns the card's
+       * token: a clear or a newer probe in the meantime means the card shows
+       * another list now, and the late answer is dropped (its `finally` does
+       * not release a newer probe's slot either).
        */
-      const probe = useCallback(async () => {
-        if (inFlight.current.probe) return
-        inFlight.current.probe = true
-        setProbeView({ status: 'running', data: null, error: null })
+      const probe = useCallback(async (group) => {
+        const slot = `${group}Probe`
+        if (!Object.hasOwn(PROBE_PATHS, group) || inFlight.current[slot]) return
+        inFlight.current[slot] = true
+        const token = probeToken.current[group] + 1
+        probeToken.current[group] = token
+        const owns = () => probeToken.current[group] === token
+        const setView = probeSetters[group]
+        setView({ status: 'running', data: null, error: null })
         try {
           const draft = viewRef.current.draft
-          const data = await request('/probe', {
+          const data = await request(PROBE_PATHS[group], {
             method: 'POST',
-            body: draft === null ? { force: true } : { force: true, reviewers: draft.reviewers },
+            body: draft === null ? { force: true } : { force: true, [group]: draft[group] },
           })
-          if (mountedRef.current !== true) return
-          setProbeView({ status: 'done', data, error: null })
+          if (!owns() || mountedRef.current !== true) return
+          setView({ status: 'done', data, error: null })
         } catch (error) {
-          if (mountedRef.current !== true) return
-          setProbeView({ status: 'error', data: null, error: errorInfo(error) })
+          if (!owns() || mountedRef.current !== true) return
+          setView({ status: 'error', data: null, error: errorInfo(error) })
         } finally {
-          inFlight.current.probe = false
+          if (owns()) inFlight.current[slot] = false
         }
       }, [])
 
@@ -4918,12 +5016,16 @@ window.__ModuleLoader__.load({
       const dirty = useMemo(() => isDirty(draft, saved), [draft, saved])
       const issueMap = useMemo(() => buildIssueMap(clientIssues, serverIssues, t), [clientIssues, serverIssues, t])
       const issues = useMemo(() => classifyIssues(issueMap), [issueMap])
-      const reviewersDirty = useMemo(() => {
-        if (draft === null || saved === null) return false
-        const left = payloadOf(draft).reviewers
-        const right = payloadOf(saved).reviewers
-        return !deepEqual(left, right)
+      // Which candidate lists differ from the saved configuration: a probe
+      // answer that described such a list is marked as unsaved.
+      const dirtyGroups = useMemo(() => {
+        const dirty = group => {
+          if (draft === null || saved === null) return false
+          return !deepEqual(payloadOf(draft)[group], payloadOf(saved)[group])
+        }
+        return { reviewers: dirty('reviewers'), lead: dirty('lead'), worker: dirty('worker') }
       }, [draft, saved])
+      const reviewersDirty = dirtyGroups.reviewers
 
       const enabled = saved !== null && saved.enabled === true
       const version = typeof state?.version === 'string' && state.version !== '' ? state.version : null
@@ -4936,6 +5038,8 @@ window.__ModuleLoader__.load({
         ? t('threshold.ratioWarn', { hard: formatInt(draft.thresholdTokens, locale), window: formatInt(contextWindow, locale) })
         : null
       const probing = probeView !== null && probeView !== undefined && probeView.status === 'running'
+      const leadProbing = leadProbeView !== null && leadProbeView !== undefined && leadProbeView.status === 'running'
+      const workerProbing = workerProbeView !== null && workerProbeView !== undefined && workerProbeView.status === 'running'
       const formError = reviewerFormIssue === null ? null : t(`v.${reviewerFormIssue.code}`, reviewerFormIssue.params)
 
       // ---- render --------------------------------------------------------------
@@ -5075,37 +5179,45 @@ window.__ModuleLoader__.load({
               onRemove: removeCandidate,
               onStrategy: setStrategy,
               onEffort: setEffort,
-              onProbe: probe,
+              onProbe: () => { void probe('reviewers') },
               onForm: setFormValue,
               onAdd: addCandidate,
             }),
             h(LeadCard, {
               lead: draft.lead,
+              probe: leadProbeView,
+              leadDirty: dirtyGroups.lead,
               groupIssues: issues.leadGroup,
               canAdd: draft.lead.candidates.length < LIMITS.maxCandidates,
               form: leadForm,
               formError: leadFormIssue === null ? null : t(`v.${leadFormIssue.code}`, leadFormIssue.params),
+              probing: leadProbing,
               t,
               locale,
               onStrategy: setLeadStrategy,
               onPatch: patchLeadCandidate,
               onMove: moveLeadCandidate,
               onRemove: removeLeadCandidate,
+              onProbe: () => { void probe('lead') },
               onForm: setLeadFormValue,
               onAdd: addLeadFromForm,
             }),
             h(WorkerCard, {
               worker: draft.worker,
+              probe: workerProbeView,
+              workerDirty: dirtyGroups.worker,
               groupIssues: issues.workerGroup,
               canAdd: draft.worker.candidates.length < LIMITS.maxCandidates,
               form: workerForm,
               formError: workerFormIssue === null ? null : t(`v.${workerFormIssue.code}`, workerFormIssue.params),
+              probing: workerProbing,
               t,
               locale,
               onField: setWorkerField,
               onPatch: patchWorkerCandidate,
               onMove: moveWorkerCandidate,
               onRemove: removeWorkerCandidate,
+              onProbe: () => { void probe('worker') },
               onForm: setWorkerFormValue,
               onAdd: addWorkerFromForm,
             }),

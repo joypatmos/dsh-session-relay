@@ -464,6 +464,7 @@ test('no surface calls a candidate available or verified', async () => {
       assert.equal(claims(text.replaceAll(RELAY_DUE_MARKER, '')), false, `${scenario.label}/${strategy}: the notice claims no availability`)
       collected.push(text, await made.tools.get('relay_reviewers').execute({}, { agent: agent() }), await made.tools.get('relay_status').execute({}, { agent: agent() }))
       collected.push(await request(plugin, 'GET', '/api/dsh-session-relay/state'), await request(plugin, 'POST', '/api/dsh-session-relay/probe', '{}'))
+      collected.push(await request(plugin, 'POST', '/api/dsh-session-relay/probe-routes', '{}'))
       plugin.dispose()
     }
   }

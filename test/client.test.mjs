@@ -161,6 +161,15 @@ const reviewerCatalog = [
   { id: 'kimi-c/k3.1-pro', provider: 'kimi-c', model: 'k3.1-pro', label: 'Kimi C · K3.1 Pro', enabled: false, catalogAvailable: null, catalogState: 'not-probed', efforts: null, effortSupported: null },
 ]
 
+/** The fictional provider catalogs behind `POST /probe-routes`: the default lead / worker routes are listed with low / high. */
+const routeCatalog = {
+  ollama: ['deepseek-v4.1-flash:1017'],
+  'ollama-b': ['deepseek-v4.1-flash:1017'],
+  'deepseek-account': ['deepseek-flash'],
+  '智谱-glm-a': ['glm-5.4'],
+  '智谱-glm-b': ['glm-5.4'],
+}
+
 function statsPayload(range = '7d') {
   return {
     ok: true,
@@ -535,9 +544,13 @@ function createBackend({ transport = 'browser' } = {}) {
     saveMode: 'ok',
     backfillMode: 'ok',
     updateMode: 'ok',
+    probeMode: 'ok',
+    probeRoutesMode: 'ok',
     updateForces: [],
     updateReply: null,
     releaseUpdate: null,
+    releaseProbe: null,
+    releaseProbeRoutes: null,
     log: [],
     // `browser` is the panel loaded from the web GUI; `desktop` is the
     // Electron shell, whose `forwardWebRequest` strips Origin and
@@ -627,12 +640,55 @@ function createBackend({ transport = 'browser' } = {}) {
       state.config = defaultConfig()
       return { ok: true, config: clone(state.config), warnings: [], persistence: NATIVE }
     },
-    probe: async (body) => ({
-      ok: true, probed: false, probedAt: NOW,
-      source: body?.reviewers === undefined || body?.reviewers === null ? 'saved' : 'draft',
-      strategy: state.config.reviewers.strategy, effort: state.config.reviewers.effort,
-      candidates: clone(reviewerCatalog),
-    }),
+    probe: async (body) => {
+      const view = {
+        ok: true, probed: false, probedAt: NOW,
+        source: body?.reviewers === undefined || body?.reviewers === null ? 'saved' : 'draft',
+        strategy: state.config.reviewers.strategy, effort: state.config.reviewers.effort,
+        candidates: clone(reviewerCatalog),
+      }
+      // `slow`: the answer is held back until the test releases it, and it then
+      // differs from an immediate one (nothing listed) so a late answer that
+      // wrongly lands is visible.
+      if (state.probeMode === 'slow') {
+        return new Promise((resolve) => {
+          state.releaseProbe = () => resolve({ ...view, candidates: view.candidates.map(candidate => ({ ...candidate, catalogAvailable: false, catalogState: 'model-missing', efforts: null, effortSupported: null })) })
+        })
+      }
+      return view
+    },
+    // index.js `probeRoutesView` over a fictional catalog: a listed model
+    // declares low / high, an unknown provider is an error, any other model is
+    // missing. `slow` holds the answer back like `probe` above.
+    probeRoutes: async (body) => {
+      if (state.probeRoutesMode === 'refused') throw new HttpError(400, 'invalid_routes', 'lead.candidates must contain 1 to 8 entries', {})
+      const describe = (block, listed = true) => (block?.candidates ?? []).map((candidate) => {
+        const known = Object.hasOwn(routeCatalog, candidate.provider)
+        const found = known && routeCatalog[candidate.provider].includes(candidate.model)
+        const facts = known
+          ? (found && listed ? { catalogAvailable: true, catalogState: 'listed', efforts: ['low', 'high'], effortSupported: (candidate.effort ?? block?.effort) !== 'max' }
+            : { catalogAvailable: false, catalogState: 'model-missing', efforts: null, effortSupported: null })
+          : { catalogAvailable: false, catalogState: 'provider-error', efforts: null, effortSupported: null }
+        return { ...candidate, ...facts }
+      })
+      const has = key => body?.[key] !== undefined && body?.[key] !== null
+      const lead = has('lead') ? body.lead : state.config.lead
+      const worker = has('worker') ? body.worker : state.config.worker
+      const view = (listed) => {
+        const out = {
+          ok: true, probed: false, probedAt: NOW,
+          semantics: 'catalog-only: listModels registration; quota, credentials and reasoning tier are NOT probed',
+          source: has('lead') || has('worker') ? 'draft' : 'saved',
+        }
+        if (has('lead') || !has('worker')) out.lead = { strategy: lead?.strategy ?? 'inherit', candidates: describe(lead, listed) }
+        if (has('worker') || !has('lead')) out.worker = { enabled: worker?.enabled !== false, effort: worker?.effort ?? 'high', candidates: describe(worker, listed) }
+        return out
+      }
+      if (state.probeRoutesMode === 'slow') {
+        return new Promise((resolve) => { state.releaseProbeRoutes = () => resolve(view(false)) })
+      }
+      return view(true)
+    },
     backfill: async () => {
       if (state.backfillMode === 'busy') return { ok: false, started: false, reason: 'already-running', summary: null, backfill: { running: true } }
       return { ok: true, started: true, reason: null, summary: { filesSeen: 4, filesScanned: 4, eventsImported: 12 }, backfill: { running: false } }
@@ -1689,6 +1745,162 @@ describe('client.js: settings form and writes', () => {
     fresh.renderer.unmount()
   })
 
+  it('the lead card probes its own draft block: unsaved route included, tags, time hint with the unsaved mark, never writes', async () => {
+    const fresh = createWorld()
+    let tree = await openSettings(fresh)
+    const leadCard = () => byProp(tree, 'aria-labelledby', 'sr-lead-title')[0]
+    const workerCard = () => byProp(tree, 'aria-labelledby', 'sr-worker-title')[0]
+    assert.equal(posts(fresh, '/probe-routes').length, 0, 'nothing is probed until asked')
+    // An unsaved candidate is part of what the card shows, so it is probed too.
+    change(byId(tree, 'sr-lead-provider'), 'demo-lead-p')
+    tree = await fresh.settle()
+    change(byId(tree, 'sr-lead-model'), 'demo-lead-m')
+    tree = await fresh.settle()
+    click(button(tree, '添加 lead 候选'))
+    tree = await fresh.settle()
+    assert.match(flatText(leadCard()), /未保存的修改：探测按这份列表查询目录，但 relay_lead \/ relay_route 仍只读取已保存配置/)
+    assert.doesNotMatch(flatText(workerCard()), /未保存的修改/, 'the worker card is clean')
+
+    const configBefore = clone(fresh.backend.state.config)
+    const postPaths = () => fresh.backend.calls().filter(call => call.method === 'POST').map(call => call.path)
+    const postsBefore = postPaths().length
+    click(button(leadCard(), '探测'))
+    tree = await fresh.settle()
+    const sent = posts(fresh, '/probe-routes').at(-1)
+    assert.equal(sent.status, 200)
+    assert.equal(sent.body.force, true)
+    assert.deepEqual(
+      sent.body.lead.candidates.map(item => [item.provider, item.model, item.effort]),
+      [['ollama', 'deepseek-v4.1-flash:1017', 'high'], ['ollama-b', 'deepseek-v4.1-flash:1017', 'high'], ['deepseek-account', 'deepseek-flash', 'max'], ['demo-lead-p', 'demo-lead-m', 'high']],
+      'the lead draft is sent as the panel shows it, the unsaved candidate included',
+    )
+    assert.equal(sent.body.worker, undefined, 'only the lead block is sent')
+    assert.match(flatText(leadCard()), /探测于 [^—].+（当前列表，含未保存修改）/, 'the time hint names the unsaved list')
+    assert.doesNotMatch(flatText(workerCard()), /探测于 /, 'the worker card keeps its own, still empty answer')
+    assert.equal(button(leadCard(), '探测').props.disabled, false)
+    // Per row: rank, then the catalog fact (the deepseek route asks for max, which the catalog does not declare).
+    assert.deepEqual(byClass(leadCard(), 'sr-tag').map(text), ['第 1 顺位', '目录已登记', '第 2 顺位', '目录已登记', '第 3 顺位', '目录不含该 effort', '第 4 顺位', '目录未见'])
+    assert.equal(byClass(leadCard(), 'sr-tag')[7].props.title, '无法读取该 provider 的模型目录')
+    assert.match(flatText(leadCard()), /目录声明的档位：low, high/)
+    for (const tag of byClass(leadCard(), 'sr-tag').map(text)) assert.doesNotMatch(tag, /可用|已验证/, 'the catalog answer never claims a route works')
+    // Read-only: the probe is the only write-shaped request, and the host configuration is exactly what it was.
+    assert.deepEqual(postPaths().slice(postsBefore), [`${PREFIX}/probe-routes`], 'no other POST was made for the probe')
+    assert.deepEqual(fresh.backend.state.config, configBefore, 'the host configuration is untouched')
+
+    // Editing the lead drops its answer — and only its answer.
+    click(button(workerCard(), '探测'))
+    tree = await fresh.settle()
+    assert.match(flatText(workerCard()), /探测于 [^—]/)
+    change(byType(leadCard(), 'input').find(node => node.props.type === 'checkbox'), false)
+    tree = await fresh.settle()
+    assert.doesNotMatch(flatText(leadCard()), /探测于 /, 'the lead answer described the previous list')
+    assert.match(flatText(workerCard()), /探测于 /, 'the worker answer stays')
+    fresh.renderer.unmount()
+  })
+
+  it('a late probe answer is dropped when its card changed meanwhile, and the next probe is not blocked', async () => {
+    const fresh = createWorld()
+    let tree = await openSettings(fresh)
+    const leadCard = () => byProp(tree, 'aria-labelledby', 'sr-lead-title')[0]
+    const writes = posts(fresh, '/config').length
+    fresh.backend.state.probeRoutesMode = 'slow'
+    click(button(leadCard(), '探测'))
+    tree = await fresh.settle()
+    assert.equal(posts(fresh, '/probe-routes').length, 1, 'the slow probe went out')
+    assert.equal(typeof fresh.backend.state.releaseProbeRoutes, 'function', 'the answer is still pending')
+
+    // Edit the card while the answer is pending: the list it described no longer exists.
+    change(byType(leadCard(), 'input').find(node => node.props.type === 'checkbox'), false)
+    tree = await fresh.settle()
+    assert.doesNotMatch(flatText(leadCard()), /探测中/, 'the abandoned probe no longer holds the card')
+    fresh.backend.state.releaseProbeRoutes()
+    for (let round = 0; round < 5; round += 1) await immediate()
+    tree = await fresh.settle()
+    assert.doesNotMatch(flatText(leadCard()), /探测于 /, 'the stale answer is dropped')
+    assert.match(flatText(leadCard()), /查询各 provider 的模型目录/, 'the idle hint is back')
+
+    // The abandoned request must not swallow the next probe: the card's slot
+    // was released with the answer.
+    fresh.backend.state.probeRoutesMode = 'ok'
+    click(button(leadCard(), '探测'))
+    tree = await fresh.settle()
+    assert.equal(posts(fresh, '/probe-routes').length, 2, 'the next probe is sent instead of being early-returned')
+    assert.match(flatText(leadCard()), /探测于 /, 'and its answer lands')
+    assert.equal(posts(fresh, '/config').length, writes, 'probing still never writes')
+    fresh.renderer.unmount()
+  })
+
+  it('the reviewer probe keeps its contract and drops a late answer the same way', async () => {
+    const fresh = createWorld()
+    let tree = await openSettings(fresh)
+    const card = () => byProp(tree, 'aria-labelledby', 'sr-reviewers-title')[0]
+    fresh.backend.state.probeMode = 'slow'
+    click(button(card(), '探测'))
+    tree = await fresh.settle()
+    assert.equal(posts(fresh, '/probe').length, 1, 'the slow reviewer probe went out')
+    assert.equal(typeof fresh.backend.state.releaseProbe, 'function', 'the answer is still pending')
+
+    change(byType(card(), 'input').find(node => node.props.type === 'checkbox'), false)
+    tree = await fresh.settle()
+    fresh.backend.state.releaseProbe()
+    for (let round = 0; round < 5; round += 1) await immediate()
+    tree = await fresh.settle()
+    assert.doesNotMatch(flatText(card()), /探测于 /, 'the late reviewer answer is dropped after the edit')
+
+    fresh.backend.state.probeMode = 'ok'
+    click(button(card(), '探测'))
+    tree = await fresh.settle()
+    assert.equal(posts(fresh, '/probe').length, 2, 'the next probe is not blocked by the abandoned request')
+    assert.deepEqual(
+      posts(fresh, '/probe').at(-1).body.reviewers.candidates.map(item => item.provider),
+      ['kimi-a', 'kimi-b', 'kimi-c'],
+      'the reviewer /probe contract is unchanged',
+    )
+    assert.match(flatText(card()), /探测于 /)
+    fresh.renderer.unmount()
+  })
+
+  it('the worker card probes its own block: a clean list gets the plain time hint; a refused block shows the reason; discarding clears it', async () => {
+    const fresh = createWorld()
+    let tree = await openSettings(fresh)
+    const configBefore = clone(fresh.backend.state.config)
+    const workerCard = () => byProp(tree, 'aria-labelledby', 'sr-worker-title')[0]
+    const leadCard = () => byProp(tree, 'aria-labelledby', 'sr-lead-title')[0]
+    click(button(workerCard(), '探测'))
+    tree = await fresh.settle()
+    const sent = posts(fresh, '/probe-routes').at(-1)
+    assert.deepEqual(sent.body, { force: true, worker: { enabled: true, effort: 'high', candidates: [
+      { id: '智谱-glm-a/glm-5.4', provider: '智谱-glm-a', model: 'glm-5.4', label: '智谱 GLM A · GLM-5.4', enabled: true },
+      { id: '智谱-glm-b/glm-5.4', provider: '智谱-glm-b', model: 'glm-5.4', label: '智谱 GLM B · GLM-5.4', enabled: true },
+    ] } }, 'the worker draft block is sent as is')
+    assert.match(flatText(workerCard()), /探测于 [^—]+\s/)
+    assert.doesNotMatch(flatText(workerCard()), /含未保存修改/, 'a clean list is the saved one, so no unsaved mark')
+    assert.deepEqual(byClass(workerCard(), 'sr-tag').map(text), ['第 1 顺位', '目录已登记', '第 2 顺位', '目录已登记'])
+    assert.doesNotMatch(flatText(leadCard()), /探测于 /, 'the lead card is not probed by the worker button')
+
+    // A refused block (400 invalid_routes) keeps the draft and shows the host's reason.
+    fresh.backend.state.probeRoutesMode = 'refused'
+    change(byId(tree, 'sr-worker-effort'), 'max')
+    tree = await fresh.settle()
+    assert.doesNotMatch(flatText(workerCard()), /探测于 /, 'the edit dropped the previous answer')
+    assert.match(flatText(workerCard()), /未保存的修改：探测按这份列表查询目录，但 relay_worker/)
+    click(button(workerCard(), '探测'))
+    tree = await fresh.settle()
+    assert.equal(posts(fresh, '/probe-routes').at(-1).body.worker.effort, 'max', 'the edited block is what was probed')
+    assert.equal(posts(fresh, '/probe-routes').at(-1).status, 400)
+    assert.match(flatText(workerCard()), /探测失败：lead\.candidates must contain 1 to 8 entries/)
+    assert.equal(byId(tree, 'sr-worker-effort').props.value, 'max', 'the draft is kept')
+    assert.deepEqual(fresh.backend.state.config, configBefore, 'a refused probe writes nothing either')
+
+    // Discarding reloads the saved configuration and clears every probe answer.
+    click(button(tree, '放弃更改'))
+    tree = await fresh.settle()
+    assert.equal(byId(tree, 'sr-worker-effort').props.value, 'high')
+    assert.doesNotMatch(flatText(tree), /探测于 |探测失败/, 'no stale answer survives a discard')
+    assert.match(flatText(workerCard()), /查询各 provider 的模型目录/, 'the idle hint is back')
+    fresh.renderer.unmount()
+  })
+
   it('the lead chain: strategy, per-route effort and an added candidate are saved', async () => {
     let tree = await openSettings(world)
     const leadCard = () => byProp(tree, 'aria-labelledby', 'sr-lead-title')[0]
@@ -2356,7 +2568,7 @@ describe('client.js: resources are owned by ctx.effect and released', () => {
   it('every call of the whole suite went to a route of src/http.js with JSON headers, never 404/405', () => {
     const allowed = new Set([
       'GET /state', 'GET /stats', 'GET /ledger', 'GET /config', 'GET /handoffs', 'GET /update-check',
-      'POST /config', 'POST /config/reset', 'POST /probe', 'POST /backfill',
+      'POST /config', 'POST /config/reset', 'POST /probe', 'POST /probe-routes', 'POST /backfill',
     ])
     const seen = new Set()
     assert.ok(ALL.calls.length > 20, `${ALL.calls.length} calls were made`)

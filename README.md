@@ -176,6 +176,9 @@ project:
 显式指定 provider / model 创建实现子代理。没有这些 provider 时请在设置里改成自己的候选或关闭；`relay_worker`
 只返回建议，**不会**创建子代理。目录可见仍不代表额度、凭据或思考档可用。
 
+「Lead 指挥链」与「干活模型（Worker）」两张卡片各有「探测」按钮（`POST /probe-routes`）：和复核方一样只查询模型目录、不发起真实调用，
+并且按**当前列表**（含未保存的候选）查询；`relay_lead` / `relay_worker` / `relay_route` 仍只读取已保存配置。
+
 ### 面板
 
 侧边栏点击「会话接力」（Session Relay）打开主面板。顶栏有版本号、启用开关、手动刷新与自动刷新间隔（5 / 15 / 30 / 60 秒 / 关）。
@@ -185,7 +188,7 @@ project:
 | --- | --- |
 | 概览 | 4 个 KPI（监控会话、接力触发（硬线）、累计交接、平均活跃时长）、最近 20 个会话、最近 30 条事件、回填状态条与「回填历史」按钮 |
 | 统计 | 范围切换（24 小时 / 7 天 / 30 天 / 全部）、按日柱状图（接力触发 / 交接）、按工作区 / 按复核方 / 会话明细三张表、导出 CSV（会话明细）或 JSON（完整统计结果） |
-| 设置 | 常规、阈值、工作区规则、复核方候选、Lead 指挥链、干活模型（Worker）、高级选项；底部有粘性保存条（保存 / 放弃更改 / 恢复默认） |
+| 设置 | 常规、阈值、工作区规则、复核方候选、Lead 指挥链、干活模型（Worker）、高级选项；底部有粘性保存条（保存 / 放弃更改 / 恢复默认）。三张候选卡片各有「探测」按钮，逐行显示目录可见性 |
 | 台账 | 交接文件台账（RELAY_STATUS、审批人、结论、sha256、审批时间、旧会话，可复制路径与 sha）与事件台账（可按类型筛选，最近 100 条） |
 
 ### 历史回填
@@ -536,6 +539,7 @@ Lead 链来自「设置 → Lead 指挥链」（默认即下表三组，顺序�
 | `POST` | `/config` | 保存配置 | 完整或**部分**配置对象；合并到已存配置上再校验、持久化、热生效。返回 `{ok, config, warnings, persistence}` |
 | `POST` | `/config/reset` | 恢复默认配置 | 必须 `{"confirm": true}` |
 | `POST` | `/probe` | 刷新候选的目录可见性 | `{"force": true}` 跳过 60 秒缓存；`reviewers` 可传面板当前的（未保存）候选块，返回体的 `source` 为 `draft` 或 `saved` |
+| `POST` | `/probe-routes` | 刷新 Lead / worker 候选的目录可见性 | `{"force": true}` 跳过 60 秒缓存；`lead` / `worker` 可传面板当前的（未保存）配置块（按保存规则校验，失败返回 400 `invalid_routes`），返回 `lead?` / `worker?` 各自带 `candidates` 的目录事实，`source` 为 `draft` 或 `saved`；都不传则描述已保存的两段 |
 | `POST` | `/backfill` | 立即回填 | `{"force": true}` 忽略水位（仍按 key 去重）。正在运行时返回 `started: false`、`reason: "already-running"` |
 | `POST` | `/stats/reset` | 清空事件、会话索引与回填水位（配置不动） | 必须 `{"confirm": true}`。下一次回填会重新导入日志 |
 
@@ -573,6 +577,7 @@ curl -s -X POST -H 'content-type: application/json' -H "Origin: <gui-url>" \
 | 400 | `invalid_json` | 请求体不是合法 JSON |
 | 400 | `invalid_range` | `range` 不是四个取值之一 |
 | 400 | `invalid_config` | 配置校验失败，`details` 按字段给出原因 |
+| 400 | `invalid_routes` | `/probe-routes` 传入的 `lead` / `worker` 块未通过保存校验，`message` 为该块的第一条错误 |
 | 400 | `confirmation_required` | 需要确认的接口没带 `confirm: true` |
 | 409 | `config_edit_failed` | config editor 拒绝了写入（例如被更高优先级的层覆盖） |
 | 502 | `update_check_*` | 「检查更新」失败：`timeout` / `network` / `rate_limited` / `refused` / `no_release` / `bad_response` / `failed` / `unavailable`，`message` 为简短、无路径的说明 |
@@ -668,7 +673,7 @@ sha256 只覆盖前 512 KB（超出时标为「部分哈希」）。同目录的
 
 ### 已知限制（当前行为）
 
-- 复核方的「探测」只是目录可见，额度、凭据、思考档位均未验证。
+- 复核方、Lead 与 worker 的「探测」只是目录可见，额度、凭据、思考档位均未验证。
 - Lead 链与各路由的思考档在「设置 → Lead 指挥链」配置，默认即原来的 A / B / C；`lead.strategy` 默认 `inherit`，不会擅自改会话模型。
 - 软线只用于 `relay_status` 的状态展示。
 - 故障转移只对已校验的 bootstrap 会话生效；同一 provider 多模型时按实际失败 model 定位，无法确定时才回退并记台账。

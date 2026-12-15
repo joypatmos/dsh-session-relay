@@ -29,6 +29,7 @@ A DeepSeek Harness plugin that tells the model to hand a session over to a fresh
 1. 在侧边栏点击「会话接力」打开面板。
 2. 在「设置 → 工作区规则」里添加自己的路径规则或项目标记规则，保存。
 3. 按需调整阈值；在「复核方候选」里把示例候选换成自己已注册的 provider / model，保存后点「探测」。
+   「Lead 指挥链」与「干活模型（Worker）」卡片同样有「探测」按钮，按当前列表（含未保存的候选）查询目录登记。
 4. 在「Lead 指挥链」选择策略（默认 `inherit` 不改会话模型）与每条路由的思考强度；没有默认的
    `智谱-glm-a` / `智谱-glm-b` 时，在「干活模型」里改候选或关闭。
 4. 在「概览」点「回填历史」导入已有会话日志。启动 30 秒后也会自动回填。
@@ -40,7 +41,7 @@ A DeepSeek Harness plugin that tells the model to hand a session over to a fresh
 
 ## 限制
 
-- 复核方的「探测」只表示模型目录里登记了该模型，**不代表额度或凭据可用**；插件从不发起真实调用来验证。
+- 复核方、Lead 与 worker 的「探测」只表示模型目录里登记了该模型，**不代表额度或凭据可用**；插件从不发起真实调用来验证。
 - 0.2.x 的旧审批没有回执绑定，不再自动提权（`approval-review-unbound`）：重新复核并写入带绑定的审批，或由用户手工授权。
 - 「完全权限」只认宿主授权文件里的精确路径，且只能授权 `path` 规则；HTTP 配置不接受 `fullAccess`。它不经审批门禁，且文件必须由用户维护。只对可信路径启用。
 - Lead 链在「设置 → Lead 指挥链」配置，默认仍是 A / B / C；`lead.strategy` 默认 `inherit`。软线只用于状态展示。
@@ -82,12 +83,13 @@ A DeepSeek Harness plugin that tells the model to hand a session over to a fresh
 1. Click "Session Relay" in the sidebar.
 2. Under Settings → Workspace rules add a path rule or a project-marker rule of your own and save.
 3. Adjust the lines; replace the example reviewer candidates with your own registered provider / model, save, then press "Probe".
+   The "Lead command chain" and "Worker model" cards carry the same button and probe the list the card shows, unsaved candidates included.
 4. Under "Lead command chain" choose the strategy (the default `inherit` leaves the session model alone) and the per-route effort; when the default `智谱-glm-a` / `智谱-glm-b` are absent, change the worker candidates or turn the role off.
 4. Press "Backfill history" on the Overview tab. A backfill also runs automatically 30 seconds after start.
 
 ## Limitations (English)
 
-- "Probe" only shows that the model is listed in the provider catalog; quota and credentials are **not** verified.
+- The "Probe" on the reviewer, lead and worker cards only shows that the model is listed in the provider catalog; quota and credentials are **not** verified.
 - A legacy 0.2.x approval carries no receipt binding and no longer auto-grants (`approval-review-unbound`): re-run the
   review with a bound approval, or let the user grant access by hand.
 - Full access only honours exact paths in the host authorization file and only for `path` rules; the HTTP config does not
