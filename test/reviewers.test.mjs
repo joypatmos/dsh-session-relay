@@ -352,6 +352,49 @@ test('catalogAvailable / probed: every surface states catalog visibility and nev
   assert.equal(claims(status), false)
 })
 
+test('probe describes the panel draft when one is sent, and never persists it', async () => {
+  const { made, plugin } = setup({
+    models: { 'kimi-a': [modelInfo('glm-5.4'), modelInfo('k3.1-pro', ['low', 'high'])], 'glm-a': [modelInfo('glm-5.4', ['high'])] },
+    providers: ['kimi-a', 'glm-a'],
+  })
+  const draft = {
+    strategy: 'first-available',
+    effort: 'high',
+    candidates: [
+      { id: 'glm-a/glm-5.4', provider: 'glm-a', model: 'glm-5.4', label: 'GLM A', enabled: true },
+      { id: 'kimi-a/k3.1-pro', provider: 'kimi-a', model: 'k3.1-pro', label: 'Kimi A', enabled: true },
+      { id: 'glm-a/GLM-5.4', provider: 'glm-a', model: 'GLM-5.4', label: 'GLM A upper', enabled: false },
+    ],
+  }
+  const probe = await request(plugin, 'POST', '/api/dsh-session-relay/probe', JSON.stringify({ force: true, reviewers: draft }))
+  assert.equal(probe.ok, true)
+  assert.equal(probe.source, 'draft', 'the answer says which list it described')
+  assert.deepEqual(
+    probe.candidates.map(candidate => [candidate.id, candidate.enabled, candidate.catalogAvailable, candidate.catalogState]),
+    [
+      ['glm-a/glm-5.4', true, true, 'listed'],
+      ['kimi-a/k3.1-pro', true, true, 'listed'],
+      // Catalog ids are matched exactly, so a differently-cased model is not listed.
+      ['glm-a/GLM-5.4', false, false, 'model-missing'],
+    ],
+  )
+  assert.deepEqual(probe.candidates[0].efforts, ['high'])
+  assert.equal(claims(probe), false)
+
+  // Read-only: the saved block still holds exactly the three Kimi candidates.
+  const saved = await request(plugin, 'GET', '/api/dsh-session-relay/config')
+  assert.deepEqual(saved.config.reviewers.candidates.map(candidate => candidate.id), CANDIDATES.map(candidate => candidate.id))
+
+  // The default is still the saved block, and a malformed draft is refused.
+  const savedProbe = await request(plugin, 'POST', '/api/dsh-session-relay/probe', '{}')
+  assert.equal(savedProbe.source, 'saved')
+  const refused = await request(plugin, 'POST', '/api/dsh-session-relay/probe', JSON.stringify({ reviewers: { candidates: [] } }))
+  assert.equal(refused.ok, undefined)
+  assert.equal(refused.error.code, 'invalid_reviewers')
+  assert.equal((await request(plugin, 'POST', '/api/dsh-session-relay/probe', JSON.stringify({ reviewers: 'nope' }))).error.code, 'invalid_reviewers')
+  assert.equal(made.calls.listModelsCalls > 0, true)
+})
+
 test('a successful pick is recorded as reviewer_pick and comes with the spawn hint', async () => {
   const { made, plugin, agent, workspace } = setup({ models: { 'kimi-b': [modelInfo('k3.1-pro')] } })
   const tool = made.tools.get('relay_reviewers')

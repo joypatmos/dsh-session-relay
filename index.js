@@ -39,8 +39,8 @@ import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { Backfill } from './src/backfill.js'
 import {
-  CONFIG_VERSION, ConfigError, DATA_DIR_NAME, FileConfigStore, buildConfigSchema, dataDirOf, defaultConfig, isVolatileRef,
-  sanitizeConfig, unwrapVolatile, validateAndMerge,
+  CONFIG_VERSION, ConfigError, DATA_DIR_NAME, FileConfigStore, buildConfigSchema, dataDirOf, defaultConfig, isPlainObject,
+  isVolatileRef, sanitizeConfig, unwrapVolatile, validateAndMerge, validateConfig,
 } from './src/config.js'
 import { FULL_ACCESS_FILE, fullAccessFilePath, readFullAccessFile } from './src/full-access.js'
 import { checkApproval, evaluateBootstrap } from './src/handoff-gate.js'
@@ -621,12 +621,37 @@ export function mount(ctx, config, options = {}) {
     }
   }
 
-  /** Refresh the provider catalogs (cached 60 s; `force` bypasses the cache). */
-  async function probeView({ force = false } = {}) {
+  /**
+   * The reviewers block a probe should describe. `/probe` never writes, so the
+   * panel may hand over its current (possibly unsaved) list and see the
+   * catalog for exactly what it shows. The block still runs through the save
+   * validator, so a probed list is one that could actually persist; the saved
+   * block remains the default and is what `relay_reviewers` reads.
+   */
+  function probeReviewers(input) {
+    if (!isPlainObject(input)) throw new HttpError(400, 'invalid_reviewers', 'reviewers must be an object')
+    const result = validateConfig({ ...get(), reviewers: input })
+    const issue = result.errors.find(item => item.field === 'reviewers' || item.field.startsWith('reviewers.'))
+    if (issue !== undefined) throw new HttpError(400, 'invalid_reviewers', issue.message)
+    return result.config.reviewers
+  }
+
+  /**
+   * Refresh the provider catalogs (cached 60 s; `force` bypasses the cache).
+   * Without a `reviewers` block the saved configuration is described; with one,
+   * the panel's current draft is, and `source` says which answered.
+   */
+  async function probeView({ force = false, reviewers = null } = {}) {
     const cfg = get()
     if (force) reviewerDirectory.invalidate()
-    const list = await reviewerDirectory.list(cfg.reviewers)
-    return { ok: true, ...list, note: 'catalogAvailable only means the provider catalog lists the model; quota and credentials are not probed (probed=false)' }
+    const draft = reviewers !== null && reviewers !== undefined
+    const list = await reviewerDirectory.list(draft ? probeReviewers(reviewers) : cfg.reviewers)
+    return {
+      ok: true,
+      ...list,
+      source: draft ? 'draft' : 'saved',
+      note: 'catalogAvailable only means the provider catalog lists the model; quota and credentials are not probed (probed=false)',
+    }
   }
 
   /**
@@ -702,7 +727,7 @@ export function mount(ctx, config, options = {}) {
     config: () => ({ ok: true, config: toJson(get()), warnings: startupWarnings.map(issue => ({ ...issue })), persistence: persistence(), fullAccess: fullAccessView() }),
     saveConfig: body => nativeWrite(() => saveConfig(body)),
     resetConfig: () => nativeWrite(() => resetConfig()),
-    probe: body => probeView({ force: body?.force === true }),
+    probe: body => probeView({ force: body?.force === true, reviewers: body?.reviewers ?? null }),
     backfill: async body => {
       const result = await runBackfill({ force: body?.force === true })
       handoffs.at = 0

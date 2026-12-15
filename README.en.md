@@ -167,6 +167,10 @@ and `kimi-c` routes — **they are only examples**; replace them with routes and
 > **"Probed" means catalog visibility only.** `catalogAvailable: true` says that `llm.listModels(provider)` returned
 > the model. It does **not** show that quota, credentials or the reasoning tier work — the plugin never makes a real
 > call to find out, and `probed` is always `false` on every surface.
+>
+> Probe describes the **list the panel currently shows**, unsaved candidates included, so a candidate can be checked
+> before saving. `relay_reviewers` / `relay_lead` still read the saved configuration only: an unsaved candidate does
+> not enter the relay chain until it is saved.
 
 The injected relay notice lists the effective reviewer chain in order and states that catalog visibility only means
 the model is registered.
@@ -280,7 +284,8 @@ curl -s "<gui-url>/api/dsh-session-relay/health"
    project-marker rule (together with a `project.yaml`), then press Save. No session is monitored until a rule matches.
 2. Adjust the three lines if you need to. A line set too low triggers relays constantly; the minimum is 10,000.
 3. Under **Reviewer candidates**, replace the example candidates with your own provider / model, choose the strategy
-   and the effort, save, then press "Probe" to see the catalog visibility.
+   and the effort; press "Probe" to see the catalog visibility (it covers the current list, unsaved edits included —
+   save to put that list into the relay chain).
 4. Under **Lead command chain** pick the strategy (the default `inherit` leaves the session model alone) and the
    per-route effort; under **Worker model** keep the defaults only if `智谱-glm-a` / `智谱-glm-b` exist in your setup.
 5. Go back to **Overview** and press "Backfill history" to import the existing session logs. From then on the plugin
@@ -582,7 +587,7 @@ Every response is JSON with `Cache-Control: no-store`.
 | `GET` | `/config` | Current configuration | Also `warnings` and `persistence` |
 | `POST` | `/config` | Save the configuration | A complete or **partial** configuration object; merged onto the stored one, then validated, persisted and applied. Returns `{ok, config, warnings, persistence}` |
 | `POST` | `/config/reset` | Back to the defaults | Requires `{"confirm": true}` |
-| `POST` | `/probe` | Refresh the catalog visibility of the candidates | `{"force": true}` skips the 60-second cache |
+| `POST` | `/probe` | Refresh the catalog visibility of the candidates | `{"force": true}` skips the 60-second cache; an optional `reviewers` block describes the panel's current (unsaved) list and the answer's `source` is `draft` or `saved` |
 | `POST` | `/backfill` | Backfill now | `{"force": true}` ignores the watermark (keys still de-duplicate). While a pass is running it returns `started: false`, `reason: "already-running"` |
 | `POST` | `/stats/reset` | Clears events, the session index and the backfill watermark (the configuration is untouched) | Requires `{"confirm": true}`. The next backfill imports the logs afresh |
 

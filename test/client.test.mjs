@@ -627,7 +627,12 @@ function createBackend({ transport = 'browser' } = {}) {
       state.config = defaultConfig()
       return { ok: true, config: clone(state.config), warnings: [], persistence: NATIVE }
     },
-    probe: async () => ({ ok: true, probed: false, probedAt: NOW, strategy: state.config.reviewers.strategy, effort: state.config.reviewers.effort, candidates: clone(reviewerCatalog) }),
+    probe: async (body) => ({
+      ok: true, probed: false, probedAt: NOW,
+      source: body?.reviewers === undefined || body?.reviewers === null ? 'saved' : 'draft',
+      strategy: state.config.reviewers.strategy, effort: state.config.reviewers.effort,
+      candidates: clone(reviewerCatalog),
+    }),
     backfill: async () => {
       if (state.backfillMode === 'busy') return { ok: false, started: false, reason: 'already-running', summary: null, backfill: { running: true } }
       return { ok: true, started: true, reason: null, summary: { filesSeen: 4, filesScanned: 4, eventsImported: 12 }, backfill: { running: false } }
@@ -1628,7 +1633,7 @@ describe('client.js: settings form and writes', () => {
     const reviewerChecks = () => byType(byProp(tree, 'aria-labelledby', 'sr-reviewers-title')[0], 'input')
       .filter(node => node.props.type === 'checkbox').map(node => node.props.checked)
     assert.deepEqual(reviewerChecks(), [true, false, true])
-    assert.match(flatText(tree), /请先保存再探测/)
+    assert.match(flatText(tree), /未保存的修改：探测按这份列表查询目录/)
 
     change(byId(tree, 'sr-reviewer-provider'), 'bad provider!')
     change(byId(tree, 'sr-reviewer-model'), 'demo-model')
@@ -1653,7 +1658,13 @@ describe('client.js: settings form and writes', () => {
 
     click(button(tree, '探测'))
     tree = await world.settle()
-    assert.equal(posts(world, '/probe').at(-1).body.force, true)
+    const probeBody = posts(world, '/probe').at(-1).body
+    assert.equal(probeBody.force, true)
+    assert.deepEqual(
+      probeBody.reviewers.candidates.map(item => item.provider),
+      ['kimi-a', 'kimi-b', 'kimi-c', 'demo-provider'],
+      'probe sends the current list the panel shows instead of letting the host read only the saved block',
+    )
     assert.match(flatText(tree), /探测于 /)
     assert.equal(button(tree, '探测').props.disabled, false)
     const tags = byClass(tree, 'sr-tag').map(text)
@@ -1661,6 +1672,21 @@ describe('client.js: settings form and writes', () => {
     assert.ok(tags.includes('目录未见'))
     assert.ok(tags.includes('未探测'))
     for (const tag of tags) assert.doesNotMatch(tag, /可用|已验证/, 'the catalog answer never claims a candidate works')
+  })
+
+  it('probing a dirty reviewer list labels the answer as the current, unsaved list', async () => {
+    const fresh = createWorld()
+    let tree = await openSettings(fresh)
+    const toggles = () => byType(byProp(tree, 'aria-labelledby', 'sr-reviewers-title')[0], 'input')
+      .filter(node => node.props.type === 'checkbox')
+    change(toggles()[1], false)
+    tree = await fresh.settle()
+    click(button(tree, '探测'))
+    tree = await fresh.settle()
+    assert.match(flatText(tree), /探测于 .+（当前列表，含未保存修改）/)
+    assert.equal(posts(fresh, '/probe').at(-1).body.reviewers.candidates[1].enabled, false, 'the toggled draft is what was probed')
+    assert.equal(fresh.backend.state.config.reviewers.candidates[1].enabled, true, 'probing never writes')
+    fresh.renderer.unmount()
   })
 
   it('the lead chain: strategy, per-route effort and an added candidate are saved', async () => {

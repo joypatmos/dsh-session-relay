@@ -996,7 +996,7 @@ window.__ModuleLoader__.load({
       'effort.high': 'high',
       'effort.max': 'max',
       'reviewers.semantics': '「探测」只查询模型目录：目录已登记仅表示 provider 目录里有该模型，不代表额度或凭据可用，也没有发起过真实请求。',
-      'reviewers.probeUsesSaved': '探测读取的是已保存的候选；当前有未保存的修改，请先保存再探测。',
+      'reviewers.probeUsesSaved': '当前列表有未保存的修改：探测按这份列表查询目录，但 relay_reviewers 仍只读取已保存配置，保存后才生效。',
       'reviewers.enabledLabel': '启用候选 {name}',
       'reviewers.rank': '第 {n} 顺位',
       'reviewers.rankHint': '在已启用候选中的顺序',
@@ -1013,6 +1013,7 @@ window.__ModuleLoader__.load({
       'reviewers.probe': '探测',
       'reviewers.probeHint': '查询各 provider 的模型目录（主机缓存 60 秒）',
       'reviewers.probedAt': '探测于 {time}',
+      'reviewers.probedDraftAt': '探测于 {time}（当前列表，含未保存修改）',
       'reviewers.probeFailed': '探测失败：{message}',
       'reviewers.provider': 'provider',
       'reviewers.model': 'model',
@@ -1379,7 +1380,7 @@ window.__ModuleLoader__.load({
       'effort.high': 'high',
       'effort.max': 'max',
       'reviewers.semantics': '"Probe" only reads the model catalogs: listed means the provider catalog registers the model — not that quota or credentials work, and no request was made.',
-      'reviewers.probeUsesSaved': 'Probe reads the saved candidates; there are unsaved changes, save first.',
+      'reviewers.probeUsesSaved': 'The current list has unsaved changes: probe reads this list, but relay_reviewers still reads the saved configuration until you save.',
       'reviewers.enabledLabel': 'Enable candidate {name}',
       'reviewers.rank': 'No. {n}',
       'reviewers.rankHint': 'Order among the enabled candidates',
@@ -1396,6 +1397,7 @@ window.__ModuleLoader__.load({
       'reviewers.probe': 'Probe',
       'reviewers.probeHint': 'Reads the provider catalogs (cached 60 s by the host)',
       'reviewers.probedAt': 'Probed {time}',
+      'reviewers.probedDraftAt': 'Probed {time} (current list, unsaved changes included)',
       'reviewers.probeFailed': 'Probe failed: {message}',
       'reviewers.provider': 'Provider',
       'reviewers.model': 'Model',
@@ -3582,7 +3584,7 @@ window.__ModuleLoader__.load({
             probe?.status === 'error'
               ? t('reviewers.probeFailed', { message: errorText(probe.error, t) })
               : typeof probed?.probedAt === 'number' && probed.probedAt > 0
-                ? t('reviewers.probedAt', { time: formatDateTime(probed.probedAt, locale) })
+                ? t(probed.source === 'draft' && reviewersDirty ? 'reviewers.probedDraftAt' : 'reviewers.probedAt', { time: formatDateTime(probed.probedAt, locale) })
                 : t('reviewers.probeHint'))),
         h('div', { className: 'sr-addbar' },
           h(Field, { label: t('reviewers.provider'), htmlFor: 'sr-reviewer-provider', children: h(TextInput, { id: 'sr-reviewer-provider', name: 'reviewer.provider', value: form.provider, placeholder: 'kimi-a', onChange: value => onForm('provider', value), onKeyDown: enterKey }) }),
@@ -4782,13 +4784,21 @@ window.__ModuleLoader__.load({
         void reloadConfig()
       }, [reloadConfig])
 
-      /** Catalog registration only — the answer never says a candidate works. */
+      /**
+       * Catalog registration only — the answer never says a candidate works.
+       * The panel's current list is sent along, so an unsaved candidate is
+       * described too; `relay_reviewers` keeps reading the saved block.
+       */
       const probe = useCallback(async () => {
         if (inFlight.current.probe) return
         inFlight.current.probe = true
         setProbeView({ status: 'running', data: null, error: null })
         try {
-          const data = await request('/probe', { method: 'POST', body: { force: true } })
+          const draft = viewRef.current.draft
+          const data = await request('/probe', {
+            method: 'POST',
+            body: draft === null ? { force: true } : { force: true, reviewers: draft.reviewers },
+          })
           if (mountedRef.current !== true) return
           setProbeView({ status: 'done', data, error: null })
         } catch (error) {

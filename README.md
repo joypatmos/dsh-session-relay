@@ -149,6 +149,9 @@ project:
 
 > **「探测」只表示目录可见。** `catalogAvailable: true` 仅说明 `llm.listModels(provider)` 的返回里有该模型，
 > **不代表**额度、凭据或思考档位可用——插件从不发起真实调用去验证这一点，所有接口的 `probed` 恒为 `false`。
+>
+> 探测描述的是**面板当前列表**（包括尚未保存的候选），所以新增候选后不必先保存就能看到目录状态；
+> 但 `relay_reviewers` / `relay_lead` 仍只读取已保存配置，未保存的候选在保存前不会进入接力链。
 
 注入的接力提醒会按顺序列出当前生效的复核方链，并明确标注「目录可见仅表示模型目录已登记」。
 
@@ -247,7 +250,8 @@ curl -s "<gui-url>/api/dsh-session-relay/health"
 1. 打开「会话接力」→ **设置 → 工作区规则**，添加一条路径规则（如 `<workspace-root>`）
    或项目标记规则（配合 `project.yaml`），点「保存」。没有命中任何规则的会话不会被监控。
 2. 按需要调整三条阈值。阈值设得太低会频繁触发接力，下限是 10,000。
-3. 在 **复核方候选** 里把示例候选换成自己的 provider / model，选好策略与 effort，保存后点「探测」查看目录可见性。
+3. 在 **复核方候选** 里把示例候选换成自己的 provider / model，选好策略与 effort；点「探测」查看目录可见性
+   （探测包含当前未保存的修改，保存后这份列表才会进入接力链）。
 4. 回到 **概览**，点「回填历史」导入已有会话日志；之后插件会在启动 30 秒后自动回填，并按重扫间隔增量执行。
 
 ## 工作原理
@@ -531,7 +535,7 @@ Lead 链来自「设置 → Lead 指挥链」（默认即下表三组，顺序�
 | `GET` | `/config` | 当前配置 | 另含 `warnings` 与 `persistence` |
 | `POST` | `/config` | 保存配置 | 完整或**部分**配置对象；合并到已存配置上再校验、持久化、热生效。返回 `{ok, config, warnings, persistence}` |
 | `POST` | `/config/reset` | 恢复默认配置 | 必须 `{"confirm": true}` |
-| `POST` | `/probe` | 刷新候选的目录可见性 | `{"force": true}` 跳过 60 秒缓存 |
+| `POST` | `/probe` | 刷新候选的目录可见性 | `{"force": true}` 跳过 60 秒缓存；`reviewers` 可传面板当前的（未保存）候选块，返回体的 `source` 为 `draft` 或 `saved` |
 | `POST` | `/backfill` | 立即回填 | `{"force": true}` 忽略水位（仍按 key 去重）。正在运行时返回 `started: false`、`reason: "already-running"` |
 | `POST` | `/stats/reset` | 清空事件、会话索引与回填水位（配置不动） | 必须 `{"confirm": true}`。下一次回填会重新导入日志 |
 
