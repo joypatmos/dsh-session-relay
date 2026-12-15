@@ -41,7 +41,7 @@ const ORIGIN = 'http://127.0.0.1:54216'
 const JSON_HEADERS = { origin: ORIGIN, 'content-type': 'application/json' }
 const SCHEMA = '@deepseek-ai/schemastery'
 const TOOL_NAMES = ['relay_status', 'relay_route', 'relay_lead', 'relay_worker', 'relay_stats', 'relay_reviewers', 'relay_handoff_check']
-const EVENTS = ['agent/pre-step', 'agent/turn-stopping', 'agent/request-error', 'loader/volatile-update']
+const EVENTS = ['agent/pre-step', 'agent/turn-stopping', 'agent/request-error', 'agent/created', 'loader/volatile-update']
 const relayNotices = decision => decision.messages.filter(item => item.source?.kind === 'session-relay')
 /** The write side of a cosmokit volatile reference (what `updateVolatile` calls). */
 const WRITE = Symbol.for('cosmokit.volatile.write')
@@ -151,7 +151,7 @@ test('apply hands cordis a mountable plugin: route, tools and listeners on a min
   assert.deepEqual(Object.keys(made.tools.get('relay_route').parameters.properties), ['provider', 'model', 'reasoningEffort'])
   assert.deepEqual(made.tools.get('relay_route').parameters.required, ['provider', 'model'])
 
-  // The four listeners of the guard, the turn-stopping nudge, the failover and the volatile update.
+  // The five listeners of the guard, the turn-stopping nudge, the failover, the resume sweep and the volatile update.
   assert.deepEqual([...made.listeners.keys()], EVENTS)
   assert.equal(relayNotices(await preStep(made, { agent: makeAgent({ cwd: workspace }) })).length, 1, 'the guard is live')
   assert.equal((await made.tools.get('relay_status').execute({}, { agent: makeAgent({ cwd: workspace }) })).inProject, true)

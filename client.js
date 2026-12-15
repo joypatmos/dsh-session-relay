@@ -71,7 +71,7 @@ window.__ModuleLoader__.load({
     const STRATEGIES = ['first-available', 'priority']
     const LEAD_STRATEGIES = ['inherit', 'lock', 'availability', 'round-robin']
     const MATCH_KINDS = ['path', 'project-id']
-    const EVENT_KINDS = ['relay_due', 'bootstrap_grant', 'workspace_grant', 'bootstrap_seen', 'failover', 'reviewer_pick', 'handoff_seen', 'decision_nudge']
+    const EVENT_KINDS = ['relay_due', 'bootstrap_grant', 'workspace_grant', 'bootstrap_seen', 'failover', 'failover_resume', 'reviewer_pick', 'handoff_seen', 'decision_nudge']
     const THRESHOLD_KEYS = ['softThresholdTokens', 'thresholdTokens', 'emergencyThresholdTokens']
 
     /** Bounds mirrored from the host (src/config.js `LIMITS`). */
@@ -875,6 +875,7 @@ window.__ModuleLoader__.load({
       'kind.workspace_grant': '工作区提权',
       'kind.bootstrap_seen': 'bootstrap（日志）',
       'kind.failover': '故障转移',
+      'kind.failover_resume': '切换后续跑',
       'kind.reviewer_pick': '选定复核方',
       'kind.handoff_seen': '交接记录',
       'kind.decision_nudge': '决策催办',
@@ -884,6 +885,10 @@ window.__ModuleLoader__.load({
       'event.workspaceGrant': '按工作区规则「{rule}」自动授予完全访问',
       'event.bootstrapSeen': '日志中出现 bootstrap 标记（仅记录，不推断提权）',
       'event.failover': '路由 {from} → {to}（{code}）',
+      'event.failoverResume': '切换后已自动继续：{route}（{trigger}）',
+      'resumeTrigger.idle': '失败回合结束后',
+      'resumeTrigger.created': '会话重新打开时',
+      'resumeTrigger.mount': '插件重新加载时',
       'event.reviewerPick': '选定复核方 {route}（策略 {strategy}）',
       'event.handoffSeen': '交接文件 {handoff}',
       'event.decisionNudge': '第 {turn} 回合未向用户提出决策，已催办',
@@ -1266,6 +1271,7 @@ window.__ModuleLoader__.load({
       'kind.workspace_grant': 'Workspace grant',
       'kind.bootstrap_seen': 'Bootstrap (log)',
       'kind.failover': 'Failover',
+      'kind.failover_resume': 'Failover resume',
       'kind.reviewer_pick': 'Reviewer pick',
       'kind.handoff_seen': 'Handoff',
       'kind.decision_nudge': 'Decision nudge',
@@ -1275,6 +1281,10 @@ window.__ModuleLoader__.load({
       'event.workspaceGrant': 'Full access granted by workspace rule "{rule}"',
       'event.bootstrapSeen': 'Bootstrap marker found in the log (recorded only, no grant inferred)',
       'event.failover': 'Route {from} → {to} ({code})',
+      'event.failoverResume': 'Resumed after the switch: {route} ({trigger})',
+      'resumeTrigger.idle': 'once the failed turn closed',
+      'resumeTrigger.created': 'when the session was reopened',
+      'resumeTrigger.mount': 'when the plugin reloaded',
       'event.reviewerPick': 'Reviewer picked: {route} (strategy {strategy})',
       'event.handoffSeen': 'Handoff {handoff}',
       'event.decisionNudge': 'Turn {turn} ended without a user decision; nudge sent',
@@ -2818,7 +2828,9 @@ window.__ModuleLoader__.load({
               columns.map(column => h('td', { key: column.key, className: column.num === true ? 'sr-cell-num' : undefined }, column.render ? column.render(row, index) : null)))))))
     }
 
-    const KIND_TONES = { relay_due: 'warn', bootstrap_grant: 'ok', workspace_grant: 'ok', bootstrap_seen: 'idle', failover: 'err', reviewer_pick: 'brand', handoff_seen: 'idle', decision_nudge: 'warn' }
+    const KIND_TONES = { relay_due: 'warn', bootstrap_grant: 'ok', workspace_grant: 'ok', bootstrap_seen: 'idle', failover: 'err', failover_resume: 'ok', reviewer_pick: 'brand', handoff_seen: 'idle', decision_nudge: 'warn' }
+    /** The `meta.trigger` values a `failover_resume` row carries, each with its own label. */
+    const RESUME_TRIGGERS = ['idle', 'created', 'mount']
 
     function kindTag(kind, t) {
       const known = EVENT_KINDS.includes(kind)
@@ -2842,6 +2854,13 @@ window.__ModuleLoader__.load({
           return t('event.bootstrapSeen')
         case 'failover':
           return t('event.failover', { from: event.from ?? '?', to: event.to?.provider ?? '?', code: event.code ?? '—' })
+        case 'failover_resume': {
+          const trigger = typeof event.meta?.trigger === 'string' ? event.meta.trigger : ''
+          return t('event.failoverResume', {
+            route: `${event.provider ?? '?'}/${event.model ?? '?'}`,
+            trigger: RESUME_TRIGGERS.includes(trigger) ? t(`resumeTrigger.${trigger}`) : (trigger || '—'),
+          })
+        }
         case 'reviewer_pick':
           return t('event.reviewerPick', { route: `${event.provider ?? '?'}/${event.model ?? '?'}`, strategy: event.strategy ?? '—' })
         case 'handoff_seen':

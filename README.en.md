@@ -11,7 +11,7 @@ configurable, with a sidebar panel that keeps the statistics and ledgers.
 
 - **Guard**: injects one relay notice when the hard line is reached; a bootstrap session whose handoff, approval
   record and reviewer receipt bind by sha256 is granted full access, and so is a session whose path rule is listed in the
-  host authorization file; a route failure fails over along A → B → C, a bounded number of times.
+  host authorization file; a route failure fails over along A → B → C, a bounded number of times, and the session continues on the new route by itself.
 - **Configurable**: the effective workspaces (absolute path prefix or the `project.yaml` project marker),
   the soft / hard / emergency lines, the reviewer candidates and the selection strategy. Saves apply without a restart.
 - **On the record**: statistics by day, session, workspace and reviewer, an event ledger, a ledger of the handoff
@@ -252,7 +252,7 @@ plugin_manager install_bundle <plugin-dir>
 `dsh-session-relay` is a different, unrelated plugin — do not install it. Ask the agent in DSH to run:
 
 ```
-plugin_manager install_bundle @joypatmos/dsh-session-relay@0.7.0
+plugin_manager install_bundle @joypatmos/dsh-session-relay@0.7.1
 ```
 
 Since 0.4.2 the npm name equals the `name` in this repository's `package.json`; before that, a local installation
@@ -400,9 +400,32 @@ never relaxes the gate — and on a denial names the fix for the first reason co
 ### Route failover (`agent/request-error`)
 
 It applies to **verified bootstrap sessions only**: on a route failure (quota, authentication, rate limit, credentials,
-transport, 5xx, …) the plugin takes the next registered route along the configured lead chain, switches to it, queues
-one follow-up message so the model continues, and records `failover`. A session is switched at most `maxFailovers`
-times (default 2). A failure that is not a route failure switches nothing; the end of the chain is terminal.
+transport, 5xx, …) the plugin takes the next registered route along the configured lead chain, switches to it and records
+`failover`; as soon as the failed turn has closed, the next turn opens by itself so the model continues on the new route,
+recorded as `failover_resume`. A session is switched at most `maxFailovers` times (default 2). A failure that is not a
+route failure switches nothing; the end of the chain is terminal.
+
+**Continuing after the switch**: DSH's loop latches a wake only for a driver in maintenance or already aborted; a live
+driver "claims queued work itself" at its next turn boundary — which the failing turn never reaches (the listener answers
+no `{ kind: 'retry' }`, the failure stays terminal and `turn/end` closes with an error). That is why the notice 0.7.0
+queued with `followup()` from inside the failing turn just sat in the `next-turn` inbox and the session hung. `{ kind:
+'retry' }` would not help either: a retry reuses the selection the step already fixed, i.e. the route that just failed.
+Now the notice waits for `agent.whenIdle()`: once the driver is idle, the **same** notice is handed to `followup()`, which
+wakes the driver, opens the next turn and runs on the new route (a host without `whenIdle()`, one whose `whenIdle()` throws
+synchronously or answers something that is not a promise keeps the immediate queue). A turn the user stopped (an aborted
+signal) resumes nothing; a mount released before the turn closes (plugin unload / upgrade) parks the notice the way 0.7.0
+did and records no resume, so the next mount's sweep still finds it. The plugin also sweeps on mount and on
+every `agent/created`: a session whose inbox still parks this plugin's `[DSH-RELAY-FAILOVER]` notice gets that notice
+removed and re-queued (during creation DSH latches the wake and releases it afterwards; an idle driver opens the turn at
+once); every other pending message is left alone. The sweep's `failover_resume` row names the route `agent.model.current()`
+answers (the pending selection recorded by the switch) and falls back to the notice's own `relay-meta` only when that is
+unreadable (in a 0.7.0 notice the ASCII `metaToken` cut the provider down to `-glm-b`).
+
+**Known edges**: `failover_resume` means the notice was handed to `followup()`, not that it was claimed — when the mount
+sweep meets a session whose driver is still running, the notice is only queued, and a user stop in that turn (which clears
+the inbox) drops it. The resume notice queues behind any message the user already parked in `next-turn` (a turn claims one
+prompt): if that turn ends on a non-route error or is stopped, the notice stays parked until the next input. The sweep's
+remove-then-re-queue is two separate inbox writes; a crash between them loses the notice.
 
 The chain comes from Settings → Lead command chain (the defaults are exactly the three routes below; the order is
 configurable). When one provider carries several models, the plugin locates the exact failing model returned by
@@ -661,7 +684,8 @@ All under `$DSH_HOME/session-relay/` (directory `0700`, files `0600`):
 | `bootstrap_grant` | **Live only**: the handoff, approval record and reviewer receipt bound completely by sha256, and full access was granted |
 | `workspace_grant` | **Live only**: the matched rule's path was listed in the host authorization file and the session was switched to `danger-full-access`. One row per session (key `workspace_grant#<sessionId>`; a re-grant after a remount is de-duplicated by the same key); `meta.ruleId` is the rule it was granted by. A session already at full access is only marked and gets no row |
 | `bootstrap_seen` | **Backfill only**: the log contains a bootstrap prompt. A log cannot prove that a grant happened, so this only says "seen" |
-| `failover` | One route switch |
+| `failover` | One route switch (`meta.resume`: `deferred`, the continuation waits for the failed turn to close / `immediate`, no `whenIdle()` on the host, queued at once) |
+| `failover_resume` | **Live only**: the continuation after a switch — recorded once when the notice is handed to `followup()`, not when it is claimed (key `failover_resume#<notice id>`; `provider` / `model` is the route the session continues on: the failover's target, or for the sweep the pending selection `agent.model.current()` answers, falling back to the notice's `relay-meta` only when unreadable; `meta.trigger` is `idle` once the failed turn closed / `created` when the session was reopened / `mount` when the plugin reloaded; `meta.code` is the failure that caused the switch). Not counted in the failover KPIs |
 | `reviewer_pick` | One successful `relay_reviewers pick` |
 | `handoff_seen` | **Live only**: the bootstrap approval gate denied the auto-grant (`meta.gate=deny`, `meta.code`, the `meta.reasons` count). Not counted in the handoff KPIs |
 | `decision_nudge` | **Live only**: one successful turn-end decision nudge on `agent/turn-stopping` (`key: decision_nudge#<sessionId>#<turn>`, `meta.turn` holds the turn number) |
@@ -745,8 +769,9 @@ session data; no automatic retry; the answer is cached for 10 minutes; GitHub's 
 hour applies). Nothing is sent unless the button is pressed. The other case is "Probe", which calls the host's
 `llm.listModels()` / `llm.listProviders()`; whether that reaches the network depends on the provider's adapter. The
 plugin never makes a model inference call.
-- **What it adds to a session**: at the hard line the plugin appends one notice to the current step; after a failover
-  it appends one follow-up message. With `enabled` off, or the plugin uninstalled, neither message is added.
+- **What it adds to a session**: at the hard line the plugin appends one notice to the current step; after a failover it
+  queues one follow-up message for the next turn and opens that turn by itself once the failed turn has closed. With `enabled`
+  off, or the plugin uninstalled, neither message is added.
 
 ## Known limitations and backlog
 
@@ -755,7 +780,7 @@ plugin never makes a model inference call.
 - "Probe" of a reviewer or a lead/worker route is catalog visibility only; quota, credentials and the reasoning tier are unverified.
 - The lead chain and its per-route efforts live under Settings → Lead command chain (the defaults are the same A / B / C); `lead.strategy` defaults to `inherit`, so the plugin never changes the session model on its own.
 - The soft line is only displayed in the state of `relay_status`.
-- The failover applies to verified bootstrap sessions only; with several models under one provider it locates the actual failing model and falls back only when that is unknowable (recorded in the ledger).
+- The failover applies to verified bootstrap sessions only; with several models under one provider it locates the actual failing model and falls back only when that is unknowable (recorded in the ledger). After a switch the next turn opens by itself and spends the new route's quota; a turn the user stopped is not resumed.
 - **`worker.enabled` defaults to on**: after upgrading, `relay_due` gains a division-of-labour line; change the candidates or turn the role off when `智谱-glm-a` / `智谱-glm-b` are absent.
 - Full access only honours **exact paths** in the host authorization file and only for `path` rules; the file must be
   maintained by the user, and the plugin offers no way to create or edit it. It bypasses the approval gate; see
@@ -901,7 +926,7 @@ schema against the real `@deepseek-ai/schemastery` when it resolves and skips ot
 | `test/decision.test.mjs` | Per-turn decision rule injection & deduplication, mid-turn mount, cross-remount surface idempotency, independent `source.kind` not suppressing `relay_due`, turn-end terminal nudge (earlier ask no longer exempts / exact completion line exempts / completion line buried in prose does not / at most one attempt / no-assistant turn, 20,000 cap, holes and scan errors skip with a warning / 5,000-entry map cap), config & `relay_status` / native schema |
 | `test/bootstrap.test.mjs` | Bound grant and its event, multi-round review, tampered / forged sha / mismatching / missing / oversized approval, receipt negatives, the legacy weak approval refusal, path escapes and symlinks for handoff / receipt / approval, the archive fallback, a denial not suppressing `relay_due` |
 | `test/handoff-gate.test.mjs` | Final-block parsing (multi-round / last block wins / no fence), complete-sha validation, unbound, several field-level reasons |
-| `test/failover.test.mjs` | A → B → C, the switch limit, no switch on a non-route failure, the `relay_route` whitelist |
+| `test/failover.test.mjs` | A → B → C, the switch limit, no switch on a non-route failure, the `relay_route` whitelist; the automatic continuation through `whenIdle()`, no resume after a user stop, the `agent/created` and mount sweeps that unstick a parked session, Unicode `relay-meta` |
 | `test/stats.test.mjs` | Append / rotate / prune, aggregates and ranges, `activeMs`, live + forced backfill counted once |
 | `test/zstd-frames.test.mjs` | Single frame / multi-frame / truncated tail / fake magic |
 | `test/backfill.test.mjs` | Multi-frame log parsing, the watermark, repeated backfills, `bootstrap_seen`, a read-only sample of the real store (skipped when absent) |

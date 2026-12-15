@@ -71,8 +71,13 @@ export function classifyRelayText(text) {
   return null
 }
 
+/**
+ * One `relay-meta` token: letters and digits of any script (provider ids such
+ * as `智谱-glm-a` must survive), plus the route punctuation. Whitespace,
+ * brackets and everything else is dropped; 80 characters at most.
+ */
 function metaToken(value) {
-  return String(value).replace(/[^\w./:@+-]/g, '').slice(0, 80)
+  return String(value).replace(/[^\p{L}\p{N}_./:@+-]/gu, '').slice(0, 80)
 }
 
 /** Machine-readable trailer of an injected message (read back by the backfill). */
@@ -251,6 +256,27 @@ export function buildRelayDueMessage({ pressure, thresholds, policyPath, reviewe
     + '\n不要继续原任务，不要用压缩上下文代替接力。'
     + `\n${formatMeta({ kind: 'relay_due', pressure, hard: thresholds?.hard, soft: thresholds?.soft, emergency: thresholds?.emergency, urgent: emergency ? 1 : undefined })}`
   return notice(id, text, emergency ? 'Context emergency line reached — relay now' : 'Context threshold reached — relay due')
+}
+
+/**
+ * The failover notice still waiting in an agent's `next-turn` inbox, when
+ * there is one: a `session-relay` notice carrying the failover marker. The
+ * driver only wakes on new input, so a notice left there by a failed turn
+ * stays pending until something re-queues it (see the host's resume sweep).
+ * Undefined when the inbox carries none or cannot be read.
+ */
+export function pendingFailover(agent) {
+  try {
+    const queue = agent?.inbox?.nextTurn
+    if (!queue || typeof queue[Symbol.iterator] !== 'function') return undefined
+    for (const message of queue) {
+      if (message?.source?.kind !== RELAY_SOURCE) continue
+      if (classifyRelayText(textOf(message)) === 'failover') return message
+    }
+  } catch {
+    /* an unreadable inbox is no proof of a pending failover */
+  }
+  return undefined
 }
 
 /** The follow-up turn queued after a route failover. */

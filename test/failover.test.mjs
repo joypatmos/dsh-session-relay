@@ -1,7 +1,9 @@
 /**
  * `agent/request-error`: the bounded A → B → C route failover of a verified
- * bootstrap session, everything that must not trigger it, and the unchanged
- * whitelist of `relay_route`.
+ * bootstrap session, the automatic continuation on the new route (and the
+ * sweep that resumes a session whose notice was left parked in its inbox),
+ * everything that must not trigger either, and the unchanged whitelist of
+ * `relay_route`.
  */
 
 import assert from 'node:assert/strict'
@@ -10,9 +12,10 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 
 import { defaultConfig } from '../src/config.js'
-import { isRouteFailure } from '../src/protocol.js'
+import { buildFailoverMessage, isRouteFailure, parseMeta } from '../src/protocol.js'
+import { EVENT_KINDS } from '../src/stats.js'
 import {
-  bootstrapText, demoConfig, makeAgent, makeCtx, message, modelInfo, mountPlugin, preStep, prepareProject,
+  bootstrapText, demoConfig, fakeInbox, makeAgent, makeCtx, message, modelInfo, mountPlugin, preStep, prepareProject,
   requestError, scheduleMessage, tempHome,
 } from './helpers.mjs'
 
@@ -325,4 +328,341 @@ test('relay_route keeps its whitelist: A/B/C only, each with its own effort', as
   assert.deepEqual(defaultConfig().lead.candidates.map(candidate => `${candidate.provider}/${candidate.model}`), [
     'ollama/deepseek-v4.1-flash:1017', 'ollama-b/deepseek-v4.1-flash:1017', 'deepseek-account/deepseek-flash',
   ])
+})
+
+// --- continuation after the switch -----------------------------------------
+
+const resumeEvents = plugin => plugin.stats.recent({ limit: 100, kind: 'failover_resume' })
+/** Let the deferred `whenIdle()` continuation run. */
+const settle = () => new Promise(resolve => setImmediate(resolve))
+
+test('the switch continues by itself: the notice waits for the failed turn to close, then wakes the next turn', async () => {
+  const { fail, agent, plugin } = setup()
+  const idle = Promise.withResolvers()
+  const own = agent({ id: 'session-fixture-resume', idle: idle.promise })
+  assert.equal(await fail(own, { provider: 'ollama', failure: { code: 'RATE_LIMIT', message: '429' } }), undefined)
+  assert.deepEqual(own.selections, [ROUTE_B], 'the route is switched at once')
+  assert.equal(own.followups.length, 0, 'nothing is queued while the failing turn still owns the driver: it could not wake it')
+  const [event] = failoverEvents(plugin)
+  assert.equal(event.meta.resume, 'deferred')
+  assert.deepEqual(resumeEvents(plugin), [])
+
+  idle.resolve()
+  await settle()
+  assert.equal(own.followups.length, 1, 'from idle the notice is re-queued, which opens the next turn')
+  const notice = own.followups[0]
+  assert.equal(notice.source.kind, 'session-relay')
+  assert.equal(notice.source.summary, 'Route failover')
+  assert.ok(notice.content[0].text.includes('[DSH-RELAY-FAILOVER]'))
+  assert.ok(notice.content[0].text.includes('ollama-b/deepseek-v4.1-flash:1017（high）'), 'the next turn is told the new route')
+  assert.ok(notice.content[0].text.includes('不要重做已完成项'))
+  const [resume] = resumeEvents(plugin)
+  assert.equal(resume.kind, 'failover_resume')
+  assert.equal(resume.key, `failover_resume#${event.key.slice('failover#'.length)}`, 'the resume is bound to the failover notice')
+  assert.equal(resume.provider, 'ollama-b')
+  assert.equal(resume.model, 'deepseek-v4.1-flash:1017')
+  assert.equal(resume.sessionId, 'session-fixture-resume')
+  assert.deepEqual(resume.meta, { trigger: 'idle', code: 'RATE_LIMIT' })
+  assert.equal(plugin.stats.session('session-fixture-resume').failovers, 1, 'a resume is not a second switch')
+  // The promise settles once: exactly one notice, one resume.
+  await settle()
+  assert.equal(own.followups.length, 1)
+  assert.equal(resumeEvents(plugin).length, 1)
+})
+
+test('A → B → C keeps continuing: each switch resumes once on the route it selected; the chain end stays terminal', async () => {
+  const { fail, agent, plugin } = setup()
+  const idle = Promise.withResolvers()
+  const own = agent({ idle: idle.promise })
+  await fail(own, { provider: 'ollama', failure: QUOTA })
+  await fail(own, { provider: 'ollama-b', failure: QUOTA })
+  assert.deepEqual(own.selections, [ROUTE_B, ROUTE_C])
+  assert.equal(own.followups.length, 0)
+  idle.resolve()
+  await settle()
+  assert.equal(own.followups.length, 2, 'both notices reach the next turn')
+  assert.ok(own.followups[0].content[0].text.includes('ollama-b/deepseek-v4.1-flash:1017'))
+  assert.ok(own.followups[1].content[0].text.includes('deepseek-account/deepseek-flash'))
+  assert.deepEqual(resumeEvents(plugin).map(event => [event.provider, event.model, event.meta.trigger]).reverse(), [
+    ['ollama-b', 'deepseek-v4.1-flash:1017', 'idle'],
+    ['deepseek-account', 'deepseek-flash', 'idle'],
+  ], 'the ledger lists newest first')
+  // C fails with nothing behind it: terminal, no third resume.
+  assert.equal(await fail(own, { provider: 'deepseek-account', failure: QUOTA }), DELEGATED)
+  assert.equal(own.followups.length, 2)
+  assert.equal(resumeEvents(plugin).length, 2)
+})
+
+test('a user stop is final: an aborted failing turn is never resumed behind the user\'s back', async () => {
+  const { fail, agent, plugin } = setup()
+  const idle = Promise.withResolvers()
+  const own = agent({ idle: idle.promise })
+  const controller = new AbortController()
+  await fail(own, { provider: 'ollama', failure: QUOTA, signal: controller.signal })
+  assert.deepEqual(own.selections, [ROUTE_B], 'the switch itself is recorded')
+  controller.abort({ kind: 'user' })
+  idle.resolve()
+  await settle()
+  assert.equal(own.followups.length, 0, 'no notice, no wake')
+  assert.deepEqual(resumeEvents(plugin), [])
+  assert.equal(failoverEvents(plugin)[0].meta.resume, 'deferred')
+})
+
+test('a signal already aborted at the switch is not resumed either', async () => {
+  const { fail, agent, plugin } = setup()
+  const idle = Promise.resolve()
+  const own = agent({ idle })
+  const controller = new AbortController()
+  controller.abort({ kind: 'user' })
+  await fail(own, { provider: 'ollama', failure: QUOTA, signal: controller.signal })
+  await settle()
+  assert.equal(own.followups.length, 0)
+  assert.deepEqual(resumeEvents(plugin), [])
+})
+
+test('without whenIdle (an older host) the notice is queued at once, as before', async () => {
+  const { fail, agent, plugin } = setup()
+  const own = agent()
+  await fail(own, { provider: 'ollama', failure: QUOTA })
+  assert.equal(own.followups.length, 1)
+  assert.equal(failoverEvents(plugin)[0].meta.resume, 'immediate')
+  assert.deepEqual(resumeEvents(plugin), [], 'no wake to record')
+  // `whenIdle()` throwing synchronously takes the same fallback.
+  const closing = agent({ idle: Promise.resolve() })
+  closing.whenIdle = () => {
+    throw new Error('agent is closing')
+  }
+  await fail(closing, { provider: 'ollama', failure: QUOTA })
+  assert.equal(closing.followups.length, 1)
+  assert.equal(failoverEvents(plugin).at(-1).meta.resume, 'immediate')
+  assert.deepEqual(resumeEvents(plugin), [])
+})
+
+test('a rejected whenIdle parks the notice for the next turn and records no resume', async () => {
+  const { fail, agent, made, plugin } = setup()
+  const own = agent({ idle: Promise.reject(new Error('driver settled unknown')) })
+  await fail(own, { provider: 'ollama', failure: QUOTA })
+  await settle()
+  assert.equal(own.followups.length, 1, 'the notice is still queued, the way 0.7.0 left it')
+  assert.deepEqual(resumeEvents(plugin), [])
+  assert.ok(made.calls.warnings.some(line => line.includes('waits for the next turn')), made.calls.warnings.join(' | '))
+})
+
+test('a resume whose follow-up fails is logged, never recorded as a resume', async () => {
+  const { fail, agent, made, plugin } = setup()
+  const own = agent({ idle: Promise.resolve() })
+  own.followup = () => {
+    throw new Error('session is closing')
+  }
+  await fail(own, { provider: 'ollama', failure: QUOTA })
+  await settle()
+  assert.deepEqual(resumeEvents(plugin), [])
+  assert.equal(failoverEvents(plugin).length, 1, 'the switch itself stays in the ledger')
+  assert.ok(made.calls.warnings.some(line => line.includes('failover resume failed')), made.calls.warnings.join(' | '))
+})
+
+test('a mount released while the failed turn closes parks the notice for the next sweep and records no resume', async () => {
+  const { fail, agent, plugin, made } = setup()
+  const idle = Promise.withResolvers()
+  const own = agent({ idle: idle.promise })
+  await fail(own, { provider: 'ollama', failure: QUOTA })
+  assert.equal(own.followups.length, 0, 'nothing is queued before the turn closes')
+  await made.runEffects()
+  idle.resolve()
+  await settle()
+  assert.deepEqual(own.followups.map(notice => notice.id), [failoverEvents(plugin)[0].key.slice('failover#'.length)], 'the same notice is parked the way 0.7.0 left it: the next mount sweep finds it')
+  assert.deepEqual(resumeEvents(plugin), [], 'a disposed mount records no resume')
+})
+
+test('a whenIdle() that answers no promise is no proof of quiescence: the notice is queued at once', async () => {
+  const { fail, agent, made, plugin } = setup()
+  const own = agent({ idle: Promise.resolve() })
+  own.whenIdle = () => undefined
+  await fail(own, { provider: 'ollama', failure: QUOTA })
+  await settle()
+  assert.equal(own.followups.length, 1, 'queued immediately, never deferred on `undefined`')
+  assert.equal(failoverEvents(plugin)[0].meta.resume, 'immediate')
+  assert.deepEqual(resumeEvents(plugin), [], 'no wake to record')
+  assert.ok(made.calls.warnings.some(line => line.includes('answered no promise')), made.calls.warnings.join(' | '))
+  own.whenIdle = () => null
+  await fail(own, { provider: 'ollama-b', failure: QUOTA })
+  assert.equal(own.followups.length, 2)
+  assert.equal(failoverEvents(plugin)[0].meta.resume, 'immediate')
+
+  // A bare thenable is still a promise for this purpose: the notice waits for it.
+  const bare = agent({ id: 'session-fixture-thenable' })
+  const gate = Promise.withResolvers()
+  bare.whenIdle = () => ({ then: resolve => { gate.promise.then(resolve) } })
+  await fail(bare, { provider: 'ollama', failure: QUOTA })
+  assert.equal(bare.followups.length, 0, 'nothing queued before the thenable settles')
+  assert.equal(failoverEvents(plugin)[0].meta.resume, 'deferred')
+  gate.resolve()
+  await settle()
+  assert.deepEqual(bare.followups.map(notice => notice.source.kind), ['session-relay'])
+  assert.equal(resumeEvents(plugin).at(-1).meta.trigger, 'idle')
+})
+
+test('a rejected whenIdle under a disposed mount still parks the notice', async () => {
+  const { fail, agent, plugin, made } = setup()
+  const own = agent({ idle: Promise.reject(new Error('driver settled unknown')) })
+  await fail(own, { provider: 'ollama', failure: QUOTA })
+  await made.runEffects()
+  await settle()
+  assert.equal(own.followups.length, 1, 'parked, never dropped')
+  assert.deepEqual(resumeEvents(plugin), [])
+})
+
+test('relay-meta keeps Unicode provider ids: 智谱-glm-a is no longer -glm-a', () => {
+  const notice = buildFailoverMessage({ from: '智谱-glm-a', to: { provider: '智谱-glm-b', model: 'glm-5.4', effort: 'high' }, code: 'RATE_LIMIT' })
+  assert.ok(notice.content[0].text.includes('路由 智谱-glm-a 失败（RATE_LIMIT）'))
+  assert.deepEqual(parseMeta(notice.content[0].text), { kind: 'failover', from: '智谱-glm-a', to: '智谱-glm-b/glm-5.4', code: 'RATE_LIMIT' })
+  // Whitespace and brackets are still dropped; the token is still bounded.
+  assert.equal(parseMeta(buildFailoverMessage({ from: 'a b[c]', to: { provider: 'p', model: 'm', effort: 'high' }, code: 'X Y' }).content[0].text).from, 'abc')
+})
+
+// --- the resume sweep --------------------------------------------------------
+
+test('a reopened session whose inbox still parks a failover notice is woken; nothing else pending is touched', async () => {
+  const { made, agent, plugin } = setup()
+  const notice = buildFailoverMessage({ from: 'ollama', to: ROUTE_B, code: QUOTA.code })
+  const typed = message('继续', 'user', 'user-message-1')
+  const inbox = fakeInbox({ nextTurn: [typed, notice] })
+  // The switch recorded B as the pending selection before the notice was parked.
+  const own = agent({ inbox, selected: [ROUTE_B] })
+  const created = made.listeners.get('agent/created')
+  assert.ok(created, 'the plugin registered agent/created')
+  await created({ agent: own, source: 'resume' })
+  assert.deepEqual(inbox.removals, [notice.id], "only the plugin's own notice is removed")
+  assert.deepEqual(inbox.nextTurn, [typed], 'the user message stays where it was')
+  assert.deepEqual(own.followups, [notice], 'the same notice is re-queued: that is the wake')
+  assert.deepEqual(own.selections, [ROUTE_B], 'the sweep switches nothing: the route was already selected')
+  const [resume] = resumeEvents(plugin)
+  assert.equal(resume.key, `failover_resume#${notice.id}`)
+  assert.equal(resume.provider, 'ollama-b')
+  assert.equal(resume.model, 'deepseek-v4.1-flash:1017')
+  assert.deepEqual(resume.meta, { trigger: 'created', code: 'QUOTA' })
+  assert.equal(plugin.stats.session(own.session.id).failovers, 0, 'a resume is not a switch')
+
+  // No notice: no wake.
+  const plain = agent({ inbox: fakeInbox({ nextTurn: [typed] }) })
+  await created({ agent: plain, source: 'resume' })
+  assert.deepEqual(plain.followups, [])
+  // No inbox at all (an older host): no wake.
+  const bare = agent()
+  await created({ agent: bare, source: 'resume' })
+  assert.deepEqual(bare.followups, [])
+  // A notice without an id cannot be re-queued under its identity: left alone.
+  const anonymous = { ...notice, id: undefined }
+  const anonymousInbox = fakeInbox({ nextTurn: [anonymous] })
+  const unnamed = agent({ inbox: anonymousInbox })
+  await created({ agent: unnamed, source: 'resume' })
+  assert.deepEqual(unnamed.followups, [])
+  assert.deepEqual(anonymousInbox.nextTurn, [anonymous])
+  // A notice of another producer carrying the marker is not the plugin's.
+  const foreign = { ...notice, id: 'foreign-1', source: { kind: 'user' } }
+  const foreignInbox = fakeInbox({ nextTurn: [foreign] })
+  const stranger = agent({ inbox: foreignInbox })
+  await created({ agent: stranger, source: 'resume' })
+  assert.deepEqual(stranger.followups, [])
+  assert.deepEqual(foreignInbox.nextTurn, [foreign])
+  assert.equal(resumeEvents(plugin).length, 1)
+})
+
+test('the sweep honours enabled, autoFailover, the workspace and subagent exclusion', async () => {
+  for (const config of [{ enabled: false }, { autoFailover: false }]) {
+    const off = setup({ config })
+    const notice = buildFailoverMessage({ from: 'ollama', to: ROUTE_B, code: QUOTA.code })
+    const inbox = fakeInbox({ nextTurn: [notice] })
+    const own = off.agent({ inbox })
+    await off.made.listeners.get('agent/created')({ agent: own, source: 'resume' })
+    assert.deepEqual(own.followups, [], JSON.stringify(config))
+    assert.deepEqual(inbox.nextTurn, [notice], 'the notice is not even removed')
+    assert.deepEqual(resumeEvents(off.plugin), [])
+  }
+  const elsewhere = setup()
+  const outsider = elsewhere.agent({ cwd: tempHome('elsewhere'), inbox: fakeInbox({ nextTurn: [buildFailoverMessage({ from: 'ollama', to: ROUTE_B, code: QUOTA.code })] }) })
+  await elsewhere.made.listeners.get('agent/created')({ agent: outsider, source: 'resume' })
+  assert.deepEqual(outsider.followups, [])
+  const excluded = setup()
+  const child = excluded.agent({ header: { parentSession: 'session-fixture-parent' }, inbox: fakeInbox({ nextTurn: [buildFailoverMessage({ from: 'ollama', to: ROUTE_B, code: QUOTA.code })] }) })
+  await excluded.made.listeners.get('agent/created')({ agent: child, source: 'resume' })
+  assert.deepEqual(child.followups, [])
+})
+
+test('a sweep whose re-queue fails is logged, puts the notice back and leaves no resume row', async () => {
+  const { made, agent, plugin } = setup()
+  const notice = buildFailoverMessage({ from: 'ollama', to: ROUTE_B, code: QUOTA.code })
+  const inbox = fakeInbox({ nextTurn: [notice] })
+  const own = agent({ inbox })
+  own.followup = () => {
+    throw new Error('session is closing')
+  }
+  await made.listeners.get('agent/created')({ agent: own, source: 'resume' })
+  assert.deepEqual(resumeEvents(plugin), [])
+  assert.deepEqual(inbox.nextTurn, [notice], 'the notice is restored: the session keeps its continuation')
+  assert.ok(made.calls.warnings.some(line => line.includes('pending failover resume failed')), made.calls.warnings.join(' | '))
+  // A listener that throws must never fail agent creation: a missing payload is ignored.
+  await made.listeners.get('agent/created')(undefined)
+  await made.listeners.get('agent/created')({})
+})
+
+test('a mount sweeps the agents that were already live before it', () => {
+  const home = tempHome('failover')
+  const root = join(home, 'project')
+  mkdirSync(root, { recursive: true })
+  prepareProject(root)
+  const notice = buildFailoverMessage({ from: 'ollama', to: ROUTE_B, code: 'RATE_LIMIT' })
+  const parked = makeAgent({ cwd: root, id: 'session-fixture-parked', inbox: fakeInbox({ nextTurn: [notice] }), selected: [ROUTE_B] })
+  const busy = makeAgent({ cwd: root, id: 'session-fixture-busy', inbox: fakeInbox() })
+  const made = makeCtx({ models: ALL_REGISTERED, agents: { list: () => [parked, busy] } })
+  const plugin = mountPlugin(made.ctx, demoConfig(root), { home, now: () => T0 })
+  assert.deepEqual(parked.followups, [notice], 'the parked notice is re-queued at mount')
+  assert.deepEqual(busy.followups, [])
+  const [resume] = resumeEvents(plugin)
+  assert.equal(resume.sessionId, 'session-fixture-parked')
+  assert.deepEqual([resume.provider, resume.model], ['ollama-b', 'deepseek-v4.1-flash:1017'], 'the resume row names the route the next turn runs on')
+  assert.deepEqual(resume.meta, { trigger: 'mount', code: 'RATE_LIMIT' })
+  assert.equal(resume.key, `failover_resume#${notice.id}`)
+  // No registry, or one that cannot list: nothing to sweep, nothing to warn about it.
+  const sweepWarnings = made2 => made2.calls.warnings.filter(line => line.includes('sweep') || line.includes('resume'))
+  const bare = makeCtx({ models: ALL_REGISTERED })
+  mountPlugin(bare.ctx, demoConfig(root), { home })
+  assert.deepEqual(sweepWarnings(bare), [])
+  const odd = makeCtx({ models: ALL_REGISTERED, agents: {} })
+  mountPlugin(odd.ctx, demoConfig(root), { home })
+  assert.deepEqual(sweepWarnings(odd), [])
+})
+
+/** The notice 0.7.0 wrote: its ASCII `metaToken` stripped `智谱` from both provider ids. */
+function legacyNotice(id = 'notice-legacy-1') {
+  const text = '[DSH-RELAY-FAILOVER] 路由 智谱-glm-a 失败（RATE_LIMIT）。下一步已切到 智谱-glm-b/glm-5.4（high）。继续 handoff 第一件未完成项；'
+    + '不要重做已完成项；在回复中登记实际路由与切换原因。'
+    + '\n[relay-meta kind=failover from=-glm-a to=-glm-b/glm-5.4 code=RATE_LIMIT]'
+  return { id, role: 'user', content: [{ type: 'text', text }], source: { kind: 'session-relay', form: 'notice', summary: 'Route failover' } }
+}
+
+test('the sweep records the route the session will run on, not the mangled provider of a 0.7.0 notice', async () => {
+  const { made, agent, plugin } = setup()
+  const notice = legacyNotice()
+  const pending = { provider: '智谱-glm-b', model: 'glm-5.4', reasoningEffort: 'high' }
+  const own = agent({ inbox: fakeInbox({ nextTurn: [notice] }), selected: [pending] })
+  await made.listeners.get('agent/created')({ agent: own, source: 'resume' })
+  assert.deepEqual(own.followups, [notice], 'the 0.7.0 notice is recognised and re-queued all the same')
+  const [resume] = resumeEvents(plugin)
+  assert.equal(resume.key, `failover_resume#${notice.id}`)
+  assert.deepEqual([resume.provider, resume.model], ['智谱-glm-b', 'glm-5.4'], '`current()` (the switch\'s pending selection) wins over the notice meta')
+  assert.deepEqual(resume.meta, { trigger: 'created', code: 'RATE_LIMIT' }, 'the failure code still comes from the notice')
+
+  // No readable selection (an older host, or a `current()` that answers null): the notice meta is the fallback.
+  const fresh = buildFailoverMessage({ from: 'ollama', to: ROUTE_B, code: QUOTA.code })
+  const blind = agent({ inbox: fakeInbox({ nextTurn: [fresh] }) })
+  blind.model.current = () => null
+  await made.listeners.get('agent/created')({ agent: blind, source: 'resume' })
+  const fallback = resumeEvents(plugin)[0]
+  assert.equal(fallback.key, `failover_resume#${fresh.id}`)
+  assert.deepEqual([fallback.provider, fallback.model], ['ollama-b', 'deepseek-v4.1-flash:1017'])
+})
+
+test('failover_resume is a known ledger kind: bound to the notice id, never counted as a switch', () => {
+  assert.equal(EVENT_KINDS.includes('failover_resume'), true)
 })

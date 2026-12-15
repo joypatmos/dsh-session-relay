@@ -20,7 +20,10 @@
  *    rule per turn, and `agent/turn-stopping` steers one decision nudge when
  *    a turn's terminal text is not the documented completion line.
  *    `agent/request-error`
- *    performs the bounded failover along the configured lead chain.
+ *    performs the bounded failover along the configured lead chain and, once
+ *    the failed turn has closed, re-queues the notice so the next turn
+ *    continues on the new route (the same sweep resumes a reopened session
+ *    whose notice is still parked in its inbox).
  * 3. Tools: `relay_status`, `relay_route`, `relay_stats`, `relay_reviewers`,
  *    `relay_handoff_check`, `relay_lead`, `relay_worker`.
  * 4. HTTP API under `/api/dsh-session-relay` (same-origin guarded) for the
@@ -49,7 +52,7 @@ import { HttpError, PREFIX, createRouter, sanitizeMessage } from './src/http.js'
 import {
   alreadyInjected, bootstrapMessageOf, buildDecisionNudgeMessage, buildDecisionRuleMessage,
   buildFailoverMessage, buildHandoffGateMessage, buildRelayDueMessage, hasDecisionMessage, isRouteFailure,
-  surfaceMessages, scheduledPrompt, textOf,
+  parseMeta, pendingFailover, surfaceMessages, scheduledPrompt, textOf,
 } from './src/protocol.js'
 import { RouteDirectory, enabledRoutes, normalizeRoutes, priorityOf, routeMatches, selectableRoutes } from './src/lead.js'
 import { ReviewerDirectory } from './src/reviewers.js'
@@ -60,7 +63,7 @@ import { WorkspaceMatcher, createdAtOf, isSubagentHeader, pathWithin } from './s
 export const name = 'session-relay'
 export const inject = ['tools', 'tokenMeter', 'llm']
 /** Keep in sync with package.json (the packaging test asserts it). */
-export const version = '0.7.0'
+export const version = '0.7.1'
 export const REPOSITORY_URL = 'https://github.com/joypatmos/dsh-session-relay'
 export const START_DELAY_MS = 30_000
 const DECISION_MAP_LIMIT = 5_000
@@ -1132,7 +1135,11 @@ export function mount(ctx, config, options = {}) {
       if (target === null) return next()
       const message = buildFailoverMessage({ from: provider, to: target, code: failure?.code })
       agent.model.select({ provider: target.provider, model: target.model, reasoningEffort: target.effort })
-      agent.followup(message)
+      // This listener answers no `{ kind: 'retry' }`: the loop closes the failed
+      // step as terminal, and a retry would reuse the step's fixed selection
+      // anyway (the route that just failed). The notice therefore must reach
+      // the *next* turn — see `continueAfterFailover`.
+      const resume = continueAfterFailover({ agent, message, signal: payload?.signal, sessionId, cwd: header?.cwd, workspaceId: workspace.workspaceId, target, code: failure?.code })
       failoverCounts.set(sessionId, attempts + 1)
       stats.append({
         kind: 'failover',
@@ -1144,13 +1151,20 @@ export function mount(ctx, config, options = {}) {
         from: provider,
         to: target,
         code: failure?.code,
-        meta: { fromModel: failedModel ?? '', fromModelKnown: failedModel !== null, exactRoute },
+        meta: { fromModel: failedModel ?? '', fromModelKnown: failedModel !== null, exactRoute, resume },
       })
       return undefined
     } catch (error) {
       safeWarn(ctx, 'session-relay: failover failed', error)
       return next()
     }
+  })
+
+  // A session resumed or reopened with a failover notice still in its inbox
+  // was left idle by the 0.7.0 failover (queued from inside the failing turn,
+  // which cannot wake the driver). Re-queueing the notice is the wake.
+  ctx.on('agent/created', (payload) => {
+    resumePendingFailover(payload?.agent, 'created')
   })
 
   ctx.on('loader/volatile-update', () => {
@@ -1171,6 +1185,167 @@ export function mount(ctx, config, options = {}) {
       // A surface marker alone is not proof: re-check the handoff/approval sha.
       return verifyBootstrap({ root: workspace.root, cwd, prompt, approvalSuffix: cfg.policy.approvalSuffix }) !== null
     })
+  }
+
+  // --- failover continuation ---------------------------------------------
+
+  /**
+   * Hand the failover notice to the session so that the next turn continues
+   * on the route just selected. DSH's loop only latches a wake for a driver in
+   * maintenance or already aborted; a live driver "claims queued work itself"
+   * at its next turn boundary — but the failing turn never reaches one: this
+   * listener leaves the failure terminal, so the turn closes with an error and
+   * the driver goes idle with the notice parked in `next-turn` (the stuck
+   * shape of 0.7.0). So the notice waits for quiescence: once `whenIdle()`
+   * resolves, `followup()` finds an idle driver and opens the next turn, which
+   * claims the notice and runs on the new route.
+   *
+   * Returns the delivery mode for the ledger: `deferred`, or `immediate` when
+   * the host exposes no `whenIdle()` or it answers no promise (the notice is
+   * queued at once, as before). A mount released before the turn closes parks
+   * the notice the same way instead of dropping it.
+   */
+  function continueAfterFailover({ agent, message, signal, sessionId, cwd, workspaceId, target, code }) {
+    if (typeof agent.whenIdle !== 'function') {
+      agent.followup(message)
+      return 'immediate'
+    }
+    let idle
+    try {
+      idle = agent.whenIdle()
+    } catch (error) {
+      safeWarn(ctx, 'session-relay: failover resume unavailable; the notice is queued for the next turn', error)
+      agent.followup(message)
+      return 'immediate'
+    }
+    if (typeof idle?.then !== 'function') {
+      // A `whenIdle()` that answers no promise is no proof of quiescence:
+      // queue at once, as 0.7.0 did, instead of resuming a turn that may
+      // still be failing.
+      safeWarn(ctx, 'session-relay: failover resume: whenIdle() answered no promise; the notice is queued for the next turn')
+      agent.followup(message)
+      return 'immediate'
+    }
+    Promise.resolve(idle).then(
+      () => resumeFailover({ agent, message, signal, trigger: 'idle', sessionId, cwd, workspaceId, target, code }),
+      (error) => {
+        // The driver's settlement is unknowable: park the notice the way 0.7.0
+        // did, so the user's next message still carries it.
+        safeWarn(ctx, 'session-relay: failover resume waits for the next turn', error)
+        parkFailover(agent, message)
+      },
+    ).catch(error => safeWarn(ctx, 'session-relay: failover resume failed', error))
+    return 'deferred'
+  }
+
+  /**
+   * Re-queue the failover notice once the failed turn has closed, and record
+   * it. Runs from a promise callback, so nothing here may throw.
+   */
+  function resumeFailover({ agent, message, signal, trigger, sessionId, cwd, workspaceId, target, code }) {
+    // The user stopped the failing turn: a resume would run behind their back.
+    if (signal?.aborted) return
+    if (disposed) {
+      // The mount was released while the failed turn was closing: hand the
+      // notice over the way 0.7.0 did (no ledger row), so the next mount's
+      // sweep — or the user's next message — still carries it.
+      parkFailover(agent, message)
+      return
+    }
+    try {
+      agent.followup(message)
+    } catch (error) {
+      safeWarn(ctx, 'session-relay: failover resume failed', error)
+      return
+    }
+    try {
+      recordResume({ message, trigger, sessionId, cwd, workspaceId, target, code })
+    } catch (error) {
+      // The notice is already handed over; only the ledger row is lost.
+      safeWarn(ctx, 'session-relay: failover resume could not be recorded', error)
+    }
+  }
+
+  /**
+   * Queue the notice for a driver whose state the plugin cannot vouch for,
+   * without a ledger row: the next mount's sweep or the user's next message
+   * carries it.
+   */
+  function parkFailover(agent, message) {
+    try {
+      agent.followup(message)
+    } catch { /* the agent is gone: the ledger already holds the switch */ }
+  }
+
+  /**
+   * Ledger row of one handed-over resume. `target` is the route the resumed
+   * turn runs on when known (the failover's choice, or the sweep's
+   * `agent.model.current()`); the notice's `relay-meta` `to` is the fallback.
+   */
+  function recordResume({ message, trigger, sessionId, cwd, workspaceId, target, code }) {
+    const meta = parseMeta(textOf(message)) ?? {}
+    // `to` is `<provider>/<model>`; only the first slash separates them (a
+    // model id may carry slashes of its own).
+    const slash = typeof meta.to === 'string' ? meta.to.indexOf('/') : -1
+    const provider = slash > 0 ? meta.to.slice(0, slash) : ''
+    const model = slash >= 0 ? meta.to.slice(slash + 1) : ''
+    stats.append({
+      kind: 'failover_resume',
+      key: `failover_resume#${message.id}`,
+      origin: 'live',
+      sessionId,
+      cwd,
+      workspaceId,
+      provider: target?.provider ?? (provider || undefined),
+      model: target?.model ?? (model || undefined),
+      meta: { trigger, code: code ?? (typeof meta.code === 'string' ? meta.code : undefined) },
+    })
+  }
+
+  /**
+   * The resume sweep for an agent whose inbox still holds a failover notice:
+   * re-queue that same notice through `followup()`, which wakes an idle driver
+   * — or, while the agent is still being created (DSH holds waking input until
+   * `agent/created` settles), latches the wake DSH releases right after. Only
+   * the plugin's own notice is touched; everything else pending is left alone.
+   *
+   * @returns {boolean} whether a resume was handed to the driver.
+   */
+  function resumePendingFailover(agent, trigger) {
+    try {
+      const cfg = get()
+      if (disposed || !cfg.enabled || !cfg.autoFailover) return false
+      const header = agent?.session?.header
+      if (cfg.excludeSubagents && isSubagentHeader(header)) return false
+      const workspace = matcher.match(header?.cwd)
+      if (!workspace.matched) return false
+      if (typeof agent.inbox?.remove !== 'function' || typeof agent.followup !== 'function') return false
+      const pending = pendingFailover(agent)
+      if (pending === undefined || typeof pending.id !== 'string') return false
+      const position = agent.inbox.nextTurn.findIndex(message => message?.id === pending.id)
+      // Remove before re-queueing: a turn claims one queued prompt, so a
+      // second copy would spend an extra turn on the same notice.
+      if (position === -1 || !agent.inbox.remove(pending.id)) return false
+      try {
+        agent.followup(pending)
+      } catch (error) {
+        // The session must not lose its continuation: put the notice back.
+        try {
+          agent.inbox.splice('next-turn', Math.min(position, agent.inbox.nextTurn.length), 0, [pending])
+        } catch { /* the agent is gone; the ledger keeps the switch */ }
+        throw error
+      }
+      // The route the resumed turn actually runs on is the selection the
+      // switch recorded (`current()` answers that pending projection). The
+      // notice's own `relay-meta` is only the fallback: a 0.7.0 notice carries
+      // a provider id mangled by the old ASCII `metaToken` (`智谱-glm-b` →
+      // `-glm-b`), which must not reach the ledger.
+      recordResume({ message: pending, trigger, sessionId: agent.session.id, cwd: header?.cwd, workspaceId: workspace.workspaceId, target: currentRouteOf(agent) })
+      return true
+    } catch (error) {
+      safeWarn(ctx, 'session-relay: pending failover resume failed', error)
+      return false
+    }
   }
 
   // --- tools ---------------------------------------------------------------
@@ -1415,7 +1590,7 @@ export function mount(ctx, config, options = {}) {
       description:
         'Read the relay statistics ledger. action=summary returns the totals and the by-day / by-workspace / by-reviewer breakdown of a range '
         + '(24h | 7d | 30d | all); action=sessions lists monitored sessions; action=ledger returns the newest events (relay_due, bootstrap_grant, '
-        + 'workspace_grant, bootstrap_seen, failover, reviewer_pick, decision_nudge). Handoffs come from the on-disk handoff scan, never from bootstrap events.',
+        + 'workspace_grant, bootstrap_seen, failover, failover_resume, reviewer_pick, decision_nudge). Handoffs come from the on-disk handoff scan, never from bootstrap events.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -1573,6 +1748,17 @@ export function mount(ctx, config, options = {}) {
     } catch {
       /* an inactive context owns no timers: nothing to register */
     }
+  }
+
+  // Agents that were already live before this mount (a plugin reload keeps
+  // them) get the same sweep as the ones created afterwards.
+  try {
+    const agents = typeof ctx.get === 'function' ? ctx.get('agents') : null
+    if (agents && typeof agents.list === 'function') {
+      for (const agent of agents.list()) resumePendingFailover(agent, 'mount')
+    }
+  } catch (error) {
+    safeWarn(ctx, 'session-relay: failover resume sweep failed', error)
   }
 
   return {

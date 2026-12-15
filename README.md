@@ -9,7 +9,7 @@
 并把生效范围、三条阈值与复核方候选做成可配置项，配一个带统计与台账的侧边栏面板。
 
 - **守卫**：达到硬线时注入一条接力提醒；bootstrap 会话经 handoff、审批记录与复核回执的 sha256 绑定校验后
-  自动授予完全访问，宿主授权文件里列出的工作区路径也可直接授予；路由失败时按 A → B → C 做有界故障转移。
+  自动授予完全访问，宿主授权文件里列出的工作区路径也可直接授予；路由失败时按 A → B → C 做有界故障转移，切换后自动继续。
 - **一切可调**：生效工作区（路径前缀 / `project.yaml` 项目标记）、软线 / 硬线 / 紧急线、复核方候选与选择策略。
   保存后热生效，不用重启。
 - **有据可查**：按日 / 会话 / 工作区 / 复核方的统计、事件台账、HANDOFF 文件台账，
@@ -224,7 +224,7 @@ plugin_manager install_bundle <plugin-dir>
 `dsh-session-relay` 是另一个不相关的插件，不要安装它。让 DSH 里的 agent 执行：
 
 ```
-plugin_manager install_bundle @joypatmos/dsh-session-relay@0.7.0
+plugin_manager install_bundle @joypatmos/dsh-session-relay@0.7.1
 ```
 
 从 0.4.2 起，npm 包名与仓库里的 `package.json` 一致；在此之前本地安装的包名是不带 scope 的
@@ -349,8 +349,23 @@ bootstrap 审批门禁只在**下一会话启动（turn 1 / step 1）时**才执
 ### 路由故障转移（`agent/request-error`）
 
 只对**已校验的 bootstrap 会话**生效：遇到路由类失败（配额、鉴权、限流、凭据、传输、5xx 等）时，
-沿配置的 Lead 链向后找第一个已注册的路由并切换，再追加一条后续消息让模型继续，记 `failover`。
-每个会话最多切换 `maxFailovers` 次（默认 2）。非路由类错误不切换；链尾不再切换。
+沿配置的 Lead 链向后找第一个已注册的路由并切换，记 `failover`；失败回合一关闭，就自动开启下一回合让模型按新路由继续，
+记 `failover_resume`。每个会话最多切换 `maxFailovers` 次（默认 2）。非路由类错误不切换；链尾不再切换。
+
+**切换后自动继续**：DSH 的 loop 只在驱动处于 maintenance 或已中止时才锁存唤醒，正在运行的驱动会在下一个回合边界自行领取队列——
+而失败的回合到不了那个边界（监听器不返回 `{ kind: 'retry' }`，失败保持终端，`turn/end` 以 error 收尾），所以 0.7.0 在失败回合里
+`followup()` 排队的那条通知只会停在 `next-turn` 收件箱里，会话就此卡住。`{ kind: 'retry' }` 也不行：重试复用 step 已固定的选择，
+仍打到刚失败的路由。现在通知等待 `agent.whenIdle()`：驱动一空闲，就从空闲状态把**同一条**通知 `followup()` 进去——这会唤醒驱动
+开启下一回合，领取通知并按新路由继续（宿主没有 `whenIdle()`、它同步抛错或返回的不是 promise 时退回立即排队）。失败回合被用户停止
+（signal 已中止）时不续跑；挂载在失败回合关闭前被释放（插件卸载 / 升级）时，通知按 0.7.0 的方式排队且不记续跑，下一次挂载扫描仍能捞回。
+插件挂载时与每个会话的 `agent/created` 各做一次扫描：此前卡住、收件箱里仍停着本插件的 `[DSH-RELAY-FAILOVER]` 通知的会话，
+先移除再重新排队同一条通知（创建期间 DSH 会锁存唤醒并在创建完成后释放；空闲驱动立即开启回合），收件箱里其他消息不动；
+扫描记的 `failover_resume` 以 `agent.model.current()`（切换时记下的 pending 选择）为续跑路由，取不到时才回退通知自带的 `relay-meta`
+（0.7.0 写下的通知里 provider 被 ASCII `metaToken` 截成 `-glm-b`）。
+
+**已知边界**：`failover_resume` 记的是「通知已交给 `followup()`」而不是「已被领取」——挂载扫描遇到仍在运行的会话时只排队，该回合若被用户
+停止（收件箱被清空），通知随之丢失。续跑通知排在用户已排进 `next-turn` 的消息之后（每回合只领取一条）：若那一回合以非路由错误结束
+或被停止，通知会再次停在收件箱，直到下一次输入才被领取。扫描的「先移除再排队」是两次独立的收件箱写入，中间崩溃会丢通知。
 
 Lead 链来自「设置 → Lead 指挥链」（默认即下表三组，顺序可改）。同一 provider 配置多个模型时，按 `current()`
 返回的实际失败 model 精确定位，**不会**重选刚失败的模型；只有当前 model 无法确定时才回退到该 provider 的第一条候选，
@@ -606,7 +621,8 @@ curl -s -X POST -H 'content-type: application/json' -H "Origin: <gui-url>" \
 | `bootstrap_grant` | **仅实时**：handoff、审批记录与复核回执按 sha256 完整绑定，并已授予完全访问 |
 | `workspace_grant` | **仅实时**：命中的规则路径列在宿主授权文件里，会话被切到 `danger-full-access`。每会话首次一条（key `workspace_grant#<sessionId>`；remount 后再次授予会被同一 key 去重），`meta.ruleId` 是授予所依据的规则 id。会话已是完全权限时只标记、不记这一条 |
 | `bootstrap_seen` | **仅回填**：日志里出现了 bootstrap 提示词。日志无法证明提权发生过，所以只记「看到」 |
-| `failover` | 一次路由切换 |
+| `failover` | 一次路由切换（`meta.resume`：`deferred` 等待失败回合关闭后续跑 / `immediate` 宿主无 `whenIdle()`，立即排队） |
+| `failover_resume` | **仅实时**：切换后自动继续——通知已交给 `followup()` 一次即记一条（不代表已被领取；key `failover_resume#<通知 id>`；`provider` / `model` 为续跑所用路由：切换目标，或扫描时 `agent.model.current()` 的 pending 选择，取不到才回退通知的 `relay-meta`；`meta.trigger` 为 `idle` 失败回合结束后 / `created` 会话重新打开时 / `mount` 插件重新加载时；`meta.code` 为触发切换的失败码）。不计入「故障转移」次数 |
 | `reviewer_pick` | `relay_reviewers pick` 成功一次 |
 | `handoff_seen` | **仅实时**：bootstrap 审批门禁拒绝自动提权（`meta.gate=deny`、`meta.code`、`meta.reasons` 计数）。不参与交接 KPI |
 | `decision_nudge` | **仅实时**：`agent/turn-stopping` 回合末催办成功一次（key `decision_nudge#<sessionId>#<turn>`，`meta.turn` 为回合号） |
@@ -667,7 +683,7 @@ sha256 只覆盖前 512 KB（超出时标为「部分哈希」）。同目录的
   `api.github.com` 请求本仓库的最新 Release（不带凭据、Cookie 或会话数据，失败不自动重试，结果缓存 10 分钟，
   受 GitHub 每小时 60 次的匿名限额约束）；不点击就不会有任何请求。其他联网只发生在「探测」调用宿主的
   `llm.listModels()` / `llm.listProviders()` 时，是否联网取决于对应 provider 的适配器；插件从不发起模型推理调用。
-- **对会话的影响**：达到硬线时插件会向当前 step 追加一条提醒消息，故障转移后追加一条后续消息。关闭 `enabled` 或卸载插件后不再有这两种消息。
+- **对会话的影响**：达到硬线时插件会向当前 step 追加一条提醒消息；故障转移后在失败回合关闭时把一条后续消息排进下一回合并自动开启它。关闭 `enabled` 或卸载插件后不再有这两种消息。
 
 ## 已知限制与 Backlog
 
@@ -676,7 +692,7 @@ sha256 只覆盖前 512 KB（超出时标为「部分哈希」）。同目录的
 - 复核方、Lead 与 worker 的「探测」只是目录可见，额度、凭据、思考档位均未验证。
 - Lead 链与各路由的思考档在「设置 → Lead 指挥链」配置，默认即原来的 A / B / C；`lead.strategy` 默认 `inherit`，不会擅自改会话模型。
 - 软线只用于 `relay_status` 的状态展示。
-- 故障转移只对已校验的 bootstrap 会话生效；同一 provider 多模型时按实际失败 model 定位，无法确定时才回退并记台账。
+- 故障转移只对已校验的 bootstrap 会话生效；同一 provider 多模型时按实际失败 model 定位，无法确定时才回退并记台账。切换后会自动开启下一回合并消耗新路由的额度；用户在失败回合里按下停止则不续跑。
 - **`worker.enabled` 默认开启**：升级后命中工作区的 `relay_due` 会多一行分工提示；没有 `智谱-glm-a` / `智谱-glm-b` 时请改候选或关闭。
 - 工作区「完全权限」只认宿主授权文件里的**精确路径**，且只能授权 `path` 规则；文件必须由用户维护，插件不提供
   创建或修改它的入口。它同样不经审批门禁，见[安全与隐私](#安全与隐私)。
@@ -797,7 +813,7 @@ npm test        # 只跑测试：node --test test/*.test.mjs
 | `test/decision.test.mjs` | 决策约束每回合首步注入与去重、中途挂载、跨挂载会话面幂等、独立 `source.kind` 不压制 `relay_due`、回合末终态催办（历史 ask 不免疫 / 精确完成句免催 / 完成句埋在长文不免催 / 至多一次尝试 / 无 assistant 与 20,000 安全上限、空洞、异常跳过告警 / 5,000 Map 淘汰）、配置与 `relay_status` / 原生 schema |
 | `test/bootstrap.test.mjs` | 绑定提权与事件、多轮复核、篡改 / 伪造 sha / 审批不符 / 缺失 / 超大、回执负例、旧弱审批拒绝、handoff / 回执 / 审批的路径越界与 symlink、归档回退、deny 不抑制 `relay_due` |
 | `test/handoff-gate.test.mjs` | 终审块解析（多轮 / 末块优先 / 无 fence）、完整 sha 校验、unbound、字段级多原因 |
-| `test/failover.test.mjs` | A → B → C、次数上限、非路由错误不切换、`relay_route` 白名单 |
+| `test/failover.test.mjs` | A → B → C、次数上限、非路由错误不切换、`relay_route` 白名单；切换后等待 `whenIdle()` 自动续跑、用户停止不续跑、`agent/created` 与挂载扫描解锁已卡住的会话、`relay-meta` Unicode |
 | `test/stats.test.mjs` | 追加 / 轮转 / 裁剪、聚合与范围、`activeMs`、实时 + 强制回填不双计 |
 | `test/zstd-frames.test.mjs` | 单帧 / 多帧 / 截断尾帧 / 伪魔数 |
 | `test/backfill.test.mjs` | 多帧日志解析、水位、重复回填、`bootstrap_seen`、真实会话库只读抽样（没有时跳过） |

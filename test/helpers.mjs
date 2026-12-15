@@ -237,6 +237,7 @@ export function makeCtx(options = {}) {
     preset = 'workspace-write',
     grantFails = false,
     webServer,
+    agents,
   } = options
   const listeners = new Map()
   const tools = new Map()
@@ -315,6 +316,8 @@ export function makeCtx(options = {}) {
         }
       }
       if (name === 'configEditor') return editor
+      // The live agent registry, when a test mounts with already-live agents.
+      if (name === 'agents') return agents
       return undefined
     },
     fiber: entry === undefined ? undefined : { entry },
@@ -395,8 +398,68 @@ export function fakeWebServer({ origin = null } = {}) {
 
 // --- fake agent ------------------------------------------------------------
 
-/** A fake agent bound to one session. `surface` holds session-log events; `events` appends extra events (e.g. tool/call, turn/start). */
-export function makeAgent({ cwd, surface = [], events: extraEvents, seq, steer, selected, header = {}, id = 'session-fixture-1', createdAt } = {}) {
+/**
+ * Fake `Inbox` of DSH 0.2.2-rc.5: the two pending lists plus the structural
+ * mutations the plugin may use. `removals` records every `remove()` answer.
+ */
+export function fakeInbox({ nextTurn = [], nextStep = [] } = {}) {
+  const state = { 'next-turn': [...nextTurn], 'next-step': [...nextStep] }
+  const removals = []
+  const inbox = {
+    state,
+    removals,
+    get nextTurn() {
+      return state['next-turn']
+    },
+    get nextStep() {
+      return state['next-step']
+    },
+    get hasPending() {
+      return state['next-turn'].length > 0 || state['next-step'].length > 0
+    },
+    remove(messageId) {
+      for (const target of ['next-step', 'next-turn']) {
+        const index = state[target].findIndex(message => message?.id === messageId)
+        if (index === -1) continue
+        state[target].splice(index, 1)
+        removals.push(messageId)
+        return true
+      }
+      removals.push(messageId)
+      return false
+    },
+    splice(target, start, deleteCount, inserted) {
+      return state[target].splice(start, deleteCount, ...inserted)
+    },
+    append(target, message) {
+      state[target].push(message)
+    },
+    prepend(target, message) {
+      state[target].unshift(message)
+    },
+    replace(messageId, newMessage) {
+      for (const target of ['next-step', 'next-turn']) {
+        const index = state[target].findIndex(message => message?.id === messageId)
+        if (index === -1) continue
+        state[target][index] = newMessage
+        return true
+      }
+      return false
+    },
+    clear() {
+      state['next-step'].length = 0
+      state['next-turn'].length = 0
+    },
+  }
+  return inbox
+}
+
+/**
+ * Fake agent bound to one session. `surface` holds session-log events; `events` appends extra events (e.g. tool/call, turn/start).
+ * `idle` is the promise `whenIdle()` answers (a host that exposes it); `inbox`
+ * is a fake `Inbox` (see `fakeInbox`), omitted unless given.
+ */
+export function makeAgent({ cwd, surface = [], events: extraEvents, seq, steer, selected, header = {}, id = 'session-fixture-1', createdAt, idle, inbox } = {}) {
   const eventMap = new Map()
   const surfaceNodes = []
   surface.forEach((event, index) => {
@@ -455,6 +518,12 @@ export function makeAgent({ cwd, surface = [], events: extraEvents, seq, steer, 
       steers.push(message)
     }
   }
+  if (idle !== undefined && idle !== null) {
+    // A host that exposes `whenIdle()`: the promise settles when the test says so.
+    agent.whenIdle = () => idle
+    agent.status = 'idle'
+  }
+  if (inbox !== undefined && inbox !== null) agent.inbox = inbox
   return agent
 }
 

@@ -10,6 +10,34 @@
 - 复核方的真实额度 / 凭据探测（需要发起真实调用）。
 - `round-robin` 复核方策略（Lead 链已有 `round-robin`）。
 - 非 loopback 部署下的鉴权与显式放行。
+- 故障转移续跑的收尾（0.7.1 复核 P2 #5 / #6 与线上观察）：挂载扫描跳过仍在运行的会话（需要宿主公开 running 指示器）；扫描改为单次收件箱写入（替换而非「移除 + 排队」），避免中间崩溃丢通知与一次并不存在的「取消」事件；续跑通知因用户已排队消息而再次滞留时，于下一次 idle 复核补发（按通知 id 去重）；链尾失败而前面的路由已恢复可用时环形回退到最前的可用路由（0.7.1 线上：A 恢复后两个会话仍停在限流的 B 上，需手动切回）。
+
+## [0.7.1] - 2026-12-15
+
+### 修复
+
+- **路由切换后自动继续，不再卡住**：0.7.0 的故障转移在 `agent/request-error` 里切换路由后立刻 `agent.followup()` 排队通知。但 DSH 的 loop 只在驱动处于 maintenance 或已中止时才锁存唤醒，正在运行的驱动会在下一个回合边界自行领取队列——而失败的回合到不了那个边界：监听器不返回 `{ kind: 'retry' }`，失败保持终端，`turn/end` 以 error 收尾，驱动带着停在 `next-turn` 收件箱里的通知进入空闲，会话就此卡住，直到用户再输入一条消息。两个 bootstrap 会话（`session-6590126c…`、`session-17093366…`）在 `智谱-glm-a` 触发 429 `RATE_LIMIT`（5 小时用量上限）后同时复现。`{ kind: 'retry' }` 也救不了：重试复用 step 已固定的选择，仍会打到刚失败的路由。现在切换路由后通知等待 `agent.whenIdle()`：失败回合一关闭，就从空闲状态把同一条通知 `followup()` 进去——这会唤醒驱动开启下一回合，领取通知并按新路由继续；宿主没有 `whenIdle()`、它同步抛错或返回的不是 promise 时退回 0.7.0 的立即排队（无法证明驱动已静默，就不在可能仍在失败的回合上续跑），`whenIdle()` 拒绝时通知仍排队但记为未续跑。失败回合被用户停止（signal 已中止）时不续跑；挂载在失败回合关闭前被释放（插件卸载 / 升级）时，通知同样按 0.7.0 的方式排队、不记续跑，而不是被静默丢弃——下一次挂载扫描仍能捞回。
+- **已知边界（记录在案，Backlog 跟进）**：`failover_resume` 记的是「通知已交给 `followup()`」而非「已被领取」——挂载扫描遇到仍在运行的会话时只排队，该回合若被用户停止（收件箱被清空）通知随之丢失；续跑通知排在用户已排进 `next-turn` 的消息之后（每回合只领取一条），若那一回合以非路由错误结束或被停止，通知会再次停在收件箱直到下一次输入；扫描的「先移除再排队」是两次独立的收件箱写入，中间崩溃会丢通知。
+- **已卡住的会话自动解锁**：`agent/created`（会话恢复 / 重新打开）与插件挂载时各做一次扫描：已命中工作区、已启用故障转移的会话，若 `next-turn` 收件箱里仍停着本插件的 `[DSH-RELAY-FAILOVER]` 通知，就先移除再用 `followup()` 重新排队同一条（创建期间 DSH 会锁存唤醒并在创建完成后释放；空闲驱动则立即开启回合）；收件箱里其他消息、没有 id 的消息、他人写的带标记消息一律不动；重新排队失败时把通知放回原位。子代理与其他工作区不扫描。
+- **`relay-meta` 保留 Unicode provider**：`metaToken` 的 `\w` 只认 ASCII，`智谱-glm-a` 被写成 `-glm-a`，回填得到的台账 `from` / `to` 因此失真；现改为保留任意文字的字母与数字（`\p{L}\p{N}`），标点白名单与 80 字符上限不变。
+
+### 新增
+
+- **事件类型 `failover_resume`**（仅实时）：切换后自动继续——通知已交给 `followup()` 一次即记一条（不代表已被领取），key `failover_resume#<通知 id>`，`provider` / `model` 为续跑所用路由（切换目标，或扫描时 `agent.model.current()` 的 pending 选择，取不到才回退通知的 `relay-meta`），`meta.trigger` 为 `idle`（失败回合结束后）/ `created`（会话重新打开时）/ `mount`（插件重新加载时），`meta.code` 为触发切换的失败码；不计入「故障转移」次数。`failover` 事件新增 `meta.resume`（`deferred` / `immediate`）。
+- 台账新增「切换后续跑」/「Failover resume」标签、筛选与详情文案（中英同步；未知 `meta.trigger` 原样显示）。
+
+### 测试
+
+- 新增 host 用例：切换后通知在 `whenIdle()` 前不排队、空闲后同一条通知唤醒并记 `failover_resume`；A → B → C 每次切换各续跑一次、链尾保持终端；用户停止 / 已中止信号不续跑；无 `whenIdle` / 同步抛错 / 返回非 promise（`undefined`、`null`）退回立即排队，裸 thenable 仍按 promise 等待；`whenIdle` 拒绝时通知停在队列且不记续跑；`followup` 抛错只告警；挂载释放后（`whenIdle` 兑现或拒绝）通知排队、不记续跑；`relay-meta` Unicode；`agent/created` 与挂载扫描（只动本插件通知、无 id / 他人消息不动、重新排队失败放回原位、`enabled` / `autoFailover` / 工作区 / 子代理排除、无注册表不告警；扫描台账的路由取自 `agent.model.current()`，0.7.0 写下、provider 被 ASCII `metaToken` 截成 `-glm-b` 的旧格式通知不再污染台账，取不到时回退 `relay-meta`）；`failover_resume` 为已知类型。
+- 新增 client 用例：`failover_resume` 中英渲染、`meta.trigger` 标签与未知 trigger 回退；`kind.` / `resumeTrigger.` 字典键同步；host-wiring 监听器列表加入 `agent/created`。
+- 完整套件 `npm run check`：376 tests / 20 files，**已知失败 1 条**（`test/packaging.test.mjs` 的 hygiene 断言「仓库不携带宿主路径…」），其余 0 fail。该失败来自 8 条宿主路径发现，全部落在未跟踪、受审批 sha 绑定的交接材料 `docs/relay/HANDOFF_20261215_1100_a2e8b608*.md`（5 条）与 `docs/relay/HANDOFF_20261215_1218_5adb3e6d*.md`（3 条），改动前即存在，与本次代码无关。
+
+### 升级注意
+
+- **行为变化**：命中工作区的 bootstrap 会话在路由故障转移后会自动开启下一回合并消耗新路由额度，不再等待用户输入；用户在失败回合里按下停止则不续跑。
+- **插件重新加载或 DSH 重启后**，此前卡住且仍开着（或被重新打开）的会话会自动续跑一次（台账记 `failover_resume`，`meta.trigger` 为 `mount` / `created`）。
+- **新增事件类型 `failover_resume`**：回滚到 0.7.0 时旧版本加载台账会把这类行当作未知类型丢弃，不影响其余数据。
+- 安装：`plugin_manager install_bundle <仓库目录>` 或 `@joypatmos/dsh-session-relay@0.7.1`，然后重启 DSH；继续用 `link:` 指向本仓库时同样需要重启（或重新加载插件）。
 
 ## [0.7.0] - 2026-12-15
 

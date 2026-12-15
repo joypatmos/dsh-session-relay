@@ -1132,7 +1132,8 @@ describe('client.js: locale dictionaries', () => {
     const literal = [...code.matchAll(/\bt\('([^']+)'/g)].map(match => match[1])
     const groups = {
       'range.': ['24h', '7d', '30d', 'all'],
-      'kind.': ['relay_due', 'bootstrap_grant', 'workspace_grant', 'bootstrap_seen', 'failover', 'reviewer_pick', 'handoff_seen', 'decision_nudge'],
+      'kind.': ['relay_due', 'bootstrap_grant', 'workspace_grant', 'bootstrap_seen', 'failover', 'failover_resume', 'reviewer_pick', 'handoff_seen', 'decision_nudge'],
+      'resumeTrigger.': ['idle', 'created', 'mount'],
       'v.': ['required', 'integer', 'range', 'step', 'softBelowHard', 'hardBelowEmergency', 'tooMany', 'absolutePath', 'duplicate', 'pattern', 'tooLong', 'enum', 'atLeastOne', 'noneEnabled'],
       'threshold.preset.': ['default', 'early', 'late'],
       'refresh.': ['off', '5000', '15000', '30000', '60000', 'custom'],
@@ -2286,7 +2287,7 @@ describe('client.js: full access (read-only host authorization)', () => {
     try {
       let tree = await openTab(own, 'ledger')
       const filter = byProp(tree, 'name', 'ledger.kind')[0]
-      assert.deepEqual(filter.children.map(text), ['全部类型', '接力触发', '提权', '工作区提权', 'bootstrap（日志）', '故障转移', '选定复核方', '交接记录', '决策催办'])
+      assert.deepEqual(filter.children.map(text), ['全部类型', '接力触发', '提权', '工作区提权', 'bootstrap（日志）', '故障转移', '切换后续跑', '选定复核方', '交接记录', '决策催办'])
       const rows = byType(byClass(tree, 'sr-table')[1], 'tbody')[0].children
       assert.equal(rows.length, 8)
       const row = rows.find(node => flatText(node).includes('工作区提权'))
@@ -2388,6 +2389,40 @@ describe('client.js: full access (read-only host authorization)', () => {
       assert.deepEqual([...new Set(own.host.missingKeys)], [])
     } finally {
       events.pop()
+    }
+    own.renderer.unmount()
+  })
+
+  it('ledger renders failover_resume in zh and en, labelling the trigger and falling back to an unknown one', async () => {
+    const own = createWorld()
+    events.push(
+      {
+        v: 1, id: 'evt-fr', at: NOW - 10_000, kind: 'failover_resume', sessionId: SESSION_ALPHA, cwd: '/workspace/demo', workspaceId: 'ws-demo-path',
+        key: 'failover_resume#notice-1', origin: 'live', provider: '智谱-glm-b', model: 'glm-5.4', meta: { trigger: 'idle', code: 'RATE_LIMIT' },
+      },
+      {
+        v: 1, id: 'evt-fr-2', at: NOW - 5_000, kind: 'failover_resume', sessionId: SESSION_ALPHA, cwd: '/workspace/demo', workspaceId: 'ws-demo-path',
+        key: 'failover_resume#notice-2', origin: 'live', provider: 'ollama-b', model: 'deepseek-v4.1-flash:1017', meta: { trigger: 'future' },
+      },
+    )
+    try {
+      let tree = await openTab(own, 'ledger')
+      const filter = byProp(tree, 'name', 'ledger.kind')[0]
+      change(filter, 'failover_resume')
+      tree = await own.settle()
+      const rows = byType(byClass(tree, 'sr-table')[1], 'tbody')[0].children
+      assert.equal(rows.length, 2)
+      assert.ok(rows.some(row => /切换后续跑.*切换后已自动继续：智谱-glm-b\/glm-5\.4（失败回合结束后）/.test(text(row))), flatText(tree))
+      assert.ok(rows.some(row => /切换后已自动继续：ollama-b\/deepseek-v4\.1-flash:1017（future）/.test(text(row))), flatText(tree))
+
+      own.host.setLanguage('en')
+      tree = await own.settle()
+      const english = byType(byClass(tree, 'sr-table')[1], 'tbody')[0].children
+      assert.ok(english.some(row => /Failover resume.*Resumed after the switch: 智谱-glm-b\/glm-5\.4 \(once the failed turn closed\)/.test(text(row))), flatText(tree))
+      assert.ok(english.some(row => /Resumed after the switch: ollama-b\/deepseek-v4\.1-flash:1017 \(future\)/.test(text(row))), flatText(tree))
+      assert.deepEqual([...new Set(own.host.missingKeys)], [])
+    } finally {
+      events.splice(-2, 2)
     }
     own.renderer.unmount()
   })

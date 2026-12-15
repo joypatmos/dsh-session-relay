@@ -19,7 +19,7 @@ A DeepSeek Harness plugin that tells the model to hand a session over to a fresh
 - **bootstrap 提权**：由 schedule 投递、且 handoff 文件、审批记录与复核回执按 sha256 完整绑定的会话，才会自动授予完全访问。
   路径做词法 + 实路径双重 containment 并拒绝符号链接；三类文件都有大小上限，打开时核对 `dev` / `ino`、读取时校验未变化。拒绝的只是自动提权。
   判定逻辑集中在 `src/handoff-gate.js`。
-- **路由故障转移**：路由失败时沿配置的 Lead 链有界切换（仅对已校验的 bootstrap 会话）；同一 provider 多模型时按实际失败 model 定位，不重选刚失败的模型。
+- **路由故障转移**：路由失败时沿配置的 Lead 链有界切换（仅对已校验的 bootstrap 会话）；同一 provider 多模型时按实际失败 model 定位，不重选刚失败的模型。失败回合关闭后自动开启下一回合按新路由继续（等待 `whenIdle()`，用户停止则不续跑）；插件加载与会话重新打开时解锁收件箱里仍停着切换通知的会话。
 - **统计与台账**：按日 / 会话 / 工作区 / 复核方的统计，事件台账与 HANDOFF 文件台账，可回填已有会话日志。
 - **检查更新**：设置页的只读按钮，按需请求 GitHub 最新 Release 并与当前版本比较；只展示、不下载，结果缓存 10 分钟。
 - **Agent 工具**：`relay_status`、`relay_route`、`relay_stats`、`relay_reviewers`、`relay_handoff_check`（只读封包前预检，与 bootstrap 门禁同口径，不授权、不写台账）、`relay_lead` 与 `relay_worker`（只读查看 Lead 策略与干活模型候选）。
@@ -73,7 +73,7 @@ A DeepSeek Harness plugin that tells the model to hand a session over to a fresh
   sha256 is granted full access. Paths pass lexical and realpath containment and may not be a symlink; all three
   files have a size cap and the read verifies they did not change. Only the auto-grant is denied, never execution.
   The decision lives in `src/handoff-gate.js`.
-- **Route failover**: bounded switching along the configured lead chain on a route failure, for verified bootstrap sessions only; with several models under one provider it locates the actual failing model and never reselects it.
+- **Route failover**: bounded switching along the configured lead chain on a route failure, for verified bootstrap sessions only; with several models under one provider it locates the actual failing model and never reselects it. Once the failed turn closes, the next turn opens by itself on the new route (it waits for `whenIdle()`; a turn the user stopped is not resumed), and a session whose inbox still parks the switch notice is unstuck when it is reopened or the plugin reloads.
 - **Update check**: a read-only Settings button asks GitHub for the latest release only when pressed; it displays the result and caches it for 10 minutes, and never downloads or installs anything.
 - **Statistics and ledgers**: by day / session / workspace / reviewer, an event ledger, a handoff document ledger, and a backfill of the existing session logs.
 - **Agent tools**: `relay_status`, `relay_route`, `relay_stats`, `relay_reviewers`, `relay_handoff_check` (a read-only pre-flight check that shares the bootstrap gate's binding rules; it grants nothing and writes no ledger entry), plus `relay_lead` and `relay_worker` (read-only views of the lead strategy and the worker candidates).
