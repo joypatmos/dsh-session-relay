@@ -63,7 +63,7 @@ import { WorkspaceMatcher, createdAtOf, isSubagentHeader, pathWithin } from './s
 export const name = 'session-relay'
 export const inject = ['tools', 'tokenMeter', 'llm']
 /** Keep in sync with package.json (the packaging test asserts it). */
-export const version = '0.7.1'
+export const version = '0.7.2'
 export const REPOSITORY_URL = 'https://github.com/joypatmos/dsh-session-relay'
 export const START_DELAY_MS = 30_000
 const DECISION_MAP_LIMIT = 5_000
@@ -1122,13 +1122,22 @@ export function mount(ctx, config, options = {}) {
       if (fromIndex < 0) fromIndex = chain.findIndex(route => route.provider === provider)
       const attempts = failoverCounts.get(sessionId) ?? 0
       if (fromIndex < 0 || attempts >= cfg.maxFailovers) return next()
+      // Walk forward from the failed route, then wrap to the front of the
+      // chain: the last candidate must not be a dead end when an earlier
+      // route has recovered (0.7.1 online: a session sat on a rate-limited B
+      // while A was back). `maxFailovers` still bounds the total, so two
+      // exhausted routes ping-pong at most until the cap.
+      const forward = chain.length - 1 - fromIndex
+      const ordered = [...chain.slice(fromIndex + 1), ...chain.slice(0, fromIndex)]
       let target = null
-      for (const route of chain.slice(fromIndex + 1)) {
+      let wrap = false
+      for (const [offset, route] of ordered.entries()) {
         // Never retry the route that just failed, even when the fallback had
         // to start from the provider's first candidate.
         if (failedModel !== null && route.provider === provider && route.model === failedModel) continue
         if (await routeAvailable(ctx, route)) {
           target = route
+          wrap = offset >= forward
           break
         }
       }
@@ -1151,7 +1160,7 @@ export function mount(ctx, config, options = {}) {
         from: provider,
         to: target,
         code: failure?.code,
-        meta: { fromModel: failedModel ?? '', fromModelKnown: failedModel !== null, exactRoute, resume },
+        meta: { fromModel: failedModel ?? '', fromModelKnown: failedModel !== null, exactRoute, resume, wrap },
       })
       return undefined
     } catch (error) {

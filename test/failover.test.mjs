@@ -88,17 +88,23 @@ test('A → B: a route failure of the lead route selects B and queues one follow
   assert.deepEqual(made.calls.listModels.slice(-3), ['ollama-b'], 'only the routes after the failed one are probed')
 })
 
-test('B → C: the second route fails over to the third, C itself stays terminal', async () => {
+test('B → C, then C wraps to A: the chain end is no longer a dead end', async () => {
   const { fail, agent, plugin } = setup()
   const own = agent()
   await fail(own, { provider: 'ollama-b', failure: { code: 'AUTH', message: 'bad key' } })
   assert.deepEqual(own.selections, [ROUTE_C])
   assert.ok(own.followups[0].content[0].text.includes('deepseek-account/deepseek-flash（max）'))
-  // C is the last route of the chain: its failure is delegated.
-  assert.equal(await fail(own, { provider: 'deepseek-account', failure: { code: 'SERVER', message: '5xx' } }), DELEGATED)
-  assert.equal(own.selections.length, 1)
-  assert.equal(own.followups.length, 1)
-  assert.equal(failoverEvents(plugin).length, 1)
+  assert.equal(failoverEvents(plugin)[0].meta.wrap, false, 'a forward switch is not a wrap')
+  // C is the last route of the chain: its failure wraps to the front.
+  await fail(own, { provider: 'deepseek-account', failure: { code: 'SERVER', message: '5xx' } })
+  assert.deepEqual(own.selections, [ROUTE_C, ROUTE_A])
+  assert.ok(own.followups[1].content[0].text.includes('ollama/deepseek-v4.1-flash:1017（high）'))
+  assert.equal(failoverEvents(plugin)[0].meta.wrap, true, 'the ledger records the wrap')
+  assert.equal(failoverEvents(plugin)[0].to.priority, 'A')
+  // The cap (2) is reached: A's own failure is delegated.
+  assert.equal(await fail(own, { provider: 'ollama', failure: QUOTA }), DELEGATED)
+  assert.equal(own.selections.length, 2)
+  assert.equal(failoverEvents(plugin).length, 2)
 })
 
 test('at most two switches: the full chain A → B → C is the limit', async () => {
@@ -121,6 +127,76 @@ test('at most two switches: the full chain A → B → C is the limit', async ()
   assert.equal(await off.fail(none, { provider: 'ollama', failure: QUOTA }), DELEGATED)
   assert.deepEqual(none.selections, [])
   assert.deepEqual(failoverEvents(off.plugin), [])
+})
+
+test('the chain wraps: B\'s failure selects A when B is the last route (two accounts, glm-b exhausted)', async () => {
+  // The 0.7.1 online shape: chain [A, B], the session on B, B answers 429
+  // RATE_LIMIT "已达到 5 小时的使用上限" while A is back.
+  const glmA = { provider: '智谱-glm-a', model: 'glm-5.4', label: 'A', effort: 'high' }
+  const glmB = { provider: '智谱-glm-b', model: 'glm-5.4', label: 'B', effort: 'high' }
+  const { fail, agent, made, plugin } = setup({
+    models: { '智谱-glm-a': [modelInfo('glm-5.4')], '智谱-glm-b': [modelInfo('glm-5.4')] },
+    config: { lead: { strategy: 'availability', candidates: [glmA, glmB] } },
+  })
+  const own = agent({ id: 'session-283997e5', idle: Promise.withResolvers().promise })
+  own.model.current = () => ({ provider: '智谱-glm-b', model: 'glm-5.4', reasoningEffort: 'high' })
+  const failure = { code: 'RATE_LIMIT', status: 429, message: '429: {"code":"1308","message":"已达到 5 小时的使用上限。您的限额将在 2026-12-17 12:07:48 重置。"}' }
+  assert.equal(await fail(own, { provider: '智谱-glm-b', failure }), undefined, 'the listener owns the recovery')
+  assert.deepEqual(own.selections, [{ provider: '智谱-glm-a', model: 'glm-5.4', reasoningEffort: 'high' }])
+  assert.deepEqual(made.calls.listModels, ['智谱-glm-a'], 'only the wrapped candidate is probed, never the failed one')
+  const [event] = failoverEvents(plugin)
+  assert.equal(event.from, '智谱-glm-b')
+  assert.equal(event.code, 'RATE_LIMIT')
+  assert.deepEqual(event.to, { provider: '智谱-glm-a', model: 'glm-5.4', priority: 'A' })
+  assert.deepEqual(event.meta, { fromModel: 'glm-5.4', fromModelKnown: true, exactRoute: true, resume: 'deferred', wrap: true })
+  assert.equal(event.sessionId, 'session-283997e5')
+  assert.equal(own.followups.length, 0, 'deferred: the notice waits for the failed turn to close')
+})
+
+test('the wrap is bounded: A ⇄ B ping-pongs at most to maxFailovers, then the failure is delegated', async () => {
+  const glmA = { provider: '智谱-glm-a', model: 'glm-5.4', effort: 'high' }
+  const glmB = { provider: '智谱-glm-b', model: 'glm-5.4', effort: 'high' }
+  const { fail, agent, plugin } = setup({
+    models: { '智谱-glm-a': [modelInfo('glm-5.4')], '智谱-glm-b': [modelInfo('glm-5.4')] },
+    config: { lead: { strategy: 'availability', candidates: [glmA, glmB] } },
+  })
+  const own = agent()
+  let select = { provider: '智谱-glm-b', model: 'glm-5.4', reasoningEffort: 'high' }
+  own.model.current = () => select
+  await fail(own, { provider: '智谱-glm-b', failure: QUOTA }) // B → A: the wrap
+  select = { provider: '智谱-glm-a', model: 'glm-5.4', reasoningEffort: 'high' }
+  await fail(own, { provider: '智谱-glm-a', failure: QUOTA }) // A → B: forward again (A is the chain's front)
+  assert.deepEqual(own.selections.map(route => route.provider), ['智谱-glm-a', '智谱-glm-b'])
+  assert.deepEqual(failoverEvents(plugin).map(event => event.meta.wrap), [false, true], 'newest first: A → B is forward, B → A was the wrap')
+  select = { provider: '智谱-glm-b', model: 'glm-5.4', reasoningEffort: 'high' }
+  assert.equal(await fail(own, { provider: '智谱-glm-b', failure: QUOTA }), DELEGATED, 'the cap ends the ping-pong')
+  assert.equal(own.selections.length, 2)
+  assert.equal(failoverEvents(plugin).length, 2)
+})
+
+test('a wrap never reselects the failed route and skips an unregistered one on the way', async () => {
+  // Chain [A, B, C]: C fails, A has no adapter, so the wrap passes A and lands on B.
+  const { fail, agent, made } = setup({ models: { 'ollama-b': [modelInfo('deepseek-v4.1-flash:1017')], 'deepseek-account': [modelInfo('deepseek-flash')] } })
+  const own = agent()
+  own.model.current = () => ({ provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: 'max' })
+  await fail(own, { provider: 'deepseek-account', failure: QUOTA })
+  assert.deepEqual(own.selections, [ROUTE_B])
+  assert.deepEqual(made.calls.listModels, ['ollama', 'ollama-b'], 'A is probed and skipped; C itself is never probed again')
+})
+
+test('a duplicate (provider, model) candidate under another id never reselects the failed route', async () => {
+  // The validator rejects duplicate ids, not duplicate provider/model pairs:
+  // a2 is the failed route in disguise, and the wrap would reach it once B
+  // (no adapter) is skipped.
+  const a1 = { id: 'a1', provider: 'p', model: 'm1', effort: 'high' }
+  const b = { id: 'b', provider: 'p2', model: 'm3', effort: 'max' }
+  const a2 = { id: 'a2', provider: 'p', model: 'm1', effort: 'high' }
+  const { fail, agent, plugin } = setup({ models: { p: [modelInfo('m1')] }, config: { lead: { strategy: 'availability', candidates: [a1, b, a2] } } })
+  const own = agent()
+  own.model.current = () => ({ provider: 'p', model: 'm1', reasoningEffort: 'high' })
+  assert.equal(await fail(own, { provider: 'p', failure: QUOTA }), DELEGATED)
+  assert.deepEqual(own.selections, [])
+  assert.deepEqual(failoverEvents(plugin), [])
 })
 
 test('an unregistered route is skipped: A → C when B has no adapter', async () => {
@@ -164,13 +240,16 @@ test('failover locates the failed model when one provider carries several', asyn
   assert.equal(event.meta.exactRoute, true)
 })
 
-test('the last model of a provider is terminal for its own failure', async () => {
+test('the last model of a provider wraps to the earlier model of the same provider', async () => {
   const { fail, agent, plugin } = multiModelSetup([ROUTE_P1, ROUTE_P2], { p: [modelInfo('m1'), modelInfo('m2')] })
   const own = agent()
   own.model.current = () => ({ provider: 'p', model: 'm2', reasoningEffort: 'high' })
-  assert.equal(await fail(own, { provider: 'p', failure: QUOTA }), DELEGATED, 'nothing follows p/m2 in the chain')
-  assert.deepEqual(own.selections, [])
-  assert.deepEqual(failoverEvents(plugin), [])
+  await fail(own, { provider: 'p', failure: QUOTA })
+  assert.deepEqual(own.selections, [{ provider: 'p', model: 'm1', reasoningEffort: 'high' }], 'p/m2 is never reselected; the chain wraps to p/m1')
+  const [event] = failoverEvents(plugin)
+  assert.equal(event.meta.wrap, true)
+  assert.equal(event.meta.fromModel, 'm2')
+  assert.equal(event.to.priority, 'A')
 })
 
 test('an unknowable current model uses the documented provider fallback and records it', async () => {
@@ -370,7 +449,7 @@ test('the switch continues by itself: the notice waits for the failed turn to cl
   assert.equal(resumeEvents(plugin).length, 1)
 })
 
-test('A → B → C keeps continuing: each switch resumes once on the route it selected; the chain end stays terminal', async () => {
+test('A → B → C keeps continuing: each switch resumes once on the route it selected; the cap ends the chain', async () => {
   const { fail, agent, plugin } = setup()
   const idle = Promise.withResolvers()
   const own = agent({ idle: idle.promise })
@@ -387,7 +466,7 @@ test('A → B → C keeps continuing: each switch resumes once on the route it s
     ['ollama-b', 'deepseek-v4.1-flash:1017', 'idle'],
     ['deepseek-account', 'deepseek-flash', 'idle'],
   ], 'the ledger lists newest first')
-  // C fails with nothing behind it: terminal, no third resume.
+  // C fails with the cap (2) reached: terminal, no third resume.
   assert.equal(await fail(own, { provider: 'deepseek-account', failure: QUOTA }), DELEGATED)
   assert.equal(own.followups.length, 2)
   assert.equal(resumeEvents(plugin).length, 2)

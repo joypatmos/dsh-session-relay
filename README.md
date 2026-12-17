@@ -172,7 +172,7 @@ project:
 - 每条候选的 `effort` 是该路由的思考强度，`relay_route` 只接受链内候选，且 effort 必须与配置一致。
 - 选择 `availability` 或 `round-robin` 时，单选项下方多出一个勾选框**「额度耗尽自动切换」**（默认勾选）。它和「高级」里的
   「路由失败时自动切换」是同一个开关（`autoFailover`，两处联动）：勾选后，bootstrap 会话的路由遇到额度 / 限流 / 鉴权 / 传输 / 5xx
-  失败时按候选顺序切到下一个可用路由并自动继续（见[路由故障转移](#路由故障转移agentrequest-error)）；取消勾选则任何策略下都不切换。
+  失败时按候选顺序切到下一个可用路由（链尾环形回到链首）并自动继续（见[路由故障转移](#路由故障转移agentrequest-error)）；取消勾选则任何策略下都不切换。
   `inherit` 与 `lock` 下不显示该勾选框，但开关值保留且依旧生效（`lock` 只钉死 `relay_route` 的首选，故障转移仍走整条链）；要在这两个策略下改它，去「高级」卡片。
 
 「干活模型（worker）」默认开启（`worker.enabled: true`），候选默认是 `智谱-glm-a`、`智谱-glm-b` 的 `glm-5.4`。
@@ -228,7 +228,7 @@ plugin_manager install_bundle <plugin-dir>
 `dsh-session-relay` 是另一个不相关的插件，不要安装它。让 DSH 里的 agent 执行：
 
 ```
-plugin_manager install_bundle @joypatmos/dsh-session-relay@0.7.1
+plugin_manager install_bundle @joypatmos/dsh-session-relay@0.7.2
 ```
 
 从 0.4.2 起，npm 包名与仓库里的 `package.json` 一致；在此之前本地安装的包名是不带 scope 的
@@ -354,7 +354,9 @@ bootstrap 审批门禁只在**下一会话启动（turn 1 / step 1）时**才执
 
 只对**已校验的 bootstrap 会话**生效：遇到路由类失败（配额、鉴权、限流、凭据、传输、5xx 等）时，
 沿配置的 Lead 链向后找第一个已注册的路由并切换，记 `failover`；失败回合一关闭，就自动开启下一回合让模型按新路由继续，
-记 `failover_resume`。每个会话最多切换 `maxFailovers` 次（默认 2）。非路由类错误不切换；链尾不再切换。
+记 `failover_resume`。每个会话最多切换 `maxFailovers` 次（默认 2）。非路由类错误不切换。
+**链尾不是终点**：失败路由之后没有可用路由时，环形回到链首继续找（永不重选刚失败的那条；目录不可见的照旧跳过），台账 `failover`
+事件的 `meta.wrap` 为 `true` 表示目标在失败路由之前。`maxFailovers` 仍是总上限：两条都耗尽的路由来回切到上限即停，不会无限续跑。
 
 **切换后自动继续**：DSH 的 loop 只在驱动处于 maintenance 或已中止时才锁存唤醒，正在运行的驱动会在下一个回合边界自行领取队列——
 而失败的回合到不了那个边界（监听器不返回 `{ kind: 'retry' }`，失败保持终端，`turn/end` 以 error 收尾），所以 0.7.0 在失败回合里

@@ -195,7 +195,7 @@ order, and each candidate carries its own reasoning effort:
 - With `availability` or `round-robin` selected, a checkbox **"Switch on quota exhaustion"** appears under the
   radio group (checked by default). It is the same switch as "Fail over on route errors" under Advanced (`autoFailover`;
   the two stay in sync): with it on, a bootstrap session whose route fails on quota, rate limit, auth, transport or 5xx
-  takes the next available candidate in order and continues by itself (see [Route failover](#route-failover-agentrequest-error));
+  takes the next available candidate in order (wrapping to the front of the chain at its end) and continues by itself (see [Route failover](#route-failover-agentrequest-error));
   with it off, no strategy switches. `inherit` and `lock` do not show the checkbox, but the setting is kept and still applies (`lock` only pins the `relay_route` candidate; failover still walks the whole chain); to change it under those two strategies, use the Advanced card.
 
 The **worker model** is enabled by default (`worker.enabled: true`); its default candidates are `glm-5.4` under
@@ -257,7 +257,7 @@ plugin_manager install_bundle <plugin-dir>
 `dsh-session-relay` is a different, unrelated plugin — do not install it. Ask the agent in DSH to run:
 
 ```
-plugin_manager install_bundle @joypatmos/dsh-session-relay@0.7.1
+plugin_manager install_bundle @joypatmos/dsh-session-relay@0.7.2
 ```
 
 Since 0.4.2 the npm name equals the `name` in this repository's `package.json`; before that, a local installation
@@ -408,7 +408,10 @@ It applies to **verified bootstrap sessions only**: on a route failure (quota, a
 transport, 5xx, …) the plugin takes the next registered route along the configured lead chain, switches to it and records
 `failover`; as soon as the failed turn has closed, the next turn opens by itself so the model continues on the new route,
 recorded as `failover_resume`. A session is switched at most `maxFailovers` times (default 2). A failure that is not a
-route failure switches nothing; the end of the chain is terminal.
+route failure switches nothing. **The end of the chain is not a dead end**: when no available route follows the failed one,
+the walk wraps to the front of the chain (never re-selecting the route that just failed; routes missing from the catalog are
+skipped as before) and the ledger's `failover` event carries `meta.wrap: true` when the target lies before the failed route.
+`maxFailovers` remains the total cap: two exhausted routes ping-pong at most until the cap, so nothing loops forever.
 
 **Continuing after the switch**: DSH's loop latches a wake only for a driver in maintenance or already aborted; a live
 driver "claims queued work itself" at its next turn boundary — which the failing turn never reaches (the listener answers
