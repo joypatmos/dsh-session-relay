@@ -29,7 +29,7 @@ export const DEFAULT_BOOTSTRAP_MARKER = '[DSH-RELAY-BOOTSTRAP]'
  * same word as `DEFAULT_BOOTSTRAP_MARKER` with the punctuation a model drops
  * when it turns the marker into prose, so a prompt opening with it is a
  * bootstrap of the default policy too (0.7.3 online: session 283997e5 was
- * relayed with this spelling, matched no gate, and sat through five
+ * relayed with this spelling, matched no gate, and sat through six
  * rate-limited turns without one automatic switch).
  */
 export const BOOTSTRAP_MARKER_ALT = '【DSH RELAY BOOTSTRAP'
