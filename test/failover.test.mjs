@@ -12,11 +12,11 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 
 import { defaultConfig } from '../src/config.js'
-import { buildFailoverMessage, buildQuotaResumeMessage, isQuotaFailure, isRouteFailure, parseMeta, parseResetAt } from '../src/protocol.js'
+import { BOOTSTRAP_MARKER_ALT, DEFAULT_BOOTSTRAP_MARKER, bootstrapMessageOf, buildFailoverMessage, buildQuotaResumeMessage, isBootstrapPrompt, isQuotaFailure, isRouteFailure, parseMeta, parseResetAt, scheduledPrompt, textOf } from '../src/protocol.js'
 import { extractEvents } from '../src/backfill.js'
 import { EVENT_KINDS } from '../src/stats.js'
 import {
-  bootstrapText, demoConfig, fakeInbox, fakeTimers, makeAgent, makeCtx, message, modelInfo, mountPlugin, preStep, prepareProject,
+  bootstrapText, bootstrapTextBracketless, demoConfig, fakeInbox, fakeTimers, makeAgent, makeCtx, message, modelInfo, mountPlugin, preStep, prepareProject,
   requestError, scheduleMessage, tempHome, turnStopping,
 } from './helpers.mjs'
 
@@ -41,6 +41,8 @@ function setup({ models = ALL_REGISTERED, config, ctxOptions = {}, surface = 've
   const plugin = mountPlugin(made.ctx, demoConfig(root, config), { home, now, ...mountOptions })
   const events = surface === 'verified'
     ? [{ type: 'user/message', seq: 1, time: T0, data: scheduleMessage(bootstrapText(digest)) }]
+    : surface === 'bracketless'
+      ? [{ type: 'user/message', seq: 1, time: T0, data: scheduleMessage(bootstrapTextBracketless(digest)) }]
     : surface === 'forged'
       ? [{ type: 'user/message', seq: 1, time: T0, data: scheduleMessage(bootstrapText('0'.repeat(64))) }]
       : surface === 'manual'
@@ -1091,6 +1093,103 @@ test('a session verified by a live grant fails over without the delivery on its 
   assert.deepEqual(own.selections, [ROUTE_B])
   assert.equal(failoverEvents(plugin).length, 1)
   assert.ok(root.length > 0)
+})
+
+test('0.7.3 online (session 283997e5): a bootstrap whose marker lost its brackets is still a bootstrap — it escalates and it fails over', async () => {
+  // The lead that composed this delivery wrote `【DSH RELAY BOOTSTRAP · relay-…】`
+  // instead of the configured `[DSH-RELAY-BOOTSTRAP]`. Every gate keyed on the
+  // exact string, so the session was granted by the path rule alone, never
+  // counted as a bootstrap, and sat through five RATE_LIMIT turns without
+  // one automatic switch. The bound (sha, approval, review) is unchanged.
+  const run = setup({ surface: 'bracketless' })
+  const own = run.agent({ id: 'session-283997e5' })
+  assert.equal(await run.fail(own, { provider: 'ollama', failure: QUOTA }), undefined, 'the listener owns the recovery')
+  assert.deepEqual(own.selections, [ROUTE_B], 'A → B without a manual 「继续」')
+  assert.equal(failoverEvents(run.plugin).length, 1)
+  assert.equal(run.plugin.stats.session('session-283997e5').failovers, 1)
+
+  // The same delivery at turn 1 / step 1 escalates through the bootstrap gate
+  // (a bootstrap_grant row, not a workspace_grant one).
+  const fresh = setup({ surface: 'none' })
+  const late = fresh.agent({ id: 'session-283997e5-boot' })
+  await preStep(fresh.made, { agent: late, messages: [scheduleMessage(bootstrapTextBracketless(fresh.digest))] })
+  assert.equal(fresh.made.calls.fullAccess, 1)
+  assert.deepEqual(fresh.made.calls.selects, ['danger-full-access'])
+  const [grant] = fresh.plugin.stats.recent({ limit: 100, kind: 'bootstrap_grant' })
+  assert.equal(grant.sessionId, 'session-283997e5-boot')
+  assert.equal(grant.sha256, fresh.digest)
+  assert.equal(grant.relayId, 'relay-fixture-0001', 'the relay id travels with the approval record, as for the labelled form')
+  await fresh.fail(late, { provider: 'ollama', failure: QUOTA })
+  assert.deepEqual(late.selections, [ROUTE_B], 'the live grant is what failover keys on')
+
+  // The bracket-less spelling is a variant of the default marker only: a
+  // custom policy marker keeps its exact match, and a pasted user message
+  // with either spelling is no scheduled delivery.
+  const custom = setup({ surface: 'bracketless', config: { policy: { bootstrapMarker: '[MY-RELAY-START]' } } })
+  const customOwn = custom.agent()
+  assert.equal(await custom.fail(customOwn, { provider: 'ollama', failure: QUOTA }), DELEGATED, 'under a custom marker the bracket-less default is not a bootstrap')
+  const pasted = setup({ surface: 'none' })
+  const pastedOwn = pasted.agent({ surface: [{ type: 'user/message', seq: 1, time: T0, data: message(bootstrapTextBracketless(pasted.digest), 'user') }] })
+  assert.equal(await pasted.fail(pastedOwn, { provider: 'ollama', failure: QUOTA }), DELEGATED, 'a pasted header is no scheduled delivery')
+})
+
+test('isBootstrapPrompt: the default marker and its bracket-less spelling; batch framing picks either', () => {
+  const bracketless = bootstrapTextBracketless('a'.repeat(64))
+  assert.equal(isBootstrapPrompt(bracketless), true)
+  assert.equal(isBootstrapPrompt(bootstrapText('a'.repeat(64))), true)
+  assert.equal(isBootstrapPrompt(`  \n${bracketless}`), true, 'leading whitespace is not part of the marker')
+  assert.equal(isBootstrapPrompt('[DSH-RELAY-BOOTSTRAP-EXTRA] …'), false, 'a longer bracket tag is another marker')
+  assert.equal(isBootstrapPrompt('DSH RELAY BOOTSTRAP · relay-1】…'), false, 'the opening bracket belongs to the spelling')
+  assert.equal(isBootstrapPrompt('【dsh relay bootstrap】…'), false, 'the spelling is case-sensitive, like the marker')
+  // K3 R1 P2-2: the spelling must end where the marker ends.
+  assert.equal(isBootstrapPrompt('【DSH RELAY BOOTSTRAP-FORGED · relay-x】…'), false, 'a hyphenated longer word is another marker')
+  assert.equal(isBootstrapPrompt('【DSH RELAY BOOTSTRAPPING】…'), false, 'a longer word is another marker')
+  assert.equal(isBootstrapPrompt('【DSH RELAY BOOTSTRAP】…'), true, 'the closing bracket ends the marker')
+  assert.equal(isBootstrapPrompt('【DSH RELAY BOOTSTRAP】你是…'), true)
+  assert.equal(isBootstrapPrompt('【DSH RELAY BOOTSTRAP relay-1】…'), true, 'whitespace ends the marker')
+  assert.equal(isBootstrapPrompt('【DSH RELAY BOOTSTRAP·relay-1】…'), true, 'the relay separator ends the marker')
+  assert.equal(isBootstrapPrompt('【DSH RELAY BOOTSTRAP'), true, 'the bare marker is the marker')
+  assert.equal(isBootstrapPrompt('【DSH RELAY BOOTSTRAP\u3000你是…'), true, 'a full-width space (U+3000) ends the marker like any whitespace')
+  assert.equal(isBootstrapPrompt('【DSH RELAY BOOTSTRAP\u{20000}】'), false, 'an astral character is no accepted separator')
+  assert.equal(isBootstrapPrompt('please run 【DSH RELAY BOOTSTRAP】'), false, 'the marker must open the prompt')
+  assert.equal(isBootstrapPrompt(''), false)
+  assert.equal(isBootstrapPrompt(undefined), false)
+  assert.equal(isBootstrapPrompt(bracketless, '[MY-RELAY-START]'), false, 'a custom marker does not inherit the variant')
+  assert.equal(isBootstrapPrompt('[MY-RELAY-START]\n…', '[MY-RELAY-START]'), true)
+  assert.equal(BOOTSTRAP_MARKER_ALT, '【DSH RELAY BOOTSTRAP')
+  assert.equal(DEFAULT_BOOTSTRAP_MARKER, '[DSH-RELAY-BOOTSTRAP]')
+
+  // The batch decoder must surface the same delivery the single one does.
+  const batch = scheduleMessage(bracketless, { batch: true })
+  const other = message('[SCHEDULE REMINDER BATCH]\nreminders_json: [{"reminder_prompt":"unrelated reminder"}]', 'schedule')
+  assert.equal(scheduledPrompt(textOf(batch)), bracketless)
+  assert.equal(bootstrapMessageOf([other, batch])?.prompt, bracketless)
+  assert.equal(bootstrapMessageOf([scheduleMessage(bracketless, { batch: true })])?.prompt, bracketless)
+})
+
+test('K3 R1 P1-2: a custom marker is honoured inside a batch — the bootstrap in the second slot is found, not joined away', () => {
+  const custom = '[MY-RELAY-START]'
+  const prompt = `${custom}\n交接文件：docs/relay/HANDOFF.md\nhandoff sha256：${'a'.repeat(64)}`
+  const batch = {
+    id: 'msg-fixture-batch-custom',
+    role: 'user',
+    content: [{ type: 'text', text: `[SCHEDULE REMINDER BATCH]\nThis is a scheduled message from the user\nreminders_json: ${JSON.stringify([
+      { schedule_id: 'schedule-fixture', occurrence_at: '2026-12-01T09:00:00+08:00', reminder_prompt: 'unrelated reminder' },
+      { schedule_id: 'schedule-fixture', occurrence_at: '2026-12-01T09:00:00+08:00', reminder_prompt: prompt },
+    ])}` }],
+    source: { kind: 'schedule' },
+  }
+  assert.equal(scheduledPrompt(textOf(batch), custom), prompt, 'the custom-marker bootstrap is picked out of the batch')
+  assert.equal(bootstrapMessageOf([batch], custom)?.prompt, prompt)
+  assert.equal(bootstrapMessageOf([batch]), undefined, 'the default marker does not claim a custom bootstrap')
+  // The default marker still finds its own (either spelling) in a batch.
+  const either = scheduleMessage(bootstrapTextBracketless('b'.repeat(64)), { batch: true })
+  assert.equal(bootstrapMessageOf([either])?.prompt, scheduledPrompt(textOf(either)))
+  // A batch with no bootstrap joins its prompts, whatever the marker.
+  const plain = { ...batch, content: [{ type: 'text', text: `[SCHEDULE REMINDER BATCH]\nreminders_json: ${JSON.stringify([
+    { reminder_prompt: 'first' }, { reminder_prompt: 'second' },
+  ])}` }] }
+  assert.equal(scheduledPrompt(textOf(plain), custom), 'first\n\nsecond')
 })
 
 test('failover counts are kept per session', async () => {

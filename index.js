@@ -51,7 +51,7 @@ import { SCAN_CACHE_MS, handoffRoots, scanHandoffs } from './src/handoffs.js'
 import { HttpError, PREFIX, createRouter, sanitizeMessage } from './src/http.js'
 import {
   alreadyInjected, bootstrapMessageOf, buildDecisionNudgeMessage, buildDecisionRuleMessage,
-  buildFailoverMessage, buildHandoffGateMessage, buildQuotaResumeMessage, buildRelayDueMessage, hasDecisionMessage, isQuotaFailure,
+  buildFailoverMessage, buildHandoffGateMessage, buildQuotaResumeMessage, buildRelayDueMessage, hasDecisionMessage, isBootstrapPrompt, isQuotaFailure,
   isRouteFailure, parseMeta, parseResetAt, pendingFailover, surfaceMessages, scheduledPrompt, textOf,
 } from './src/protocol.js'
 import { RouteDirectory, enabledRoutes, normalizeRoutes, priorityOf, routeMatches, selectableRoutes } from './src/lead.js'
@@ -63,7 +63,7 @@ import { WorkspaceMatcher, createdAtOf, isSubagentHeader, pathWithin } from './s
 export const name = 'session-relay'
 export const inject = ['tools', 'tokenMeter', 'llm']
 /** Keep in sync with package.json (the packaging test asserts it). */
-export const version = '0.7.3'
+export const version = '0.7.4'
 export const REPOSITORY_URL = 'https://github.com/joypatmos/dsh-session-relay'
 export const START_DELAY_MS = 30_000
 /** Wait past a window's stated reset before resuming on it (clock skew, propagation). */
@@ -1248,8 +1248,8 @@ export function mount(ctx, config, options = {}) {
     const cwd = agent?.session?.header?.cwd
     return surfaceMessages(agent).some(message => {
       if (message?.source?.kind !== 'schedule') return false
-      const prompt = scheduledPrompt(textOf(message))
-      if (!prompt.trimStart().startsWith(cfg.policy.bootstrapMarker)) return false
+      const prompt = scheduledPrompt(textOf(message), cfg.policy.bootstrapMarker)
+      if (!isBootstrapPrompt(prompt, cfg.policy.bootstrapMarker)) return false
       // A surface marker alone is not proof: re-check the handoff/approval sha.
       return verifyBootstrap({ root: workspace.root, cwd, prompt, approvalSuffix: cfg.policy.approvalSuffix }) !== null
     })

@@ -228,7 +228,7 @@ plugin_manager install_bundle <plugin-dir>
 `dsh-session-relay` 是另一个不相关的插件，不要安装它。让 DSH 里的 agent 执行：
 
 ```
-plugin_manager install_bundle @joypatmos/dsh-session-relay@0.7.3
+plugin_manager install_bundle @joypatmos/dsh-session-relay@0.7.4
 ```
 
 从 0.4.2 起，npm 包名与仓库里的 `package.json` 一致；在此之前本地安装的包名是不带 scope 的
@@ -291,7 +291,11 @@ curl -s "<gui-url>/api/dsh-session-relay/health"
 自动提权由 `src/handoff-gate.js` 判定，**必须同时满足**以下条件：
 
 - 提示词由 schedule 投递（`source.kind` 为 `schedule`），且以 `policy.bootstrapMarker`（默认 `[DSH-RELAY-BOOTSTRAP]`）开头；
-- 提示词里有 `handoff sha256: <64 位十六进制>` 与 `交接文件: <路径>` 两行；
+  marker 为默认值时，同时接受去掉方括号的同词拼写 `【DSH RELAY BOOTSTRAP`（lead 手工起草 bootstrap 时的常见写法；其后须为 `】`、`·`、空白或提示词结尾）；
+  自定义 marker 只认它自己（批量投递里也按配置 marker 挑选）；
+- 提示词里有 `handoff sha256: <64 位十六进制>` 与 `交接文件: <路径>` 两行；两个标签都不存在时，也接受散文绑定
+  `` `<路径>.md`（sha256 `<64 位十六进制>` …） ``（反引号内路径紧接括号，括号内无反引号地出现 `sha256` 与反引号内摘要，且全文恰一处）。
+  任一标签出现即只按标签解析，缺一无效；两种写法只放宽**格式**：摘要仍须恰 64 位，handoff 文件、审批记录与复核回执照旧逐项核对；
 - handoff 文件位于项目根（或会话 cwd）之内，实际 sha256 与提示词一致；
 - 同目录下有 `<handoff 文件名><approvalSuffix>`（默认 `.approval.json`），其 `handoff_sha256` 等于该 sha，
   且 `verdict` 为 `READY`、`reviewer` 非空；

@@ -38,7 +38,7 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { ensureDataDir, isPlainObject, readJsonFile, writeFileAtomic } from './config.js'
-import { RELAY_SOURCE, classifyRelayText, parseMeta, scheduledPrompt, textOf } from './protocol.js'
+import { RELAY_SOURCE, classifyRelayText, isBootstrapPrompt, parseMeta, scheduledPrompt, textOf } from './protocol.js'
 import { inspectZstdFrames } from './zstd-frames.js'
 import { createdAtOf, isSubagentHeader } from './workspaces.js'
 
@@ -193,8 +193,8 @@ export function extractEvents({ sessionId, cwd, workspaceId, events, marker = '[
       continue
     }
     if (source === 'schedule' && !bootstrapSeen) {
-      const prompt = scheduledPrompt(textOf(event.data))
-      if (prompt.trimStart().startsWith(marker)) {
+      const prompt = scheduledPrompt(textOf(event.data), marker)
+      if (isBootstrapPrompt(prompt, marker)) {
         bootstrapSeen = true
         out.push({ kind: 'bootstrap_seen', origin: 'backfill', key: `bootstrap_seen#${sessionId}`, at: event.time, sessionId, cwd, workspaceId })
       }

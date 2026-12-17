@@ -257,7 +257,7 @@ plugin_manager install_bundle <plugin-dir>
 `dsh-session-relay` is a different, unrelated plugin — do not install it. Ask the agent in DSH to run:
 
 ```
-plugin_manager install_bundle @joypatmos/dsh-session-relay@0.7.3
+plugin_manager install_bundle @joypatmos/dsh-session-relay@0.7.4
 ```
 
 Since 0.4.2 the npm name equals the `name` in this repository's `package.json`; before that, a local installation
@@ -334,8 +334,15 @@ receives the notice once.
 The decision lives in `src/handoff-gate.js`. **All of the following must hold:**
 
 - The prompt was delivered by the schedule (`source.kind` is `schedule`) and starts with `policy.bootstrapMarker`
-  (default `[DSH-RELAY-BOOTSTRAP]`);
-- The prompt contains the two lines `handoff sha256: <64 hex digits>` and `交接文件: <path>`;
+  (default `[DSH-RELAY-BOOTSTRAP]`). With the default marker, the bracket-less spelling `【DSH RELAY BOOTSTRAP` of
+  the same words is accepted too (how a lead tends to write a hand-composed bootstrap; `】`, `·`, whitespace or the
+  end of the prompt must follow it). A custom marker matches only itself — inside a batch too, the bootstrap is picked with the configured marker;
+- The prompt contains the two lines `handoff sha256: <64 hex digits>` and `交接文件: <path>`. When neither label is
+  present, the prose binding `` `<path>.md`（sha256 `<64 hex digits>` …） `` is read instead (a backticked path followed
+  by a bracket that mentions `sha256` and a backticked digest without another backtick in between, and exactly one such
+  binding in the prompt). As soon as either label is present only the labelled form is read, and it must be complete.
+  Both spellings relax the **format** only: the digest must still be exactly 64 hex digits, and the handoff file,
+  approval record and reviewer receipt are verified item by item as before;
 - The handoff file lies inside the project root (or the session cwd) and its actual sha256 equals the one in the prompt;
 - A file `<handoff file name><approvalSuffix>` (default `.approval.json`) sits beside it whose `handoff_sha256` equals
   that sha, whose `verdict` is `READY` and whose `reviewer` is non-empty;

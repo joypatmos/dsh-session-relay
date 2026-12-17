@@ -361,6 +361,28 @@ test('bootstrap deliveries are recorded as bootstrap_seen — one per log, only 
   const customResult = await custom.backfill.run()
   assert.equal(customResult.summary.bootstrapSeen, 1)
   assert.equal(custom.stats.recent({ kind: 'bootstrap_seen' })[0].at, T0 + 1000)
+
+  // K3 R1 P1-2 / R2: a batch delivery is searched with the configured marker,
+  // so a custom bootstrap in the second slot is seen too — and the bracket-less
+  // spelling of the default marker (0.7.3 online) is seen under the default.
+  const batched = (seq, time, prompts) => ({ type: 'user/message', seq, time, data: { id: `msg-fixture-b${seq}`, role: 'user', content: [{ type: 'text', text: `reminders_json: ${JSON.stringify(prompts.map(reminder_prompt => ({ schedule_id: 'schedule-fixture', occurrence_at: '2026-12-01T09:00:00+08:00', reminder_prompt })))}` }], source: { kind: 'schedule' } } })
+  place(custom.sessionsDir, {
+    id: 'fixture-custom-batch',
+    buffer: logOf(sessionHeader({ id: 'session-fixture-custom-batch' }), [batched(0, T0, ['unrelated reminder', '[MY-RELAY-START]\n交接文件：docs/relay/HANDOFF.md'])]),
+  })
+  const customBatched = await custom.backfill.run()
+  assert.equal(customBatched.summary.bootstrapSeen, 1)
+  assert.equal(custom.stats.recent({ kind: 'bootstrap_seen' })[0].sessionId, 'session-fixture-custom-batch')
+  const bracketless = setup()
+  place(bracketless.sessionsDir, {
+    id: 'fixture-bracketless',
+    buffer: logOf(sessionHeader({ id: 'session-fixture-bracketless' }), [
+      scheduled(0, T0, '【DSH RELAY BOOTSTRAP · relay-fixture-0001】你是接力会话的新 lead。'),
+    ]),
+  })
+  const bracketlessResult = await bracketless.backfill.run()
+  assert.equal(bracketlessResult.summary.bootstrapSeen, 1, 'the bracket-less default spelling is a bootstrap for the backfill too')
+  assert.equal(bracketless.stats.session('session-fixture-bracketless').bootstrap, 'seen')
 })
 
 test('relay notices and failovers are read back from the log, with and without a message id', async () => {

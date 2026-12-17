@@ -22,6 +22,24 @@ export const FAILOVER_MARKER = '[DSH-RELAY-FAILOVER]'
 export const HANDOFF_GATE_MARKER = '[DSH-RELAY-GATE]'
 export const DECISION_MARKER = '[DSH-RELAY-DECISION]'
 export const DEFAULT_BOOTSTRAP_MARKER = '[DSH-RELAY-BOOTSTRAP]'
+/**
+ * The bracket-less spelling a lead may write when it composes the bootstrap
+ * by hand instead of printing it with the project's relay tool:
+ * `【DSH RELAY BOOTSTRAP · relay-20261217094715-0bc4e706】你是…`. It is the
+ * same word as `DEFAULT_BOOTSTRAP_MARKER` with the punctuation a model drops
+ * when it turns the marker into prose, so a prompt opening with it is a
+ * bootstrap of the default policy too (0.7.3 online: session 283997e5 was
+ * relayed with this spelling, matched no gate, and sat through five
+ * rate-limited turns without one automatic switch).
+ */
+export const BOOTSTRAP_MARKER_ALT = '【DSH RELAY BOOTSTRAP'
+/**
+ * What must follow `BOOTSTRAP_MARKER_ALT` for it to be the marker and not a
+ * longer word: the end of the prompt, the closing bracket, the `· relay-id`
+ * the leads write, or plain whitespace. `BOOTSTRAP-FORGED` and
+ * `BOOTSTRAPPING` open no bootstrap.
+ */
+const BOOTSTRAP_ALT_TAIL = /(?:^$|\s|】|·)/u
 export const META_PREFIX = '[relay-meta '
 
 const ROUTE_FAILURE_CODES = new Set([
@@ -40,8 +58,29 @@ export function textOf(message) {
     .join('\n')
 }
 
-/** Decode the prompt from DSH's schedule reminder framing (single or batch). */
-export function scheduledPrompt(text) {
+/**
+ * Whether `prompt` (already decoded from the schedule framing) opens with
+ * `marker`. Only the configured marker counts — unless it is the default
+ * one, in which case the bracket-less `【DSH RELAY BOOTSTRAP` spelling of
+ * the same marker is accepted as well, so a hand-composed bootstrap is not
+ * silently ignored by every gate that keys on the marker.
+ */
+export function isBootstrapPrompt(prompt, marker = DEFAULT_BOOTSTRAP_MARKER) {
+  const head = typeof prompt === 'string' ? prompt.trimStart() : ''
+  if (head === '') return false
+  if (typeof marker === 'string' && marker !== '' && head.startsWith(marker)) return true
+  if (marker !== DEFAULT_BOOTSTRAP_MARKER || !head.startsWith(BOOTSTRAP_MARKER_ALT)) return false
+  return BOOTSTRAP_ALT_TAIL.test(head.slice(BOOTSTRAP_MARKER_ALT.length, BOOTSTRAP_MARKER_ALT.length + 1))
+}
+
+/**
+ * Decode the prompt from DSH's schedule reminder framing (single or batch).
+ * A batch carries several reminders; the bootstrap among them — the one
+ * opening with `marker` — is the prompt, so it is found with the configured
+ * marker, never with the default one (K3 R1 P1-2: a custom marker in the
+ * second slot of a batch was joined into the plain text and matched no gate).
+ */
+export function scheduledPrompt(text, marker = DEFAULT_BOOTSTRAP_MARKER) {
   const single = /reminder_prompt_json:\s*("(?:\\.|[^"\\])*")/.exec(text)
   if (single) {
     try { return JSON.parse(single[1]) } catch { /* fall through */ }
@@ -54,7 +93,7 @@ export function scheduledPrompt(text) {
         const prompts = list
           .map(item => typeof item?.reminder_prompt === 'string' ? item.reminder_prompt : '')
           .filter(Boolean)
-        const bootstrap = prompts.find(prompt => prompt.trimStart().startsWith(DEFAULT_BOOTSTRAP_MARKER))
+        const bootstrap = prompts.find(prompt => isBootstrapPrompt(prompt, marker))
         if (bootstrap !== undefined) return bootstrap
         return prompts.join('\n\n')
       }
@@ -103,14 +142,44 @@ export function parseMeta(text) {
   return meta
 }
 
-/** Extract `handoff sha256` and the handoff path from a bootstrap prompt. */
+/**
+ * Extract `handoff sha256` and the handoff path from a bootstrap prompt.
+ *
+ * The labelled form the relay tool prints comes first: `交接文件：<path>` and
+ * `handoff sha256：<64 hex>`; one label without the other is still invalid.
+ * A lead that composes the delivery by hand binds the same two facts in prose
+ * instead — `` `docs/relay/HANDOFF_x.md`（sha256 `0bc4…`，16,120 B；…） `` —
+ * which is read only when neither label is present: a backticked `.md` path
+ * under `docs/relay/` immediately followed by a backticked 64-hex digest.
+ * The digest is held to the strictness of the labelled form — exactly 64 hex
+ * digits, not one more — and the file is still verified against the approval
+ * record and the receipt, so this widens the spelling, never the proof.
+ * (0.7.3 online: session 283997e5 bound its handoff this way; the gate read
+ * the prompt as no bootstrap at all, so neither the auto-grant nor the
+ * failover ever saw one.)
+ */
 export function bootstrapInfo(text) {
-  // The digest must be exactly 64 hex digits: a 65th hex digit makes the prompt
-  // invalid instead of silently binding the first 64.
-  const sha = /handoff sha256[：:]\s*([0-9a-f]{64})(?![0-9a-f])/i.exec(text)
-  const rel = /交接文件[：:]\s*(.+)/.exec(text)
-  if (!sha || !rel) return null
-  return { sha: sha[1].toLowerCase(), handoff: rel[1].trim() }
+  const source = typeof text === 'string' ? text : ''
+  // Which branch applies is decided by the *presence* of a label, not by
+  // whether it parsed: a malformed `handoff sha256：xyz` is a label the lead
+  // wrote, and must not be silently replaced by a prose binding elsewhere in
+  // the prompt (K3 R1 P1-1).
+  const hasShaLabel = /handoff sha256[：:]/i.test(source)
+  const hasRelLabel = /交接文件[：:]/.test(source)
+  if (hasShaLabel || hasRelLabel) {
+    // The digest must be exactly 64 hex digits: a 65th hex digit makes the
+    // prompt invalid instead of silently binding the first 64.
+    const sha = /handoff sha256[：:]\s*([0-9a-f]{64})(?![0-9a-f])/i.exec(source)
+    const rel = /交接文件[：:]\s*(.+)/.exec(source)
+    if (!sha || !rel) return null
+    return { sha: sha[1].toLowerCase(), handoff: rel[1].trim() }
+  }
+  // Exactly one prose binding: a prompt that binds two files is ambiguous,
+  // and the first match may be a decoy (K3 R1 P2-1).
+  const prose = /`((?:[\w.-]+\/)*[\w.-]+\.md)`\s*[（(][^（）()`]*?\bsha256\s*`([0-9a-f]{64})(?![0-9a-f])`/gi
+  const bindings = [...source.matchAll(prose)]
+  if (bindings.length !== 1) return null
+  return { sha: bindings[0][2].toLowerCase(), handoff: bindings[0][1].trim() }
 }
 
 /** True when a request failure is a route failure (quota, auth, transport, 5xx). */
@@ -251,8 +320,8 @@ export function hasDecisionMessage(agent, kind, turn) {
 export function bootstrapMessageOf(messages, marker = DEFAULT_BOOTSTRAP_MARKER) {
   for (const message of Array.isArray(messages) ? messages : []) {
     if (!message || message.source?.kind !== 'schedule') continue
-    const prompt = scheduledPrompt(textOf(message))
-    if (prompt.trimStart().startsWith(marker)) return { message, prompt }
+    const prompt = scheduledPrompt(textOf(message), marker)
+    if (isBootstrapPrompt(prompt, marker)) return { message, prompt }
   }
   return undefined
 }

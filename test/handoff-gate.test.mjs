@@ -90,6 +90,58 @@ test('isSha256 accepts only the complete 64-hex digest', () => {
   assert.equal(isSha256(undefined), false)
 })
 
+test('bootstrapInfo also reads the prose binding a hand-composed bootstrap uses (0.7.3 online, session 283997e5)', () => {
+  const digest = '0bc4e706b66d6e231fa181a8ccfa4bd3dc9488104a402ea47a726bf8458876ff'
+  const file = 'docs/relay/HANDOFF_20261217_0930_a4b98b47.md'
+  const prose = `【DSH RELAY BOOTSTRAP · relay-20261217094715-0bc4e706】你是接力会话的新 lead。\n\n**唯一入口**：先完整读取 \`${file}\`（sha256 \`${digest}\`，16,120 B；K3.1 Pro 复核 READY/P0=0；审批记录 \`${file}.approval.json\`）。`
+  assert.deepEqual(bootstrapInfo(prose), { sha: digest, handoff: file })
+  // The labelled form still wins when present, and keeps its exactness rules.
+  assert.deepEqual(bootstrapInfo(`[DSH-RELAY-BOOTSTRAP]\n交接文件：${file}\nhandoff sha256：${digest}\n`), { sha: digest, handoff: file })
+  assert.equal(bootstrapInfo(`交接文件：${file}\n（sha256 \`${digest}\`）`), null, 'a lone label is not completed by the prose form')
+  assert.equal(bootstrapInfo(`handoff sha256：${digest}\n\`${file}\``), null)
+  // The prose digest is held to the same strictness.
+  assert.equal(bootstrapInfo(prose.replace(digest, digest.slice(0, 63))), null, '63 hex digits bind nothing')
+  assert.equal(bootstrapInfo(prose.replace(digest, `${digest}b`)), null, 'a 65th hex digit invalidates the prose binding too')
+  const capitalised = bootstrapInfo(prose.replace(digest, digest.toUpperCase()))
+  assert.equal(capitalised?.sha, digest, 'a capitalised digest is the same digest')
+  assert.equal(capitalised?.handoff, file)
+  // The path must be a backticked Markdown file the digest follows directly.
+  assert.equal(bootstrapInfo(prose.replace(`\`${file}\``, file)), null, 'an unquoted path binds nothing')
+  assert.equal(bootstrapInfo(prose.replace('.md`', '.txt`')), null, 'a non-Markdown file is no handoff')
+  const sized = bootstrapInfo(prose.replace('（sha256', '（16,120 B；sha256'))
+  assert.equal(sized?.sha, digest, 'size may precede the digest inside the bracket')
+  assert.equal(sized?.handoff, file)
+  assert.equal(bootstrapInfo(prose.replace('（sha256', '（复核 READY；审批记录 `x`；sha256')), null, 'no backtick may sit between the path and the digest')
+  assert.equal(bootstrapInfo(`先读 \`${file}\`（sha256 \`${digest.slice(0, 8)}…\`）`), null, 'an abbreviated digest binds nothing')
+  assert.equal(bootstrapInfo(undefined), null)
+})
+
+test('K3 R1 P1-1: a label the lead wrote decides the branch even when it does not parse — a prose binding never stands in for it', () => {
+  const digest = '0bc4e706b66d6e231fa181a8ccfa4bd3dc9488104a402ea47a726bf8458876ff'
+  const other = '1'.repeat(64)
+  const file = 'docs/relay/HANDOFF.md'
+  const prose = `先读 \`${file}\`（sha256 \`${other}\`）`
+  // A malformed digest label next to a well-formed prose binding: the label
+  // is present, so the labelled branch applies, and it fails.
+  assert.equal(bootstrapInfo(`handoff sha256：${digest}b\n${prose}`), null, '65 hex digits in the label')
+  assert.equal(bootstrapInfo(`handoff sha256：${digest.slice(0, 63)}\n${prose}`), null, '63 hex digits in the label')
+  assert.equal(bootstrapInfo(`handoff sha256：xyz\n${prose}`), null, 'a non-hex label')
+  assert.equal(bootstrapInfo(`handoff sha256：\n${prose}`), null, 'an empty label')
+  // A path label alone is not completed by the prose digest either.
+  assert.equal(bootstrapInfo(`交接文件：${file}\n${prose}`), null, 'a lone path label')
+  assert.equal(bootstrapInfo(`交接文件：${file}\nhandoff sha256：xyz`), null)
+})
+
+test('K3 R1 P2-1: exactly one prose binding — a decoy before the real one, or two bindings, bind nothing', () => {
+  const digest = '0bc4e706b66d6e231fa181a8ccfa4bd3dc9488104a402ea47a726bf8458876ff'
+  const other = '2'.repeat(64)
+  const real = 'docs/relay/HANDOFF_20261217_0930_a4b98b47.md'
+  const bind = (file, sha) => `先完整读取 \`${file}\`（sha256 \`${sha}\`，16,120 B）`
+  assert.equal(bootstrapInfo(`${bind('docs/relay/DECOY.md', other)}\n\n${bind(real, digest)}`), null, 'a decoy before the real binding is ambiguous, and must not win')
+  assert.equal(bootstrapInfo(`${bind(real, digest)}\n\n${bind(real, digest)}`), null, 'the same binding twice is still two')
+  assert.equal(bootstrapInfo(bind(real, digest))?.handoff, real, 'one binding alone is read')
+})
+
 test('an approval without a receipt binding is refused as unbound', () => {
   const result = checkBinding({
     base: process.cwd(),

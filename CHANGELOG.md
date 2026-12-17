@@ -3,7 +3,30 @@
 本文件记录本项目的显著变更，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [0.7.4] - 2026-12-17
+
+### 修复
+
+- **手写 bootstrap 不再被所有门禁当作「不是 bootstrap」**（0.7.3 线上 `session-283997e5…`，the-problem-of-pain-v2）。该会话由上一任 lead 手工起草投递，正文以 `【DSH RELAY BOOTSTRAP · relay-20261217094715-0bc4e706】你是…` 开头，且把 handoff 绑定写成散文 `` `docs/relay/HANDOFF_20261217_0930_a4b98b47.md`（sha256 `0bc4…`，16,120 B；…） ``——两处都与插件认的形态不同（配置的 `policy.bootstrapMarker` 是 `[DSH-RELAY-BOOTSTRAP]`；gate 只认 `交接文件：<path>` + `handoff sha256：<64 hex>` 标签）。于是：`bootstrapMessageOf()` 找不到投递 → 不走 `bootstrap_grant`（该会话的 danger-full-access 来自工作区路径规则 `workspace_grant`）；`isBootstrapSession()` 恒为 false → `agent/request-error` 直接 `next()`，**故障转移与 0.7.3 的额度窗口订时一次都没触发**。09:49–19:15 六个回合全以 429 `RATE_LIMIT`（1308「已达到 5 小时的使用上限」）终止，每次都是用户回来说「继续」并手工切 A/B；台账里该会话 `failovers: 0`。0.7.2 把同一会话记作「链尾死路」的复现，但那是另一层：当时真正的卡点在这里。
+  - `src/protocol.js` 新增导出 `isBootstrapPrompt(prompt, marker)`：先按配置 marker 精确前缀匹配；**仅当配置 marker 是默认值** `[DSH-RELAY-BOOTSTRAP]` 时，同时接受去掉方括号的同词拼写 `【DSH RELAY BOOTSTRAP`（新增导出 `BOOTSTRAP_MARKER_ALT`；其后必须是 `】`、`·` 或空白/结尾，`BOOTSTRAP-FORGED` / `BOOTSTRAPPING` 不算）。自定义 marker 不继承该变体（`[MY-RELAY-START]` 仍只认自己）。`bootstrapMessageOf()`、`index.js` 的 `isBootstrapSession()`、`src/backfill.js` 的 `bootstrap_seen` 回填，以及 `scheduledPrompt()` 批量框架里挑选 bootstrap 的硬编码（此前只认默认 marker，无视配置——自定义 marker 的 bootstrap 若与其他 reminder 同批投递，会被拼进正文而漏掉）全部改走它；`scheduledPrompt(text, marker)` 新增第二参数并由上述三处透传配置 marker。
+  - `bootstrapInfo()` 按**标签是否存在**（`handoff sha256[：:]` / `交接文件[：:]`）决定分支：任一标签出现就只走标签分支，缺任一有效值即 null（显式写出的非法标签不会被别处的散文绑定顶替）；两个标签都不存在时，回退读散文绑定：反引号内的 `.md` 路径紧接一个括号（全角 / 半角），括号内无反引号地出现 `sha256` 与反引号内的 64 位 hex，且**全文恰一处**（诱饵在前或两处并存都判 null）。摘要的严格度不变（恰 64 位、第 65 位 hex 即无效、大写归一为小写）；handoff 文件照旧按审批记录与复核回执核对——**放宽的只是写法，不是证据**。
+  - 真实 prompt 回放：`isBootstrapPrompt` → true；`bootstrapInfo` → `{ sha: 0bc4e706…, handoff: docs/relay/HANDOFF_20261217_0930_a4b98b47.md }`（散文绑定恰一处）；`evaluateBootstrap` → **grant**（reviewer `kimi-a/k3.1-pro`、READY、relayId 取自审批记录 `relay-20261217094715-0bc4e706`）。
+- 修复上线后，该会话在下一次 429 时会被认作 bootstrap 会话并进入故障转移；但它**仍需一次失败**来触发——插件不会主动对闲置会话重放。要让会话立刻继续，仍需一次用户输入（或排程唤醒）。
+
+### 测试
+
+- 新增 host 用例（`test/failover.test.mjs`）：`【DSH RELAY BOOTSTRAP · …】` + 散文绑定的投递在表面 → `request-error` A → B 且记一条 `failover`；同一投递在 turn 1 / step 1 → `bootstrap_grant`（非 `workspace_grant`，relayId 取自审批记录）、之后 failover 照常；自定义 marker 下无方括号拼写不算 bootstrap；粘贴的 user 消息两种拼写都不算投递。`isBootstrapPrompt` 单元：默认与变体、前导空白、缺左括号 / 小写 / 更长方括号 tag / `BOOTSTRAP-FORGED` / `BOOTSTRAPPING` / 不在开头 → false，`】` / 空白 / `·` / 结尾作分隔 → true、自定义 marker 不继承变体、批量框架挑出变体投递。K3 R1 P1-2 回归：自定义 marker 的 bootstrap 位于 batch 第二项时被挑出（默认 marker 不认它），无 bootstrap 的 batch 仍拼接。
+- 新增 host 用例（`test/handoff-gate.test.mjs`）：`bootstrapInfo` 读散文绑定；标签形式优先；单独标签 → null；63 位 / 65 位 hex → null；大写摘要归一；路径去反引号 / 非 `.md` / 路径与摘要间夹反引号 / 缩略摘要 → null；括号内尺寸可先于 sha。K3 R1 P1-1 回归：非法摘要标签（65 位 / 63 位 / 非 hex / 空）或单独路径标签与合法散文绑定并存 → null。K3 R1 P2-1 回归：诱饵绑定在前、同一绑定出现两次 → null，恰一处才读。
+- `test/helpers.mjs` 新增 `bootstrapTextBracketless(digest, file, relayId)`；`failover.test.mjs` 的 `setup({ surface: 'bracketless' })`。`test/backfill.test.mjs` 补：自定义 marker 的 bootstrap 藏在 batch 第二项时回填也记 `bootstrap_seen`；无方括号拼写在默认 marker 下回填记 `bootstrap_seen`。`isBootstrapPrompt` 补全角空格 U+3000（接受）与 astral 字符（拒绝）两例。
+- 完整套件 `npm test`：410 tests / 9 suites / 409 pass / **已知失败 1 条**（`test/packaging.test.mjs` hygiene，8 条发现全在未跟踪交接材料，改动前即存在）。
+- K3.1-pro 代码复核（`kimi-a/k3.1-pro`，effort high，只读）：R1 NEEDS_FIX，P0 0 / P1 2 / P2 3，全部修复并加回归（见上）；R2 NEEDS_FIX，P0 0 / P1 0 / P2 1（README 漏写「提示词结尾」可为 ALT 分隔，已补），R1 五项逐条确认关闭，并独立验证真实 prompt 恰 1 处散文绑定、收紧后仍 grant；R3 NEEDS_FIX，P0 0 / P1 0 / P2 1（测试源码两行行首残留补丁 `+`，已清除；R2-1 与两个补强逐条确认关闭）；**R4 READY，P0 0 / P1 0 / P2 0**（R3-1 确认关闭，全量 410 / 409，无新发现）。回执存档：`docs/relay/RELEASE_0.7.4_K3_CODE_REVIEW.md`。
+
+### 升级注意
+
+- **行为变化**：以 `【DSH RELAY BOOTSTRAP · …】` 开头、或用散文 `` `<path>.md`（sha256 `<digest>` `` 绑定 handoff 的 schedule 投递，现在会被认作 bootstrap：turn 1 / step 1 走自动提权门禁（此前这类会话只能靠工作区路径规则提权），之后进入故障转移与额度窗口订时（此前一次都不触发）。证据要求不变：非 schedule 来源、sha 与审批记录 / 回执不符的，照旧拒绝。
+- 修复对**已存在**的会话生效需要重新加载插件 / 重启 DSH，且该会话要在**下一次路由失败时**才会被认出；插件不会主动对闲置会话重放。
+- 回填对新拼写同样生效：历史会话的 `bootstrap_seen` 会在下次回填补上。
+- 安装：`plugin_manager install_bundle <仓库目录>` 或 `@joypatmos/dsh-session-relay@0.7.4`，然后重启 DSH；继续用 `link:` 指向本仓库时同样需要重启（或重新加载插件）。
 
 ## [0.7.3] - 2026-12-17
 

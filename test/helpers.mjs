@@ -141,6 +141,15 @@ export function bootstrapText(digest, file = 'docs/relay/HANDOFF.md') {
   return `[DSH-RELAY-BOOTSTRAP]\n交接文件：${file}\nhandoff sha256：${digest}\n`
 }
 
+/**
+ * The same bootstrap as a lead writes it when it composes the delivery by
+ * hand (the shape of the 0.7.3 online session 283997e5): the marker with the
+ * brackets dropped, a relay id inside, the handoff bound by sha.
+ */
+export function bootstrapTextBracketless(digest, file = 'docs/relay/HANDOFF.md', relayId = 'relay-fixture-0001') {
+  return `【DSH RELAY BOOTSTRAP · ${relayId}】你是接力会话的新 lead（唯一 owner）。\n\n**唯一入口**：先完整读取 \`${file}\`（sha256 \`${digest}\`，16,120 B；K3.1 Pro 复核 READY/P0=0；审批记录 \`${file}.approval.json\`）。`
+}
+
 // --- plugin mounting -------------------------------------------------------
 
 /**
