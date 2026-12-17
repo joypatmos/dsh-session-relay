@@ -8,10 +8,12 @@
 
 | 线 | 值 | 动作 |
 |---|---|---|
-| 软线 | 180k tokens | 只提示，不强制 |
-| 硬线 | 220k tokens | 立即停止扩大工作，起草自足 handoff |
-| 紧急线 | 250k tokens | 本步只做交接 |
+| 软线 | 430k tokens | 只提示，不强制 |
+| 硬线 | 450k tokens | 立即停止扩大工作，起草自足 handoff |
+| 紧急线 | 480k tokens | 本步只做交接 |
 
+- 锚点：glm-5.4 原生窗口 1M，智谱建议编码场景客户端窗口取 512k；三条线均压在 512k 内（硬线 88%、紧急线 94%），
+  面板「上下文窗口」栏填 `512000` 以得到正确占比与「硬线 > 90%」警戒。2026-12-15 随 lead 从 deepseek-v4.1-flash（180k/220k/250k）切换而调整。
 - 不得用上下文压缩代替接力；交接发生在「步骤之间」。
 - 压力以 `relay_status` / usage 实测为准；无实测时按最近一次保守估计，并在 handoff 注明。
 
@@ -42,12 +44,12 @@
 
 | 优先级 | 路由 | 思考档 |
 |---|---|---|
-| A（首选） | `ollama` / `deepseek-v4.1-flash:1017` | high |
-| B（待添加） | `ollama-b` / `deepseek-v4.1-flash:1017` | high |
-| C | `deepseek-account` / `deepseek-flash` | max |
+| A（首选） | `智谱-glm-a` / `glm-5.4` | high |
+| B | `智谱-glm-b` / `glm-5.4` | high |
 
-- 切换用 `relay_route`（默认只接受上表三组），并在 handoff / 台账登记实际路由与切换原因。
-- 路由链与选择策略在插件设置「Lead 指挥链」配置（`lead.strategy` 默认 `inherit`，即不改会话模型）；默认候选与上表一致，
+- 2026-12-15 起 lead 由 `ollama` / `deepseek-v4.1-flash` 切换为 glm-5.4；切换用 `relay_route`（默认只接受上表各组），
+  并在 handoff / 台账登记实际路由与切换原因。
+- 路由链与选择策略在插件设置「Lead 指挥链」配置（当前 `lead.strategy` = `availability`，自动选择可用候选）；默认候选与上表一致，
   改动只影响本机插件，不改变本政策的执行口径。
 - 不得用低档思考省成本。
 
