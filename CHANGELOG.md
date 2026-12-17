@@ -5,6 +5,30 @@
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-17
+
+### 新增
+
+- **额度全部打满时订时等待最早恢复的账号，到点自动切回并继续**。0.7.2 的环形转移把链走完一圈就停：所有候选都在限额里时，会话保持终端等用户。现在每条路由只要因**额度类**失败（`QUOTA` / `ACCOUNT_QUOTA` / `RATE_LIMIT` / `HTTP_429` / `HTTP_402`，或消息含 quota / rate limit / 使用上限 / 余额 / balance / credit）而关闭，就按进程记住「`provider/model` 已关闭、何时恢复」——所有会话共享（账号额度本来就共享），在窗口内环形转移**跳过**它而不是再撞一次；`maxFailovers` 的来回上限仍在，只是来回的每一跳不再打到已知关闭的账号。失败说明里写了重置时刻的，就解析出来：结构化 `retryAfter`（秒 / HTTP 日期）、消息里的墙上时钟（`2026-12-17 12:07:48`，智谱写法，按宿主本地时区读）、相对提示（`try again in 20s` / `1.5m` / `2m30s`）；过期、超过 24h 的（周限额）或不合用的当作未知。一圈都不可切且至少一条写明重置时刻时，给该会话**订时**到最早的那个重置 + 30s 缓冲（最长等 8 小时），记台账 `failover_scheduled`（`meta.at` 触发时刻、`meta.resetAt`、`meta.waitMs`、`meta.rearmed`、`meta.seq`、`meta.exhausted` 关闭路由列表）；到点由 `ctx.get('agents')` 找到仍在的会话，**按当前 Lead 链重新解析**目标（等待期间被删除 / 禁用的候选不再选中，effort 取当前配置；已不在链内则告警放弃、不计数不续跑）、重查续跑预算，切到那条路由并把「等待结束」通知（trailer 带 `resumeTrigger=timer`）交给 `whenIdle()` 续跑，记 `failover_resume`（`meta.trigger: timer`，不计入切换次数；回填按同一 key 记 `failover_resume`，不再伪增一次 `failover`）。后到的失败若给出**更早**的重置就提前订时（记新行，`rearmed: true`），更晚的不动。边界：订时续跑每会话每挂载最多 `maxFailovers` 次，用完留给用户；用户中途把会话切到链外路由则不动它（记一条告警；台账 `failover_scheduled.meta.fromProvider/fromModel` 持久化等待前的失败路由，重新挂载后守卫依旧成立）；等待期间用户停止该会话的任一回合即取消订时（台账记 `meta.cancelled: user-stop`，到点与重新挂载都不再续跑）；插件禁用 / `autoFailover` 关 / 子代理 / 未命中工作区不订时；挂载释放清掉全部订时，而配置 resync（即使 `autoBackfill=false`）不再误清订时；**重新挂载**时从台账找回仍在等待、会话仍活着、且其后没有再切换 / 续跑 / 取消的订时重新装上（按台账顺序判断，不按时间戳）；同一时刻并列时优先链首，刚失败的那条只在它严格更早时才等。
+- 台账新增「等待额度恢复」/「Quota wait scheduled」类型、筛选与详情（中英同步）；`failover_resume` 的 `meta.trigger` 新增 `timer`（「额度恢复订时到点」）。
+- `src/protocol.js` 新增导出 `isQuotaFailure(failure)`、`parseResetAt(failure, now)`、`RESET_AT_PARSE_HORIZON_MS`、`buildQuotaResumeMessage(...)`；`index.js` 新增导出 `QUOTA_RESUME_BUFFER_MS`（30s）、`QUOTA_RESUME_MAX_WAIT_MS`（8h）；`mount()` 接受可注入的 `options.setTimeout` / `clearTimeout`（测试用确定性计时器）。
+
+### 修复
+
+- 已知关闭的额度窗口在冷却期内不再被环形转移重选（此前 B 刚 429、A 也 429 时会立刻切回 B 再撞一次，白白多烧一个失败回合；这正是 0.7.2 K3 复核 P2-1）。未写重置时刻的额度失败按 5 分钟冷却。
+
+### 测试
+
+- 新增 host 用例（`test/failover.test.mjs`，59/59 = HEAD 37 条 − 改写 1 条 + 新增 23 条；K3 R1–R6 回归 14 条见下）：两账号 B → A 后 A 也打满 → 订时到 B（`failover_scheduled` 全字段、`resetAt` / `at` / `waitMs`、`exhausted` 列表）、到点前不动、到点切 B 并续跑（通知文案「等待结束：智谱-glm-a 限额打满后等待了额度恢复（RATE_LIMIT，已等待约 91 分钟），智谱-glm-b/glm-5.4 声明的限额窗口已恢复」——恢复的是目标 B、来源是 A、等待时长单列、`failover_resume` `trigger: timer`、不计切换次数、计时器用尽）；后到的更早重置提前订时（`rearmed: true`、`seq: 2`），更晚的不动；边界（未写重置 → 只冷却不订时；重置超 8h 不等；`autoFailover` / `enabled` 关不记不订）；每会话订时续跑最多 `maxFailovers` 次、用完不再订；用户切到链外路由则到点不切换不续跑并告警；挂载释放清计时器、之后不续跑；重新挂载只重装「仍在等待、会话仍活、其后无切换 / 续跑」的订时（已手动切换 / 会话已消失的不装）；同一 provider 多 model 按路由记关闭、兄弟 model 先试；`isQuotaFailure` / `parseResetAt` 分类与解析（结构化秒 / 小数秒 / HTTP 日期、墙上时钟、`20s` / `1.5m` / `500ms` / `2m30s`、过期 / 超期 / 不可用为 `null`）。原「A ⇄ B 来回到上限」用例改写为「已知关闭的窗口不再重选」。K3.1-pro R1 回归：P0-1 手工切到链外 → 重挂载 → 到点不切不续跑（守卫按台账持久化的失败路由）；P0-2 等待期间从链里删除 / 禁用目标 → 到点不选中并告警、effort 改动取当前值、配置 resync 不清订时；P1-3 `autoBackfill=false` 下保存配置订时仍在且到点续跑；P1-4 续跑通知回填为 `failover_resume`（同 key 去重），普通切换通知仍回填为 `failover`；P1-5 等待期间用户停止回合 → 取消订时（`meta.cancelled`），到点与重挂载均不续跑；R2 回归：P0 用户手工切到**第三条**链内路由（非来源 / 非目标）→ 到点同样不切不续跑；P1 订时已到点、通知尚在等 `whenIdle()` 时用户停止 → 续跑通知不再投递（无 timer resume 行）。R3 回归：到点后 `whenIdle()` 拒绝（通知 park）→ 已到点条目释放，其后更晚重置的关闭窗口仍能重新订时；已取消的到点通知的旧 idle 回调兑现时既不投递、也不碰同会话的新订时（每次到点带 generation，回调按 generation 核对）；取消行的键取该会话台账最大 seq + 1（`#cancel#<seq>`），同一 tick 内乃至跨重挂载都不与订时行或更早的取消行撞键。R4 回归：已取消的到点通知在 `whenIdle()` 拒绝时同样不 park（直接丢弃）；两次重挂载之间各自取消的等待两行都保留、第三次重挂载不会把已被取消的等待装回。R5 / R6 回归：旧到点通知的 `whenIdle()` 拒绝时，只要它已被取消、或该会话已有更新的等待（按每次到点分配的 generation 比较——即便新一代已投递并释放条目；或仅装上计时器），就不 park；先释放自己的条目再判定。新增 client 用例：`failover_scheduled` 中英渲染（含触发时刻）、`trigger: timer` 标签、筛选列表含新类型；`kind.` / `resumeTrigger.` 字典键同步。`test/helpers.mjs` 新增 `fakeTimers()`。
+- 变异验证（scratch 副本）：去掉「跳过已知关闭窗口」→ 6 条失败；去掉用户接管守卫 → 2 条；去掉并列时链首优先 → 1 条；释放不清订时 → 2 条；订时续跑不设上限 → 1 条；去掉到点重校验链 → 1 条；去掉用户停止取消 → 1 条；接管守卫放宽为「仍在链内」→ 1 条；去掉到点后待投递登记 → 1 条；`whenIdle()` 拒绝分支不释放已到点条目 → 1 条；去掉 generation 核对 → 1 条；已取消的到点通知在拒绝时仍 park → 1 条；取消键改回每挂载重置的计数器 → 1 条；拒绝守卫只认已到点的新等待 → 1 条；拒绝守卫去掉 generation 比较 → 1 条；去掉链外接管守卫 → 2 条；去掉回填 timer 分支 → 1 条；backfill 清计时器时连带清订时 → 1 条。
+- 完整套件 `npm test`：404 tests / 9 suites / 403 pass / **已知失败 1 条**（`test/packaging.test.mjs` hygiene 基线，8 条发现全在未跟踪交接材料）。
+
+### 升级注意
+
+- **行为变化**：所有候选都在限额里且至少一条写明重置时刻时，bootstrap 会话会在最早重置 + 30s 后自动切到那条路由并开启下一回合（消耗该账号额度），不再等用户输入；不想这样就把「额度耗尽自动切换」取消勾选（订时随之关闭），或把 `maxFailovers` 设为 0。
+- **已知边界**：用户手工切到**目标**路由后到点，会再 select 一次（等价 no-op）并发一条续跑通知——路由不会切错，下一回合仍会开（K3 R1 评为 P2-accepted）。重置时刻只在失败消息说了的时候才解析；宿主本地时区读墙上时钟（智谱为 +08:00，异地运行需注意）。额度恢复由提供方声明的时刻决定，不额外探测——到点若仍限额，会按普通切换再走一圈（受 `maxFailovers` 与订时续跑上限约束）。`failover_scheduled` 行不进回填（仅实时），重新挂载靠它重装订时。
+- 安装：`plugin_manager install_bundle <仓库目录>` 或 `@joypatmos/dsh-session-relay@0.7.3`，然后重启 DSH；继续用 `link:` 指向本仓库时同样需要重启（或重新加载插件）。
+
 ## [0.7.2] - 2026-12-17
 
 ### 修复

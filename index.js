@@ -51,8 +51,8 @@ import { SCAN_CACHE_MS, handoffRoots, scanHandoffs } from './src/handoffs.js'
 import { HttpError, PREFIX, createRouter, sanitizeMessage } from './src/http.js'
 import {
   alreadyInjected, bootstrapMessageOf, buildDecisionNudgeMessage, buildDecisionRuleMessage,
-  buildFailoverMessage, buildHandoffGateMessage, buildRelayDueMessage, hasDecisionMessage, isRouteFailure,
-  parseMeta, pendingFailover, surfaceMessages, scheduledPrompt, textOf,
+  buildFailoverMessage, buildHandoffGateMessage, buildQuotaResumeMessage, buildRelayDueMessage, hasDecisionMessage, isQuotaFailure,
+  isRouteFailure, parseMeta, parseResetAt, pendingFailover, surfaceMessages, scheduledPrompt, textOf,
 } from './src/protocol.js'
 import { RouteDirectory, enabledRoutes, normalizeRoutes, priorityOf, routeMatches, selectableRoutes } from './src/lead.js'
 import { ReviewerDirectory } from './src/reviewers.js'
@@ -63,9 +63,15 @@ import { WorkspaceMatcher, createdAtOf, isSubagentHeader, pathWithin } from './s
 export const name = 'session-relay'
 export const inject = ['tools', 'tokenMeter', 'llm']
 /** Keep in sync with package.json (the packaging test asserts it). */
-export const version = '0.7.2'
+export const version = '0.7.3'
 export const REPOSITORY_URL = 'https://github.com/joypatmos/dsh-session-relay'
 export const START_DELAY_MS = 30_000
+/** Wait past a window's stated reset before resuming on it (clock skew, propagation). */
+export const QUOTA_RESUME_BUFFER_MS = 30_000
+/** The longest the plugin waits for a window to reopen; a weekly limit is left to the user. */
+export const QUOTA_RESUME_MAX_WAIT_MS = 8 * 3600_000
+/** How long a quota failure that states no reset keeps its route out of the walk. */
+const QUOTA_COOLDOWN_MS = 5 * 60_000
 const DECISION_MAP_LIMIT = 5_000
 const TURN_SCAN_LIMIT = 20_000
 /** The only terminal text that exempts a turn from the decision nudge. */
@@ -228,6 +234,9 @@ export function verifyBootstrap({ root, cwd, prompt, approvalSuffix = '.approval
  */
 export function mount(ctx, config, options = {}) {
   const now = options.now ?? Date.now
+  /** Timer primitives, injectable so the quota-resume tests are deterministic. */
+  const setTimer = options.setTimeout ?? setTimeout
+  const clearTimer = options.clearTimeout ?? clearTimeout
   const startedAt = now()
   const schemaAvailable = options.schemaAvailable ?? (Config !== undefined)
   const home = options.home ?? process.env.DSH_HOME?.trim() ?? join(homedir(), '.dsh')
@@ -263,6 +272,25 @@ export function mount(ctx, config, options = {}) {
   /** Last authorisation-file error announced, so a bad file warns once. */
   let fullAccessWarned = null
   const failoverCounts = new Map()
+  /**
+   * Routes whose quota window is known to be closed, process-wide (an
+   * account's quota is shared by every session): `provider/model` → the
+   * failure that closed it and when it reopens. Entries expire by themselves
+   * and are pruned on read; a remount starts empty (the next failure refills
+   * it). Only quota-class failures are recorded: auth, server and transport
+   * trouble heals for other reasons and keeps the plain per-session cap.
+   */
+  const exhaustedRoutes = new Map()
+  /** One pending quota-resume timer per session: `{ timer, at, route, seq }`; `seq` keys each arming in the ledger. */
+  const quotaResumeTimers = new Map()
+  /** Scheduled resumes handed over per session and mount, bounded like `maxFailovers`. */
+  const quotaResumeCounts = new Map()
+  /** Sessions whose quota wait the user's stop ended; a timer resume owed to them is dropped, not parked. */
+  const cancelledQuotaWaits = new Set()
+  /** Monotonic id of fired hand-overs, so a stale idle callback can be told from the current one. */
+  let firedGeneration = 0
+  /** Per session, the newest timer hand-over generation ever armed (bounded like the other per-session maps). */
+  const timerGenerations = new Map()
   /**
    * Sessions the lead strategy already attempted (at most once per session and
    * mount). Marked before the first async step, so a missing catalog, a
@@ -400,6 +428,12 @@ export function mount(ctx, config, options = {}) {
   const timers = { startup: null, interval: null, startupArmed: true, nextAt: null }
 
   function clearTimers() {
+    clearBackfillTimers()
+    clearQuotaResumeTimers()
+  }
+
+  /** The backfill schedule only; the quota waits are none of its business (a config resync must not cancel them). */
+  function clearBackfillTimers() {
     if (timers.startup !== null) clearTimeout(timers.startup)
     if (timers.interval !== null) clearInterval(timers.interval)
     timers.startup = null
@@ -407,10 +441,16 @@ export function mount(ctx, config, options = {}) {
     timers.nextAt = null
   }
 
+  /** Every pending quota wait — only dispose calls this (and a re-arm replaces one). */
+  function clearQuotaResumeTimers() {
+    for (const pending of quotaResumeTimers.values()) clearTimer(pending.timer)
+    quotaResumeTimers.clear()
+  }
+
   function scheduleBackfillTimer() {
     const settings = current.stats
     if (!settings.autoBackfill) {
-      clearTimers()
+      clearBackfillTimers()
       return
     }
     if (timers.interval === null || timers.intervalMinutes !== settings.rescanMinutes) {
@@ -1038,6 +1078,9 @@ export function mount(ctx, config, options = {}) {
   })
 
   ctx.on('agent/turn-stopping', async (payload) => {
+    // The user stopped a turn of a session that is waiting for a quota
+    // window: that wait ends here. Stopping is not "resume me in hours".
+    if (payload?.signal?.aborted === true) cancelQuotaResume(payload?.agent, 'user-stop')
     try {
       const cfg = get()
       if (!cfg.enabled || !cfg.decision.enabled || !cfg.decision.enforce) return
@@ -1121,27 +1164,43 @@ export function mount(ctx, config, options = {}) {
       const exactRoute = failedModel !== null && fromIndex >= 0
       if (fromIndex < 0) fromIndex = chain.findIndex(route => route.provider === provider)
       const attempts = failoverCounts.get(sessionId) ?? 0
-      if (fromIndex < 0 || attempts >= cfg.maxFailovers) return next()
-      // Walk forward from the failed route, then wrap to the front of the
-      // chain: the last candidate must not be a dead end when an earlier
-      // route has recovered (0.7.1 online: a session sat on a rate-limited B
-      // while A was back). `maxFailovers` still bounds the total, so two
-      // exhausted routes ping-pong at most until the cap.
-      const forward = chain.length - 1 - fromIndex
-      const ordered = [...chain.slice(fromIndex + 1), ...chain.slice(0, fromIndex)]
+      if (fromIndex < 0) return next()
       let target = null
       let wrap = false
-      for (const [offset, route] of ordered.entries()) {
-        // Never retry the route that just failed, even when the fallback had
-        // to start from the provider's first candidate.
-        if (failedModel !== null && route.provider === provider && route.model === failedModel) continue
-        if (await routeAvailable(ctx, route)) {
-          target = route
-          wrap = offset >= forward
-          break
+      const failedRoute = failedModel !== null ? { provider, model: failedModel } : chain[fromIndex]
+      // A closed quota window is remembered for every session, before the cap:
+      // the walk must not try the account again while it is closed, and a
+      // stated reset is what a later scheduled resume waits for.
+      if (isQuotaFailure(failure)) rememberExhausted(failedRoute, failure)
+      if (attempts < cfg.maxFailovers) {
+        // Walk forward from the failed route, then wrap to the front of the
+        // chain: the last candidate must not be a dead end when an earlier
+        // route has recovered (0.7.1 online: a session sat on a rate-limited B
+        // while A was back). `maxFailovers` still bounds the total, so two
+        // exhausted routes ping-pong at most until the cap — and a route whose
+        // window is known to be closed is skipped altogether.
+        const forward = chain.length - 1 - fromIndex
+        const ordered = [...chain.slice(fromIndex + 1), ...chain.slice(0, fromIndex)]
+        for (const [offset, route] of ordered.entries()) {
+          // Never retry the route that just failed, even when the fallback had
+          // to start from the provider's first candidate.
+          if (failedModel !== null && route.provider === provider && route.model === failedModel) continue
+          if (exhaustionOf(route) !== null) continue
+          if (await routeAvailable(ctx, route)) {
+            target = route
+            wrap = offset >= forward
+            break
+          }
         }
       }
-      if (target === null) return next()
+      if (target === null) {
+        // Nothing to switch to right now (or the cap is reached): when every
+        // closed window says when it reopens, wait for the earliest one
+        // instead of leaving the session idle until the user returns. The
+        // failed turn still closes as before — the wake is a later turn.
+        scheduleQuotaResume({ chain, sessionId, header, workspace, from: failedRoute, code: failure?.code })
+        return next()
+      }
       const message = buildFailoverMessage({ from: provider, to: target, code: failure?.code })
       agent.model.select({ provider: target.provider, model: target.model, reasoningEffort: target.effort })
       // This listener answers no `{ kind: 'retry' }`: the loop closes the failed
@@ -1214,7 +1273,7 @@ export function mount(ctx, config, options = {}) {
    * queued at once, as before). A mount released before the turn closes parks
    * the notice the same way instead of dropping it.
    */
-  function continueAfterFailover({ agent, message, signal, sessionId, cwd, workspaceId, target, code }) {
+  function continueAfterFailover({ agent, message, signal, sessionId, cwd, workspaceId, target, code, trigger = 'idle', generation = 0 }) {
     if (typeof agent.whenIdle !== 'function') {
       agent.followup(message)
       return 'immediate'
@@ -1236,11 +1295,20 @@ export function mount(ctx, config, options = {}) {
       return 'immediate'
     }
     Promise.resolve(idle).then(
-      () => resumeFailover({ agent, message, signal, trigger: 'idle', sessionId, cwd, workspaceId, target, code }),
+      () => resumeFailover({ agent, message, signal, trigger, sessionId, cwd, workspaceId, target, code, generation }),
       (error) => {
         // The driver's settlement is unknowable: park the notice the way 0.7.0
-        // did, so the user's next message still carries it.
+        // did, so the user's next message still carries it — unless a timer
+        // hand-over was cancelled or superseded meanwhile: then the notice
+        // is dropped, not parked behind the user's back.
         safeWarn(ctx, 'session-relay: failover resume waits for the next turn', error)
+        // A timer hand-over that is no longer the session's newest — cancelled,
+        // superseded by a later wait that may already have been delivered (a
+        // newer generation), or by one merely armed (a live timer entry) — is
+        // stale: its notice is dropped, not parked. Disposal parks as before
+        // (see `resumeFailover`); the plain failover path keeps 0.7.0 untouched.
+        releaseFiredHandover(sessionId, generation)
+        if (trigger === 'timer' && (cancelledQuotaWaits.has(sessionId) || latestTimerGenerationOf(sessionId) !== generation || quotaResumeTimers.has(sessionId))) return
         parkFailover(agent, message)
       },
     ).catch(error => safeWarn(ctx, 'session-relay: failover resume failed', error))
@@ -1251,9 +1319,16 @@ export function mount(ctx, config, options = {}) {
    * Re-queue the failover notice once the failed turn has closed, and record
    * it. Runs from a promise callback, so nothing here may throw.
    */
-  function resumeFailover({ agent, message, signal, trigger, sessionId, cwd, workspaceId, target, code }) {
+  function resumeFailover({ agent, message, signal, trigger, sessionId, cwd, workspaceId, target, code, generation = 0 }) {
     // The user stopped the failing turn: a resume would run behind their back.
     if (signal?.aborted) return
+    // A timer resume whose wait was cancelled while the turn was closing.
+    if (trigger === 'timer' && cancelledQuotaWaits.has(sessionId)) return
+    // A timer resume owed to an older arming of this session: a newer wait
+    // (or a cancel) superseded it, and it must not touch the newer entry.
+    if (trigger === 'timer' && firedGenerationOf(sessionId) !== generation) return
+    // Delivered (or parked below): the hand-over is no longer pending.
+    if (trigger === 'timer') releaseFiredHandover(sessionId, generation)
     if (disposed) {
       // The mount was released while the failed turn was closing: hand the
       // notice over the way 0.7.0 did (no ledger row), so the next mount's
@@ -1273,6 +1348,22 @@ export function mount(ctx, config, options = {}) {
       // The notice is already handed over; only the ledger row is lost.
       safeWarn(ctx, 'session-relay: failover resume could not be recorded', error)
     }
+  }
+
+  /** The generation of a session's fired-but-undelivered hand-over, or null when none is owed. */
+  function firedGenerationOf(sessionId) {
+    const pending = quotaResumeTimers.get(sessionId)
+    return pending !== undefined && pending.fired === true ? pending.generation : null
+  }
+
+  /** The newest timer hand-over generation of a session, whether still owed, delivered or cancelled. */
+  function latestTimerGenerationOf(sessionId) {
+    return timerGenerations.get(sessionId) ?? 0
+  }
+
+  /** Forget a fired hand-over — only if it is still the one this callback belongs to. */
+  function releaseFiredHandover(sessionId, generation) {
+    if (firedGenerationOf(sessionId) === generation) quotaResumeTimers.delete(sessionId)
   }
 
   /**
@@ -1354,6 +1445,244 @@ export function mount(ctx, config, options = {}) {
     } catch (error) {
       safeWarn(ctx, 'session-relay: pending failover resume failed', error)
       return false
+    }
+  }
+
+  // --- quota windows: wait for the earliest reopen --------------------------
+
+  const routeKeyOf = route => `${route.provider}/${route.model}`
+
+  /** Remember that `route`'s quota window is closed, and when it reopens if the failure says. */
+  function rememberExhausted(route, failure) {
+    const at = now()
+    const resetAt = parseResetAt(failure, at)
+    exhaustedRoutes.set(routeKeyOf(route), {
+      provider: route.provider,
+      model: route.model,
+      code: String(failure?.code ?? 'QUOTA').slice(0, 40),
+      at,
+      resetAt,
+      expiresAt: resetAt === null ? at + QUOTA_COOLDOWN_MS : resetAt + QUOTA_RESUME_BUFFER_MS,
+    })
+  }
+
+  /** The still-valid record of a closed window on `route`, or null; prunes what has expired. */
+  function exhaustionOf(route) {
+    const at = now()
+    for (const [key, record] of exhaustedRoutes) if (record.expiresAt <= at) exhaustedRoutes.delete(key)
+    const record = exhaustedRoutes.get(routeKeyOf(route))
+    return record !== undefined && record.expiresAt > at ? record : null
+  }
+
+  /** The live agent of a session id, through the host registry; null when it is gone. */
+  function findAgent(sessionId) {
+    try {
+      const agents = typeof ctx.get === 'function' ? ctx.get('agents') : null
+      if (agents === null || typeof agents.list !== 'function') return null
+      return agents.list().find(agent => agent?.session?.id === sessionId) ?? null
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * Nothing is switchable right now and the chain holds closed windows: arm
+   * the session's timer at the earliest stated reopen (+ buffer) on that
+   * route. A timer already armed for an earlier (or the same) instant stays;
+   * a later failure that reopens earlier moves it, one that reopens later
+   * does not. At most `maxFailovers` scheduled resumes are handed over per
+   * session and mount, so a window that never really reopens cannot loop.
+   */
+  function scheduleQuotaResume({ chain, sessionId, header, workspace, from, code }) {
+    if (disposed || from === undefined || (quotaResumeCounts.get(sessionId) ?? 0) >= get().maxFailovers) return null
+    const at = now()
+    const failedKey = routeKeyOf(from)
+    let best = null
+    for (const [order, route] of chain.entries()) {
+      const record = exhaustionOf(route)
+      if (record === null || record.resetAt === null) continue
+      const fireAt = record.resetAt + QUOTA_RESUME_BUFFER_MS
+      if (fireAt <= at || fireAt - at > QUOTA_RESUME_MAX_WAIT_MS) continue
+      // The earliest reopen wins; a tie goes to the chain order, and the
+      // route that just failed is only waited for when it reopens strictly
+      // earlier than every other closed window (waiting for the account the
+      // session is already on would "switch" to where it is).
+      const candidate = { route, record, fireAt, order, current: routeKeyOf(route) === failedKey }
+      if (best === null) {
+        best = candidate
+        continue
+      }
+      if (candidate.fireAt < best.fireAt
+        || (candidate.fireAt === best.fireAt && !candidate.current && best.current)
+        || (candidate.fireAt === best.fireAt && candidate.current === best.current && order < best.order)) {
+        best = candidate
+      }
+    }
+    if (best === null) return null
+    const pending = quotaResumeTimers.get(sessionId)
+    if (pending !== undefined && pending.at <= best.fireAt) return null
+    if (pending !== undefined) clearTimer(pending.timer)
+    return armQuotaResume({
+      sessionId, route: best.route, from, code: best.record.code, fireAt: best.fireAt, resetAt: best.record.resetAt, failedAt: best.record.at,
+      header, workspaceId: workspace.workspaceId, rearmed: pending !== undefined,
+      exhausted: chain.filter(route => exhaustionOf(route) !== null).map(routeKeyOf).join(','),
+      fromProvider: from.provider, fromModel: from.model,
+    })
+  }
+
+  function armQuotaResume({ sessionId, route, from, code, fireAt, resetAt, failedAt, header, workspaceId, rearmed, exhausted = '', fromProvider, fromModel }) {
+    // Each arming is its own ledger row (a re-arm after a remount, or a move
+    // to an earlier reopen, must not be deduped away by the first one's key).
+    // After a remount the in-memory seq is gone: the session's own ledger rows keep the count.
+    const seq = Math.max(quotaResumeTimers.get(sessionId)?.seq ?? 0, ...stats.recent({ sessionId, kind: 'failover_scheduled', limit: 200 }).map(event => Number(event.meta?.seq) || 0)) + 1
+    const timer = setTimer(() => {
+      quotaResumeTimers.delete(sessionId)
+      fireQuotaResume({ sessionId, route, from, code, fireAt, resetAt, failedAt, header, workspaceId })
+    }, Math.max(0, fireAt - now()))
+    timer.unref?.()
+    quotaResumeTimers.set(sessionId, { timer, at: fireAt, route, seq })
+    cancelledQuotaWaits.delete(sessionId)
+    stats.append({
+      kind: 'failover_scheduled',
+      key: `failover_scheduled#${sessionId}#${fireAt}#${seq}`,
+      origin: 'live',
+      sessionId,
+      cwd: header?.cwd,
+      workspaceId,
+      provider: route.provider,
+      model: route.model,
+      code,
+      meta: { at: fireAt, resetAt, waitMs: Math.max(0, fireAt - now()), rearmed, seq, exhausted, fromProvider, fromModel },
+    })
+    return { at: fireAt, route }
+  }
+
+  /**
+   * End a session's wait for a quota window: clear its timer and write a
+   * `failover_scheduled` row with `meta.cancelled` so a remount — which has
+   * no memory of the cancel — reads the wait as over (the row is newer than
+   * the arming, so `rearmQuotaResumes` sees the session as moved on).
+   */
+  function cancelQuotaResume(agent, reason) {
+    try {
+      const sessionId = agent?.session?.id
+      if (typeof sessionId !== 'string' || sessionId === '') return
+      const pending = quotaResumeTimers.get(sessionId)
+      if (pending === undefined) {
+        // Nothing armed and nothing owed: forget an earlier cancel so a
+        // later wait of this session can be scheduled afresh.
+        return
+      }
+      // `timer: null` is a fired wait whose notice is still owed (waiting
+      // for `whenIdle()`): there is nothing to clear, the hand-over is dropped.
+      if (pending.timer !== null) clearTimer(pending.timer)
+      quotaResumeTimers.delete(sessionId)
+      cancelledQuotaWaits.add(sessionId)
+      // Keyed by the ledger's own seq (max over this session's rows, so it
+      // survives a remount where every in-memory counter restarts).
+      const seq = Math.max(1, ...stats.recent({ sessionId, kind: 'failover_scheduled', limit: 200 }).map(event => Number(event.meta?.seq) || 0)) + 1
+      stats.append({
+        kind: 'failover_scheduled',
+        key: `failover_scheduled#${sessionId}#cancel#${seq}`,
+        origin: 'live',
+        sessionId,
+        cwd: agent.session.header?.cwd,
+        provider: pending.route.provider,
+        model: pending.route.model,
+        meta: { at: pending.at, resetAt: null, waitMs: 0, rearmed: true, seq, cancelled: reason, fired: pending.fired === true },
+      })
+    } catch (error) {
+      safeWarn(ctx, 'session-relay: quota wait cancel failed', error)
+    }
+  }
+
+  /**
+   * The waited-for window has reopened (by the provider's word): switch the
+   * session to that route and hand over the notice so the next turn continues
+   * there — from idle at once, otherwise once the current turn closes. The
+   * target is looked up again in the *current* lead chain (a route the user
+   * removed or disabled meanwhile is never selected, and the current effort
+   * wins), the resume budget is re-read, and a session the user moved off
+   * the chain meanwhile is left alone.
+   */
+  function fireQuotaResume({ sessionId, route, from, code, fireAt, resetAt, failedAt, header, workspaceId }) {
+    if (disposed) return
+    try {
+      const cfg = get()
+      if (!cfg.enabled || !cfg.autoFailover) return
+      if (cfg.excludeSubagents && isSubagentHeader(header)) return
+      if (!matcher.match(header?.cwd).matched) return
+      if ((quotaResumeCounts.get(sessionId) ?? 0) >= cfg.maxFailovers) return
+      const target = enabledRoutes(cfg.lead).find(candidate => routeMatches(candidate, route))
+      if (target === undefined) {
+        safeWarn(ctx, 'session-relay: quota resume skipped; the route is no longer in the lead chain')
+        return
+      }
+      exhaustedRoutes.delete(routeKeyOf(target))
+      const agent = findAgent(sessionId)
+      if (agent === null) return
+      const current = currentRouteOf(agent)
+      // The session must still sit on the route the wait was armed for (the
+      // one that failed, persisted in the ledger across a remount) or on the
+      // target (moved there by hand). Any other route — a third chain route
+      // included — is the user's call and the wait is dropped.
+      if (current !== null && !routeMatches(current, from) && !routeMatches(current, target)) {
+        safeWarn(ctx, 'session-relay: quota resume skipped; the session moved to another route')
+        return
+      }
+      quotaResumeCounts.set(sessionId, (quotaResumeCounts.get(sessionId) ?? 0) + 1)
+      agent.model.select({ provider: target.provider, model: target.model, reasoningEffort: target.effort })
+      const generation = ++firedGeneration
+      rememberTurn(timerGenerations, sessionId, generation)
+      // From here until `whenIdle()` settles the resume is owed but not yet
+      // delivered: a user stop in that window must still be able to drop it,
+      // so the session stays registered as having a live timer hand-over.
+      const seq = Math.max(1, ...stats.recent({ sessionId, kind: 'failover_scheduled', limit: 200 }).map(event => Number(event.meta?.seq) || 0))
+      quotaResumeTimers.set(sessionId, { timer: null, at: fireAt, route: target, seq, fired: true, generation })
+      const message = buildQuotaResumeMessage({
+        from: from?.provider ?? current?.provider ?? target.provider, to: target, code, resetAt, waitedMs: Math.max(0, now() - failedAt), id: randomUUID(),
+      })
+      const settled = continueAfterFailover({ agent, message, sessionId, cwd: header?.cwd, workspaceId, target, code, trigger: 'timer', generation })
+      if (settled === 'immediate') releaseFiredHandover(sessionId, generation)
+    } catch (error) {
+      safeWarn(ctx, 'session-relay: quota resume failed', error)
+    }
+  }
+
+  /**
+   * A remount loses the in-memory timers; the ledger still says which
+   * sessions were waiting and until when. Re-arm the waits whose instant is
+   * still ahead and that nothing since has ended (a later switch or resume
+   * means the session moved on). The closed-window records are not rebuilt:
+   * the timer only needs the route it was told to resume on.
+   */
+  function rearmQuotaResumes() {
+    const at = now()
+    for (const event of stats.recent({ kind: 'failover_scheduled', limit: 200 })) {
+      const fireAt = event.meta?.at
+      if (typeof fireAt !== 'number' || fireAt <= at || fireAt - at > QUOTA_RESUME_MAX_WAIT_MS) continue
+      // A cancelled wait is over for good, and the newest row of a session is
+      // the one that counts (a cancel or a re-arm supersedes the first row).
+      if (typeof event.meta?.cancelled === 'string') continue
+      // `recent()` lists newest first: anything listed before the wait (a
+      // later switch, a resume, a later wait) means the session moved on.
+      // Position, not timestamps — the clock may not have moved between them.
+      const history = stats.recent({ sessionId: event.sessionId, limit: 50 })
+      const index = history.findIndex(other => other.id === event.id)
+      const moved = index > 0 && history.slice(0, index).some(other => other.kind === 'failover' || other.kind === 'failover_resume' || other.kind === 'failover_scheduled')
+      if (moved || index < 0) continue
+      const route = enabledRoutes(get().lead).find(candidate => candidate.provider === event.provider && candidate.model === event.model)
+      const agent = findAgent(event.sessionId)
+      if (route === undefined || agent === null || quotaResumeTimers.has(event.sessionId)) continue
+      // The route the wait was armed for (persisted), never the session's
+      // current route — a user who moved the session meanwhile must still be
+      // recognised as having moved it.
+      const fromProvider = typeof event.meta?.fromProvider === 'string' ? event.meta.fromProvider : route.provider
+      const fromModel = typeof event.meta?.fromModel === 'string' ? event.meta.fromModel : route.model
+      armQuotaResume({
+        sessionId: event.sessionId, route, from: { provider: fromProvider, model: fromModel }, code: event.code, fireAt, resetAt: event.meta.resetAt,
+        failedAt: event.at, header: agent.session.header, workspaceId: event.workspaceId, rearmed: true, exhausted: event.meta.exhausted, fromProvider, fromModel,
+      })
     }
   }
 
@@ -1599,7 +1928,7 @@ export function mount(ctx, config, options = {}) {
       description:
         'Read the relay statistics ledger. action=summary returns the totals and the by-day / by-workspace / by-reviewer breakdown of a range '
         + '(24h | 7d | 30d | all); action=sessions lists monitored sessions; action=ledger returns the newest events (relay_due, bootstrap_grant, '
-        + 'workspace_grant, bootstrap_seen, failover, failover_resume, reviewer_pick, decision_nudge). Handoffs come from the on-disk handoff scan, never from bootstrap events.',
+        + 'workspace_grant, bootstrap_seen, failover, failover_scheduled, failover_resume, reviewer_pick, decision_nudge). Handoffs come from the on-disk handoff scan, never from bootstrap events.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -1760,7 +2089,8 @@ export function mount(ctx, config, options = {}) {
   }
 
   // Agents that were already live before this mount (a plugin reload keeps
-  // them) get the same sweep as the ones created afterwards.
+  // them) get the same sweep as the ones created afterwards, and the waits
+  // a previous mount armed for closed quota windows are re-armed.
   try {
     const agents = typeof ctx.get === 'function' ? ctx.get('agents') : null
     if (agents && typeof agents.list === 'function') {
@@ -1768,6 +2098,11 @@ export function mount(ctx, config, options = {}) {
     }
   } catch (error) {
     safeWarn(ctx, 'session-relay: failover resume sweep failed', error)
+  }
+  try {
+    rearmQuotaResumes()
+  } catch (error) {
+    safeWarn(ctx, 'session-relay: quota resume re-arm failed', error)
   }
 
   return {

@@ -12,11 +12,12 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 
 import { defaultConfig } from '../src/config.js'
-import { buildFailoverMessage, isRouteFailure, parseMeta } from '../src/protocol.js'
+import { buildFailoverMessage, buildQuotaResumeMessage, isQuotaFailure, isRouteFailure, parseMeta, parseResetAt } from '../src/protocol.js'
+import { extractEvents } from '../src/backfill.js'
 import { EVENT_KINDS } from '../src/stats.js'
 import {
-  bootstrapText, demoConfig, fakeInbox, makeAgent, makeCtx, message, modelInfo, mountPlugin, preStep, prepareProject,
-  requestError, scheduleMessage, tempHome,
+  bootstrapText, demoConfig, fakeInbox, fakeTimers, makeAgent, makeCtx, message, modelInfo, mountPlugin, preStep, prepareProject,
+  requestError, scheduleMessage, tempHome, turnStopping,
 } from './helpers.mjs'
 
 const T0 = 1_766_000_000_000
@@ -32,13 +33,12 @@ const QUOTA = { code: 'QUOTA', message: 'quota exhausted' }
 const DELEGATED = Symbol('delegated')
 
 /** A fake agent that already carries a verified bootstrap delivery on its surface. */
-function setup({ models = ALL_REGISTERED, config, ctxOptions = {}, surface = 'verified' } = {}) {
-  const home = tempHome('failover')
+function setup({ models = ALL_REGISTERED, config, ctxOptions = {}, surface = 'verified', mountOptions = {}, home = tempHome('failover'), now = () => T0 } = {}) {
   const root = join(home, 'project')
   mkdirSync(root, { recursive: true })
   const digest = prepareProject(root)
   const made = makeCtx({ models, ...ctxOptions })
-  const plugin = mountPlugin(made.ctx, demoConfig(root, config), { home, now: () => T0 })
+  const plugin = mountPlugin(made.ctx, demoConfig(root, config), { home, now, ...mountOptions })
   const events = surface === 'verified'
     ? [{ type: 'user/message', seq: 1, time: T0, data: scheduleMessage(bootstrapText(digest)) }]
     : surface === 'forged'
@@ -107,6 +107,31 @@ test('B → C, then C wraps to A: the chain end is no longer a dead end', async 
   assert.equal(failoverEvents(plugin).length, 2)
 })
 
+test('a wrap never reselects the failed route and skips an unregistered one on the way', async () => {
+  // Chain [A, B, C]: C fails, A has no adapter, so the wrap passes A and lands on B.
+  const { fail, agent, made } = setup({ models: { 'ollama-b': [modelInfo('deepseek-v4.1-flash:1017')], 'deepseek-account': [modelInfo('deepseek-flash')] } })
+  const own = agent()
+  own.model.current = () => ({ provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: 'max' })
+  await fail(own, { provider: 'deepseek-account', failure: QUOTA })
+  assert.deepEqual(own.selections, [ROUTE_B])
+  assert.deepEqual(made.calls.listModels, ['ollama', 'ollama-b'], 'A is probed and skipped; C itself is never probed again')
+})
+
+test('a duplicate (provider, model) candidate under another id never reselects the failed route', async () => {
+  // The validator rejects duplicate ids, not duplicate provider/model pairs:
+  // a2 is the failed route in disguise, and the wrap would reach it once B
+  // (no adapter) is skipped.
+  const a1 = { id: 'a1', provider: 'p', model: 'm1', effort: 'high' }
+  const b = { id: 'b', provider: 'p2', model: 'm3', effort: 'max' }
+  const a2 = { id: 'a2', provider: 'p', model: 'm1', effort: 'high' }
+  const { fail, agent, plugin } = setup({ models: { p: [modelInfo('m1')] }, config: { lead: { strategy: 'availability', candidates: [a1, b, a2] } } })
+  const own = agent()
+  own.model.current = () => ({ provider: 'p', model: 'm1', reasoningEffort: 'high' })
+  assert.equal(await fail(own, { provider: 'p', failure: QUOTA }), DELEGATED)
+  assert.deepEqual(own.selections, [])
+  assert.deepEqual(failoverEvents(plugin), [])
+})
+
 test('at most two switches: the full chain A → B → C is the limit', async () => {
   const { fail, agent, plugin } = setup()
   const own = agent()
@@ -153,50 +178,780 @@ test('the chain wraps: B\'s failure selects A when B is the last route (two acco
   assert.equal(own.followups.length, 0, 'deferred: the notice waits for the failed turn to close')
 })
 
-test('the wrap is bounded: A ⇄ B ping-pongs at most to maxFailovers, then the failure is delegated', async () => {
-  const glmA = { provider: '智谱-glm-a', model: 'glm-5.4', effort: 'high' }
-  const glmB = { provider: '智谱-glm-b', model: 'glm-5.4', effort: 'high' }
-  const { fail, agent, plugin } = setup({
-    models: { '智谱-glm-a': [modelInfo('glm-5.4')], '智谱-glm-b': [modelInfo('glm-5.4')] },
-    config: { lead: { strategy: 'availability', candidates: [glmA, glmB] } },
-  })
+test('a closed quota window is not retried: B → A wraps once, then A\'s failure neither ping-pongs back nor waits without a stated reset', async () => {
+  const timers = fakeTimers()
+  const { fail, agent, plugin } = setup({ models: GLM_MODELS, config: GLM_CHAIN, mountOptions: timers })
   const own = agent()
   let select = { provider: '智谱-glm-b', model: 'glm-5.4', reasoningEffort: 'high' }
   own.model.current = () => select
-  await fail(own, { provider: '智谱-glm-b', failure: QUOTA }) // B → A: the wrap
+  await fail(own, { provider: '智谱-glm-b', failure: QUOTA }) // B → A (the wrap); B is now known closed for the cooldown
   select = { provider: '智谱-glm-a', model: 'glm-5.4', reasoningEffort: 'high' }
-  await fail(own, { provider: '智谱-glm-a', failure: QUOTA }) // A → B: forward again (A is the chain's front)
-  assert.deepEqual(own.selections.map(route => route.provider), ['智谱-glm-a', '智谱-glm-b'])
-  assert.deepEqual(failoverEvents(plugin).map(event => event.meta.wrap), [false, true], 'newest first: A → B is forward, B → A was the wrap')
-  select = { provider: '智谱-glm-b', model: 'glm-5.4', reasoningEffort: 'high' }
-  assert.equal(await fail(own, { provider: '智谱-glm-b', failure: QUOTA }), DELEGATED, 'the cap ends the ping-pong')
-  assert.equal(own.selections.length, 2)
-  assert.equal(failoverEvents(plugin).length, 2)
+  assert.equal(await fail(own, { provider: '智谱-glm-a', failure: QUOTA }), DELEGATED, 'B is closed: no switch back; no stated reset: nothing to wait for')
+  assert.deepEqual(own.selections.map(route => route.provider), ['智谱-glm-a'])
+  assert.equal(failoverEvents(plugin).length, 1)
+  assert.deepEqual(scheduledEvents(plugin), [])
+  assert.equal(timers.size(), 0)
+  // Failures that are not quota failures keep the plain per-session cap:
+  // A → B is forward, B → A is the wrap, and the third failure is delegated.
+  const plain = setup({ models: GLM_MODELS, config: GLM_CHAIN, mountOptions: fakeTimers() })
+  const other = plain.agent()
+  let sel = { provider: '智谱-glm-a', model: 'glm-5.4', reasoningEffort: 'high' }
+  other.model.current = () => sel
+  const SERVER = { code: 'SERVER', message: '5xx' }
+  await plain.fail(other, { provider: '智谱-glm-a', failure: SERVER })
+  sel = { provider: '智谱-glm-b', model: 'glm-5.4', reasoningEffort: 'high' }
+  await plain.fail(other, { provider: '智谱-glm-b', failure: SERVER })
+  assert.deepEqual(failoverEvents(plain.plugin).map(event => event.meta.wrap), [true, false], 'newest first')
+  sel = { provider: '智谱-glm-a', model: 'glm-5.4', reasoningEffort: 'high' }
+  assert.equal(await plain.fail(other, { provider: '智谱-glm-a', failure: SERVER }), DELEGATED, 'the cap ends it')
+  assert.deepEqual(scheduledEvents(plain.plugin), [], 'a server failure has no window to wait for')
 })
 
-test('a wrap never reselects the failed route and skips an unregistered one on the way', async () => {
-  // Chain [A, B, C]: C fails, A has no adapter, so the wrap passes A and lands on B.
-  const { fail, agent, made } = setup({ models: { 'ollama-b': [modelInfo('deepseek-v4.1-flash:1017')], 'deepseek-account': [modelInfo('deepseek-flash')] } })
-  const own = agent()
-  own.model.current = () => ({ provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: 'max' })
-  await fail(own, { provider: 'deepseek-account', failure: QUOTA })
-  assert.deepEqual(own.selections, [ROUTE_B])
-  assert.deepEqual(made.calls.listModels, ['ollama', 'ollama-b'], 'A is probed and skipped; C itself is never probed again')
+// --- quota windows: wait for the earliest reopen ----------------------------
+
+const GLM_A = { provider: '智谱-glm-a', model: 'glm-5.4', effort: 'high' }
+const GLM_B = { provider: '智谱-glm-b', model: 'glm-5.4', effort: 'high' }
+const GLM_MODELS = { '智谱-glm-a': [modelInfo('glm-5.4')], '智谱-glm-b': [modelInfo('glm-5.4')] }
+const GLM_CHAIN = { lead: { strategy: 'availability', candidates: [GLM_A, GLM_B] } }
+const scheduledEvents = plugin => plugin.stats.recent({ limit: 100, kind: 'failover_scheduled' })
+const resumedEvents = plugin => plugin.stats.recent({ limit: 100, kind: 'failover_resume' })
+const pad = value => String(value).padStart(2, '0')
+/** A wall clock `ms` after T0 in the host's local zone, the way the 智谱 API words a reset. */
+const wall = ms => {
+  const d = new Date(T0 + ms)
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+}
+const glmLimit = ms => ({ code: 'RATE_LIMIT', status: 429, message: `429: {"code":"1308","message":"已达到 5 小时的使用上限。您的限额将在 ${wall(ms)} 重置。"}` })
+const GLM_SELECT = provider => ({ provider, model: 'glm-5.4', reasoningEffort: 'high' })
+const MIN = 60_000
+
+test('P1-4: a quota-resume notice is backfilled as a failover_resume, not an extra failover', () => {
+  const notice = buildQuotaResumeMessage({ from: '智谱-glm-a', to: GLM_B, code: 'RATE_LIMIT', resetAt: T0 + MIN, waitedMs: MIN, id: 'notice-quota' })
+  const log = { type: 'user/message', seq: 5, time: T0 + MIN, data: JSON.parse(JSON.stringify(notice)) }
+  const [event] = extractEvents({ sessionId: 'session-p1-4', cwd: '/workspace-root/demo-project', workspaceId: 'demo', events: [log] })
+  assert.equal(event.kind, 'failover_resume')
+  assert.equal(event.origin, 'backfill')
+  assert.equal(event.key, 'failover_resume#notice-quota', 'the same key the live resume row uses, so the two dedupe')
+  assert.equal(event.provider, '智谱-glm-b')
+  assert.equal(event.model, 'glm-5.4')
+  assert.deepEqual(event.meta, { trigger: 'timer', code: 'RATE_LIMIT' })
+  assert.equal(event.from, undefined)
+  // A plain failover notice is still backfilled as a failover.
+  const plain = buildFailoverMessage({ from: '智谱-glm-a', to: GLM_B, code: 'RATE_LIMIT', id: 'notice-plain' })
+  const [other] = extractEvents({ sessionId: 'session-p1-4', cwd: '/workspace-root/demo-project', workspaceId: 'demo', events: [{ type: 'user/message', seq: 6, time: T0 + MIN, data: plain }] })
+  assert.equal(other.kind, 'failover')
+  assert.equal(other.key, 'failover#notice-plain')
 })
 
-test('a duplicate (provider, model) candidate under another id never reselects the failed route', async () => {
-  // The validator rejects duplicate ids, not duplicate provider/model pairs:
-  // a2 is the failed route in disguise, and the wrap would reach it once B
-  // (no adapter) is skipped.
-  const a1 = { id: 'a1', provider: 'p', model: 'm1', effort: 'high' }
-  const b = { id: 'b', provider: 'p2', model: 'm3', effort: 'max' }
-  const a2 = { id: 'a2', provider: 'p', model: 'm1', effort: 'high' }
-  const { fail, agent, plugin } = setup({ models: { p: [modelInfo('m1')] }, config: { lead: { strategy: 'availability', candidates: [a1, b, a2] } } })
+test('every window closed with a stated reset: the session waits for the earliest reopen, then switches back and continues by itself', async () => {
+  const timers = fakeTimers()
+  // A clock the test moves, so the "waited N minutes" in the notice is real.
+  let clock = T0
+  const now = () => clock
+  const live = []
+  const { fail, agent, plugin } = setup({ models: GLM_MODELS, config: GLM_CHAIN, mountOptions: timers, ctxOptions: { agents: { list: () => live } }, now })
+  const own = agent({ id: 'session-quota', idle: Promise.resolve() })
+  live.push(own)
+  let select = GLM_SELECT('智谱-glm-b')
+  own.model.current = () => select
+  // 1. B closes 90 min from now: nothing else is known, so the walk wraps to A.
+  await fail(own, { provider: '智谱-glm-b', failure: glmLimit(90 * MIN) })
+  await settle()
+  assert.deepEqual(own.selections.map(route => route.provider), ['智谱-glm-a'])
+  assert.equal(own.followups.length, 1, 'the plain failover notice was handed over once the failed turn closed')
+  select = GLM_SELECT('智谱-glm-a')
+  // 2. A closes 150 min from now: B is still closed, nothing is switchable → wait for B (the earlier reopen).
+  assert.equal(await fail(own, { provider: '智谱-glm-a', failure: glmLimit(150 * MIN) }), DELEGATED, 'the failed turn still closes as before; the wake is a later turn')
+  assert.equal(own.selections.length, 1)
+  assert.equal(timers.size(), 1, 'one timer is armed')
+  const [scheduled] = scheduledEvents(plugin)
+  assert.equal(scheduled.kind, 'failover_scheduled')
+  assert.equal(scheduled.origin, 'live')
+  assert.equal(scheduled.sessionId, 'session-quota')
+  assert.equal(scheduled.provider, '智谱-glm-b', 'the earliest reopen wins')
+  assert.equal(scheduled.model, 'glm-5.4')
+  assert.equal(scheduled.code, 'RATE_LIMIT')
+  assert.equal(scheduled.meta.at, T0 + 90 * MIN + 30_000, 'the reset plus the buffer')
+  assert.equal(scheduled.meta.resetAt, T0 + 90 * MIN)
+  assert.equal(scheduled.meta.waitMs, 90 * MIN + 30_000)
+  assert.equal(scheduled.meta.rearmed, false)
+  assert.equal(scheduled.meta.seq, 1)
+  assert.equal(scheduled.meta.fromProvider, '智谱-glm-a')
+  assert.equal(scheduled.meta.fromModel, 'glm-5.4')
+  assert.equal(scheduled.meta.exhausted, '智谱-glm-a/glm-5.4,智谱-glm-b/glm-5.4')
+  assert.equal(scheduled.key, `failover_scheduled#session-quota#${T0 + 90 * MIN + 30_000}#1`)
+  assert.deepEqual(resumedEvents(plugin).map(event => [event.provider, event.meta.trigger]), [['智谱-glm-a', 'idle']], 'only the first switch\'s own resume so far')
+  // 3. Short of the reopen nothing happens.
+  clock = T0 + 90 * MIN
+  await timers.advance(90 * MIN)
+  assert.equal(own.selections.length, 1)
+  // 4. The window reopens: the session switches to B and the notice is handed over for the next turn.
+  clock = T0 + 90 * MIN + 30_000
+  await timers.advance(30_000)
+  assert.deepEqual(own.selections[1], GLM_SELECT('智谱-glm-b'))
+  await settle()
+  assert.equal(own.followups.length, 2, 'a second notice, for the resumed route')
+  const text = own.followups[1].content[0].text
+  assert.ok(text.includes('[DSH-RELAY-FAILOVER]'))
+  assert.ok(text.includes('等待结束：智谱-glm-a 限额打满后等待了额度恢复（RATE_LIMIT，已等待约 91 分钟），智谱-glm-b/glm-5.4 声明的限额窗口已恢复'), text)
+  assert.ok(!text.includes('智谱-glm-a 的限额'), 'the origin is never described as the route that recovered')
+  assert.ok(text.includes('智谱-glm-b/glm-5.4（high）'))
+  assert.ok(text.includes('不要重做已完成项'))
+  assert.deepEqual(parseMeta(text), { kind: 'failover', from: '智谱-glm-a', to: '智谱-glm-b/glm-5.4', code: 'RATE_LIMIT', resumeTrigger: 'timer', resetAt: new Date(T0 + 90 * MIN).toISOString() }, 'provider-only from; resumeTrigger lets the backfill count a resume, not a switch')
+  const [resume] = resumedEvents(plugin)
+  assert.equal(resume.kind, 'failover_resume')
+  assert.equal(resume.provider, '智谱-glm-b')
+  assert.equal(resume.sessionId, 'session-quota')
+  assert.deepEqual(resume.meta, { trigger: 'timer', code: 'RATE_LIMIT' })
+  assert.deepEqual(resumedEvents(plugin).map(event => event.meta.trigger), ['timer', 'idle'], 'newest first')
+  assert.equal(plugin.stats.session('session-quota').failovers, 1, 'a scheduled resume is not a switch')
+  assert.equal(timers.size(), 0, 'the timer is spent')
+})
+
+test('a later failure that reopens earlier moves the wait; one that reopens later leaves it', async () => {
+  const timers = fakeTimers()
+  const live = []
+  const routes = ['p-a', 'p-b', 'p-c'].map(provider => ({ provider, model: 'm', effort: 'high' }))
+  const models = Object.fromEntries(['p-a', 'p-b', 'p-c'].map(provider => [provider, [modelInfo('m')]]))
+  const { fail, agent, plugin } = setup({ models, config: { lead: { strategy: 'availability', candidates: routes } }, mountOptions: timers, ctxOptions: { agents: { list: () => live } } })
+  const own = agent({ idle: Promise.resolve() })
+  live.push(own)
+  let select = { provider: 'p-c', model: 'm', reasoningEffort: 'high' }
+  own.model.current = () => select
+  await fail(own, { provider: 'p-c', failure: { code: 'QUOTA', retryAfter: 120 * 60 } }) // C closes +120m → A (wrap)
+  await settle()
+  select = { provider: 'p-a', model: 'm', reasoningEffort: 'high' }
+  await fail(own, { provider: 'p-a', failure: { code: 'QUOTA', retryAfter: 200 * 60 } }) // A closes +200m → B
+  await settle()
+  select = { provider: 'p-b', model: 'm', reasoningEffort: 'high' }
+  assert.equal(await fail(own, { provider: 'p-b', failure: { code: 'QUOTA', retryAfter: 60 * 60 } }), DELEGATED) // B closes +60m → wait for +60m
+  assert.equal(scheduledEvents(plugin)[0].provider, 'p-b')
+  assert.equal(scheduledEvents(plugin)[0].meta.at, T0 + 60 * MIN + 30_000)
+  // The user retries on B: B now says +40m, earlier than the armed +60m → the wait moves earlier.
+  assert.equal(await fail(own, { provider: 'p-b', failure: { code: 'QUOTA', retryAfter: 40 * 60 } }), DELEGATED)
+  assert.equal(timers.size(), 1, 'still one timer')
+  const moved = scheduledEvents(plugin)[0]
+  assert.equal(moved.provider, 'p-b')
+  assert.equal(moved.meta.at, T0 + 40 * MIN + 30_000)
+  assert.equal(moved.meta.rearmed, true)
+  assert.equal(moved.meta.seq, 2)
+  assert.equal(scheduledEvents(plugin).length, 2)
+  // A retry that now says +300m is later than the armed +40m: nothing moves, nothing is recorded.
+  assert.equal(await fail(own, { provider: 'p-b', failure: { code: 'QUOTA', retryAfter: 300 * 60 } }), DELEGATED)
+  assert.equal(scheduledEvents(plugin).length, 2)
+  assert.equal(timers.size(), 1)
+  await timers.advance(40 * MIN + 30_000)
+  await settle()
+  assert.deepEqual(own.selections.at(-1), { provider: 'p-b', model: 'm', reasoningEffort: 'high' }, 'the wait fires on B')
+  assert.deepEqual(resumedEvents(plugin)[0].meta, { trigger: 'timer', code: 'QUOTA' })
+})
+
+test('the wait has bounds: no stated reset, a reset beyond the horizon, or the switch off → nothing is armed', async () => {
+  // Unknown reset → cooldown only (above); beyond the 8h horizon → not waited for.
+  const far = setup({ models: GLM_MODELS, config: GLM_CHAIN, mountOptions: fakeTimers() })
+  const own = far.agent()
+  own.model.current = () => GLM_SELECT('智谱-glm-b')
+  await far.fail(own, { provider: '智谱-glm-b', failure: glmLimit(9 * 60 * MIN) }) // B → A (B is "closed" but too far to wait for)
+  own.model.current = () => GLM_SELECT('智谱-glm-a')
+  assert.equal(await far.fail(own, { provider: '智谱-glm-a', failure: glmLimit(9 * 60 * MIN) }), DELEGATED)
+  assert.deepEqual(scheduledEvents(far.plugin), [])
+  assert.ok(!far.made.calls.warnings.some(line => /quota|failover/i.test(line)), far.made.calls.warnings.join(' | '))
+  // A structured retryAfter beyond the horizon parses as unknown as well.
+  const struct = setup({ models: GLM_MODELS, config: GLM_CHAIN, mountOptions: fakeTimers() })
+  const two = struct.agent()
+  two.model.current = () => GLM_SELECT('智谱-glm-b')
+  await struct.fail(two, { provider: '智谱-glm-b', failure: { code: 'RATE_LIMIT', retryAfter: 30 * 3600 } })
+  two.model.current = () => GLM_SELECT('智谱-glm-a')
+  assert.equal(await struct.fail(two, { provider: '智谱-glm-a', failure: { code: 'RATE_LIMIT', retryAfter: 30 * 3600 } }), DELEGATED)
+  assert.deepEqual(scheduledEvents(struct.plugin), [])
+  // The switch off: nothing is recorded, nothing armed.
+  for (const config of [{ autoFailover: false }, { enabled: false }]) {
+    const off = setup({ models: GLM_MODELS, config: { ...GLM_CHAIN, ...config }, mountOptions: fakeTimers() })
+    const three = off.agent()
+    three.model.current = () => GLM_SELECT('智谱-glm-b')
+    assert.equal(await off.fail(three, { provider: '智谱-glm-b', failure: glmLimit(30 * MIN) }), DELEGATED, JSON.stringify(config))
+    assert.deepEqual(scheduledEvents(off.plugin), [])
+    assert.equal(off.plugin.stats.recent({ limit: 10 }).length, 0, 'not even a switch is recorded')
+  }
+})
+
+test('at most maxFailovers scheduled resumes are handed over per session; then a closed window is left to the user', async () => {
+  const timers = fakeTimers()
+  const live = []
+  const { fail, agent, plugin } = setup({ models: GLM_MODELS, config: { ...GLM_CHAIN, maxFailovers: 1 }, mountOptions: timers, ctxOptions: { agents: { list: () => live } } })
+  const own = agent({ id: 'session-cap', idle: Promise.resolve() })
+  live.push(own)
+  own.model.current = () => GLM_SELECT('智谱-glm-b')
+  await fail(own, { provider: '智谱-glm-b', failure: glmLimit(10 * MIN) }) // B → A (the one allowed switch)
+  await settle()
+  own.model.current = () => GLM_SELECT('智谱-glm-a')
+  assert.equal(await fail(own, { provider: '智谱-glm-a', failure: glmLimit(20 * MIN) }), DELEGATED) // wait for B at +10m
+  assert.equal(scheduledEvents(plugin).length, 1)
+  await timers.advance(10 * MIN + 30_000)
+  await settle()
+  assert.deepEqual(own.selections.map(route => route.provider), ['智谱-glm-a', '智谱-glm-b'], 'one scheduled resume was handed over')
+  // B closes again (the window was shorter than promised): the resume budget is spent, nothing more is armed.
+  own.model.current = () => GLM_SELECT('智谱-glm-b')
+  assert.equal(await fail(own, { provider: '智谱-glm-b', failure: glmLimit(5 * MIN) }), DELEGATED)
+  assert.equal(scheduledEvents(plugin).length, 1, 'no second wait')
+  assert.equal(timers.size(), 0)
+  assert.deepEqual(resumedEvents(plugin).map(event => [event.provider, event.meta.trigger]), [['智谱-glm-b', 'timer'], ['智谱-glm-a', 'idle']], 'newest first: one timer resume, one plain resume')
+})
+
+test('the user who moved the session elsewhere is left alone; a disposed mount never resumes', async () => {
+  const timers = fakeTimers()
+  const live = []
+  const { fail, agent, plugin, made } = setup({ models: GLM_MODELS, config: GLM_CHAIN, mountOptions: timers, ctxOptions: { agents: { list: () => live } } })
+  const moved = agent({ id: 'session-moved', idle: Promise.resolve() })
+  live.push(moved)
+  moved.model.current = () => GLM_SELECT('智谱-glm-b')
+  await fail(moved, { provider: '智谱-glm-b', failure: glmLimit(10 * MIN) })
+  await settle()
+  const handed = moved.followups.length
+  moved.model.current = () => GLM_SELECT('智谱-glm-a')
+  assert.equal(await fail(moved, { provider: '智谱-glm-a', failure: glmLimit(10 * MIN) }), DELEGATED)
+  assert.equal(timers.size(), 1)
+  // The user switched the session to a route outside the chain meanwhile.
+  moved.model.current = () => ({ provider: 'kimi-a', model: 'k3.1-pro', reasoningEffort: 'high' })
+  const before = moved.selections.length
+  await timers.advance(10 * MIN + 30_000)
+  await settle()
+  assert.equal(moved.selections.length, before, 'no switch behind the user\'s back')
+  assert.equal(moved.followups.length, handed, 'no notice behind the user\'s back')
+  assert.deepEqual(resumedEvents(plugin).map(event => [event.sessionId, event.meta.trigger]), [['session-moved', 'idle']], 'only the first switch\'s own resume')
+  assert.ok(made.calls.warnings.some(line => line.includes('moved to another route')), made.calls.warnings.join(' | '))
+  // Disposed before the wait fires: the timer is cleared with the mount.
+  const gone = agent({ id: 'session-gone' })
+  gone.model.current = () => GLM_SELECT('智谱-glm-b')
+  await fail(gone, { provider: '智谱-glm-b', failure: glmLimit(10 * MIN) })
+  gone.model.current = () => GLM_SELECT('智谱-glm-a')
+  assert.equal(await fail(gone, { provider: '智谱-glm-a', failure: glmLimit(10 * MIN) }), DELEGATED)
+  assert.equal(timers.size(), 1)
+  await made.runEffects()
+  assert.equal(timers.size(), 0, 'dispose clears the wait')
+  await timers.advance(60 * MIN)
+  await settle()
+  assert.deepEqual(resumedEvents(plugin).map(event => [event.sessionId, event.meta.trigger]), [['session-moved', 'idle']], 'only the plain resume delivered before the dispose; no timer resume')
+})
+
+test('a remount re-arms the waits the ledger still holds for live sessions, unless they already ended', async () => {
+  const timers = fakeTimers()
+  const live = []
+  const ctxOptions = { agents: { list: () => live } }
+  const first = setup({ models: GLM_MODELS, config: GLM_CHAIN, mountOptions: timers, ctxOptions })
+  const own = first.agent({ id: 'session-rearm', idle: Promise.resolve() })
+  live.push(own)
+  own.model.current = () => GLM_SELECT('智谱-glm-b')
+  await first.fail(own, { provider: '智谱-glm-b', failure: glmLimit(10 * MIN) })
+  await settle()
+  own.model.current = () => GLM_SELECT('智谱-glm-a')
+  assert.equal(await first.fail(own, { provider: '智谱-glm-a', failure: glmLimit(10 * MIN) }), DELEGATED)
+  const settled = first.agent({ id: 'session-settled', idle: Promise.resolve() })
+  live.push(settled)
+  settled.model.current = () => GLM_SELECT('智谱-glm-b')
+  await first.fail(settled, { provider: '智谱-glm-b', failure: glmLimit(10 * MIN) })
+  await settle()
+  settled.model.current = () => GLM_SELECT('智谱-glm-a')
+  assert.equal(await first.fail(settled, { provider: '智谱-glm-a', failure: glmLimit(10 * MIN) }), DELEGATED)
+  // That session meanwhile switched by hand: its wait is over.
+  first.plugin.stats.append({ kind: 'failover', key: 'failover#manual', origin: 'live', sessionId: 'session-settled', cwd: first.root, from: '智谱-glm-a', to: GLM_B, code: 'MANUAL' })
+  await first.made.runEffects() // the ledger is flushed; the timers are gone
+  assert.equal(timers.size(), 0)
+
+  // The remount: same home (same ledger), same live agents, fresh module state.
+  const remount = () => mountPlugin(first.made.ctx, demoConfig(first.root, GLM_CHAIN), { home: first.home, now: () => T0, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout })
+  const second = { plugin: remount() }
+  assert.equal(timers.size(), 1, 'only the live, unended wait is re-armed')
+  const rearmed = second.plugin.stats.recent({ kind: 'failover_scheduled', sessionId: 'session-rearm', limit: 10 })[0]
+  assert.equal(rearmed.meta.rearmed, true)
+  assert.equal(rearmed.meta.at, T0 + 10 * MIN + 30_000, 'the same instant as before the remount')
+  assert.equal(rearmed.provider, '智谱-glm-b')
+  await timers.advance(10 * MIN + 30_000)
+  assert.deepEqual(own.selections.map(route => route.provider), ['智谱-glm-a', '智谱-glm-b'], 'the re-armed wait resumes on B')
+  await settle()
+  assert.deepEqual(second.plugin.stats.recent({ kind: 'failover_resume', sessionId: 'session-rearm', limit: 10 })[0].meta, { trigger: 'timer', code: 'RATE_LIMIT' })
+  // A session that is no longer live is not re-armed either.
+  live.splice(live.indexOf(own), 1)
+  await first.made.runEffects()
+  remount()
+  assert.equal(timers.size(), 0)
+})
+
+test('a multi-model provider is keyed per route: the sibling model is tried before it is known closed', async () => {
+  const timers = fakeTimers()
+  const { fail, agent, plugin } = setup({
+    models: { p: [modelInfo('m1'), modelInfo('m2')] },
+    config: { lead: { strategy: 'availability', candidates: [ROUTE_P1, ROUTE_P2] } },
+    mountOptions: timers,
+  })
   const own = agent()
   own.model.current = () => ({ provider: 'p', model: 'm1', reasoningEffort: 'high' })
-  assert.equal(await fail(own, { provider: 'p', failure: QUOTA }), DELEGATED)
-  assert.deepEqual(own.selections, [])
-  assert.deepEqual(failoverEvents(plugin), [])
+  await fail(own, { provider: 'p', failure: { code: 'QUOTA', message: 'quota', retryAfter: 600 } }) // m1 closes → m2 (same provider, not yet known)
+  assert.deepEqual(own.selections, [{ provider: 'p', model: 'm2', reasoningEffort: 'high' }])
+  own.model.current = () => ({ provider: 'p', model: 'm2', reasoningEffort: 'high' })
+  assert.equal(await fail(own, { provider: 'p', failure: { code: 'QUOTA', message: 'quota', retryAfter: 1200 } }), DELEGATED) // m2 closes: m1 is closed → wait for m1 (+10m)
+  assert.equal(scheduledEvents(plugin)[0].model, 'm1')
+  assert.equal(scheduledEvents(plugin)[0].meta.at, T0 + 600_000 + 30_000)
+})
+
+test('quota failures are recognised and their reset parsed from a structured retryAfter, a wall clock or a relative hint', () => {
+  for (const failure of [
+    { code: 'QUOTA' }, { code: 'ACCOUNT_QUOTA' }, { code: 'RATE_LIMIT' }, { code: 'HTTP_429' }, { code: 'HTTP_402' }, { code: 'PI_AI_ERROR', message: 'Rate limit reached' },
+    { code: 'PI_AI_ERROR', message: '已达到 5 小时的使用上限' }, { message: 'insufficient_quota' }, { message: '余额不足' },
+  ]) {
+    assert.equal(isQuotaFailure(failure), true, JSON.stringify(failure))
+  }
+  for (const failure of [{ code: 'AUTH' }, { code: 'SERVER' }, { code: 'TIMEOUT' }, { code: 'HTTP_401' }, { code: 'HTTP_403', message: 'forbidden' }, { code: 'HTTP_500', message: 'overloaded' }, {}]) {
+    assert.equal(isQuotaFailure(failure), false, JSON.stringify(failure))
+  }
+  const at = Date.UTC(2026, 11, 17, 4, 0, 0)
+  assert.equal(parseResetAt({ retryAfter: 20 }, at), at + 20_000)
+  assert.equal(parseResetAt({ retryAfter: '7.5' }, at), at + 7_500)
+  assert.equal(parseResetAt({ retryAfter: new Date(at + 60_000).toUTCString() }, at), at + 60_000)
+  assert.equal(parseResetAt({ retryAfter: -1 }, at), null)
+  const local = new Date(at + 25 * MIN)
+  const wallText = `${local.getFullYear()}-${pad(local.getMonth() + 1)}-${pad(local.getDate())}T${pad(local.getHours())}:${pad(local.getMinutes())}:${pad(local.getSeconds())}`
+  assert.equal(parseResetAt({ message: `429: {"code":"1308","message":"已达到 5 小时的使用上限。您的限额将在 ${wallText.replace('T', ' ')} 重置。"}`, code: 'RATE_LIMIT' }, at), at + 25 * MIN, 'the 智谱 wall clock, read in the host zone')
+  assert.equal(parseResetAt({ message: 'Rate limit reached for gpt. Please try again in 20s. Visit plan' }, at), at + 20_000)
+  assert.equal(parseResetAt({ message: 'Please try again in 1.5m' }, at), at + 90_000)
+  assert.equal(parseResetAt({ message: 'try again in 500ms' }, at), at + 500)
+  assert.equal(parseResetAt({ message: 'Please retry in 2m30s' }, at), at + 150_000)
+  for (const failure of [{}, { code: 'RATE_LIMIT', message: 'rate limited' }, { retryAfter: 'soon' }, { message: 'try again in 30h' }, { message: 'limited until 2026-12-17 04:00:00', code: 'RATE_LIMIT' }]) {
+    assert.equal(parseResetAt(failure, at + 24 * 3600_000 + 5 * MIN), null, JSON.stringify(failure), 'past, beyond the horizon or unusable')
+  }
+})
+
+// --- K3 R1 (0.7.3) regressions --------------------------------------------
+
+test('P0-1: a session the user moved off the chain is left alone after a remount too (the wait remembers the route it was armed for)', async () => {
+  const timers = fakeTimers()
+  const live = []
+  const ctxOptions = { agents: { list: () => live } }
+  const first = setup({ models: GLM_MODELS, config: GLM_CHAIN, mountOptions: timers, ctxOptions })
+  const own = first.agent({ id: 'session-p0-1', idle: Promise.resolve() })
+  live.push(own)
+  own.model.current = () => GLM_SELECT('智谱-glm-b')
+  await first.fail(own, { provider: '智谱-glm-b', failure: glmLimit(10 * MIN) })
+  await settle()
+  own.model.current = () => GLM_SELECT('智谱-glm-a')
+  assert.equal(await first.fail(own, { provider: '智谱-glm-a', failure: glmLimit(10 * MIN) }), DELEGATED)
+  assert.equal(timers.size(), 1)
+  // The user moves the session off the chain by hand, then the plugin reloads.
+  own.model.current = () => ({ provider: 'kimi-a', model: 'k3.1-pro', reasoningEffort: 'high' })
+  const before = own.selections.length
+  await first.made.runEffects()
+  mountPlugin(first.made.ctx, demoConfig(first.root, GLM_CHAIN), { home: first.home, now: () => T0, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout })
+  await timers.advance(10 * MIN + 30_000)
+  await settle()
+  assert.equal(own.selections.length, before, 'no switch behind the user\'s back, remount or not')
+  assert.equal(own.followups.length, 1, 'only the first switch\'s own notice')
+  assert.ok(first.made.calls.warnings.some(line => line.includes('moved to another route')), first.made.calls.warnings.join(' | '))
+  assert.equal(first.plugin.stats.recent({ kind: 'failover_resume', limit: 10 }).filter(event => event.meta?.trigger === 'timer').length, 0)
+})
+
+test('P0-2: a route removed or disabled from the lead chain during the wait is never selected at fire time; a changed effort wins', async () => {
+  // Removed.
+  const timers = fakeTimers()
+  const live = []
+  const removed = setup({ models: GLM_MODELS, config: GLM_CHAIN, mountOptions: timers, ctxOptions: { agents: { list: () => live } } })
+  const own = removed.agent({ id: 'session-p0-2', idle: Promise.resolve() })
+  live.push(own)
+  own.model.current = () => GLM_SELECT('智谱-glm-b')
+  await removed.fail(own, { provider: '智谱-glm-b', failure: glmLimit(10 * MIN) })
+  await settle()
+  own.model.current = () => GLM_SELECT('智谱-glm-a')
+  assert.equal(await removed.fail(own, { provider: '智谱-glm-a', failure: glmLimit(10 * MIN) }), DELEGATED)
+  assert.equal(timers.size(), 1)
+  // The chain is saved without B while the wait is pending.
+  removed.plugin.saveConfig({ ...removed.plugin.get(), lead: { strategy: 'availability', candidates: [GLM_A] } })
+  assert.equal(timers.size(), 1, 'the wait survives the config resync (P1-3)')
+  const before = own.selections.length
+  await timers.advance(10 * MIN + 30_000)
+  await settle()
+  assert.equal(own.selections.length, before, 'B is gone from the chain: nothing is selected')
+  assert.equal(own.followups.length, 1)
+  assert.ok(removed.made.calls.warnings.some(line => line.includes('no longer in the lead chain')), removed.made.calls.warnings.join(' | '))
+  assert.equal(removed.plugin.stats.session('session-p0-2').failovers, 1, 'no resume, no extra count')
+
+  // Disabled.
+  const timers2 = fakeTimers()
+  const live2 = []
+  const disabled = setup({ models: GLM_MODELS, config: GLM_CHAIN, mountOptions: timers2, ctxOptions: { agents: { list: () => live2 } } })
+  const two = disabled.agent({ id: 'session-p0-2b', idle: Promise.resolve() })
+  live2.push(two)
+  two.model.current = () => GLM_SELECT('智谱-glm-b')
+  await disabled.fail(two, { provider: '智谱-glm-b', failure: glmLimit(10 * MIN) })
+  await settle()
+  two.model.current = () => GLM_SELECT('智谱-glm-a')
+  assert.equal(await disabled.fail(two, { provider: '智谱-glm-a', failure: glmLimit(10 * MIN) }), DELEGATED)
+  disabled.plugin.saveConfig({ ...disabled.plugin.get(), lead: { strategy: 'availability', candidates: [GLM_A, { ...GLM_B, enabled: false }] } })
+  await timers2.advance(10 * MIN + 30_000)
+  await settle()
+  assert.deepEqual(two.selections.map(route => route.provider), ['智谱-glm-a'], 'a disabled B is not resumed on')
+
+  // Effort changed meanwhile: the current effort wins.
+  const timers3 = fakeTimers()
+  const live3 = []
+  const effort = setup({ models: GLM_MODELS, config: GLM_CHAIN, mountOptions: timers3, ctxOptions: { agents: { list: () => live3 } } })
+  const three = effort.agent({ id: 'session-p0-2c', idle: Promise.resolve() })
+  live3.push(three)
+  three.model.current = () => GLM_SELECT('智谱-glm-b')
+  await effort.fail(three, { provider: '智谱-glm-b', failure: glmLimit(10 * MIN) })
+  await settle()
+  three.model.current = () => GLM_SELECT('智谱-glm-a')
+  assert.equal(await effort.fail(three, { provider: '智谱-glm-a', failure: glmLimit(10 * MIN) }), DELEGATED)
+  effort.plugin.saveConfig({ ...effort.plugin.get(), lead: { strategy: 'availability', candidates: [GLM_A, { ...GLM_B, effort: 'max' }] } })
+  await timers3.advance(10 * MIN + 30_000)
+  await settle()
+  assert.deepEqual(three.selections.at(-1), { provider: '智谱-glm-b', model: 'glm-5.4', reasoningEffort: 'max' })
+})
+
+test('P1-3: with autoBackfill off, saving the config does not cancel a pending quota wait', async () => {
+  const timers = fakeTimers()
+  const live = []
+  const { fail, agent, plugin } = setup({ models: GLM_MODELS, config: { ...GLM_CHAIN, stats: { ...defaultConfig().stats, autoBackfill: false } }, mountOptions: timers, ctxOptions: { agents: { list: () => live } } })
+  const own = agent({ id: 'session-p1-3', idle: Promise.resolve() })
+  live.push(own)
+  own.model.current = () => GLM_SELECT('智谱-glm-b')
+  await fail(own, { provider: '智谱-glm-b', failure: glmLimit(10 * MIN) })
+  await settle()
+  own.model.current = () => GLM_SELECT('智谱-glm-a')
+  assert.equal(await fail(own, { provider: '智谱-glm-a', failure: glmLimit(10 * MIN) }), DELEGATED)
+  assert.equal(timers.size(), 1)
+  plugin.saveConfig({ ...plugin.get(), softThresholdTokens: 400_000 })
+  assert.equal(timers.size(), 1, 'an unrelated setting saved with autoBackfill off keeps the wait')
+  await timers.advance(10 * MIN + 30_000)
+  await settle()
+  assert.deepEqual(own.selections.at(-1), GLM_SELECT('智谱-glm-b'), 'and it still fires')
+})
+
+test('P1-5: a user stop during the wait ends it — at fire time and after a remount', async () => {
+  const timers = fakeTimers()
+  const live = []
+  const first = setup({ models: GLM_MODELS, config: GLM_CHAIN, mountOptions: timers, ctxOptions: { agents: { list: () => live } } })
+  const own = first.agent({ id: 'session-p1-5', idle: Promise.resolve() })
+  live.push(own)
+  own.model.current = () => GLM_SELECT('智谱-glm-b')
+  await first.fail(own, { provider: '智谱-glm-b', failure: glmLimit(10 * MIN) })
+  await settle()
+  own.model.current = () => GLM_SELECT('智谱-glm-a')
+  assert.equal(await first.fail(own, { provider: '智谱-glm-a', failure: glmLimit(10 * MIN) }), DELEGATED)
+  assert.equal(timers.size(), 1)
+  // A later turn of the same session is stopped by the user.
+  const controller = new AbortController()
+  controller.abort()
+  await turnStopping(first.made, { agent: own, turn: 2, signal: controller.signal })
+  assert.equal(timers.size(), 0, 'the wait is cancelled')
+  const cancelled = first.plugin.stats.recent({ kind: 'failover_scheduled', sessionId: 'session-p1-5', limit: 10 })[0]
+  assert.equal(cancelled.meta.cancelled, 'user-stop')
+  const before = own.selections.length
+  await timers.advance(60 * MIN)
+  await settle()
+  assert.equal(own.selections.length, before)
+  // Remount: the cancelled wait is not re-armed.
+  await first.made.runEffects()
+  mountPlugin(first.made.ctx, demoConfig(first.root, GLM_CHAIN), { home: first.home, now: () => T0, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout })
+  assert.equal(timers.size(), 0, 'a cancelled wait stays cancelled')
+  assert.equal(first.plugin.stats.recent({ kind: 'failover_resume', limit: 10 }).filter(event => event.meta?.trigger === 'timer').length, 0)
+})
+
+// --- K3 R2 (0.7.3) regressions --------------------------------------------
+
+test('R2 P0: a session the user moved to a third chain route (neither origin nor target) is left alone at fire time', async () => {
+  const timers = fakeTimers()
+  const live = []
+  // C has no adapter: the walk from B finds nothing, so the wait is armed for A.
+  const routes = [{ provider: 'p-a', model: 'm', effort: 'high' }, { provider: 'p-b', model: 'm', effort: 'high' }, { provider: 'p-c', model: 'm', effort: 'high' }]
+  const models = { 'p-a': [modelInfo('m')], 'p-b': [modelInfo('m')] }
+  const { fail, agent, plugin, made } = setup({ models, config: { lead: { strategy: 'availability', candidates: routes } }, mountOptions: timers, ctxOptions: { agents: { list: () => live } } })
+  const own = agent({ id: 'session-r2-p0', idle: Promise.resolve() })
+  live.push(own)
+  own.model.current = () => ({ provider: 'p-a', model: 'm', reasoningEffort: 'high' })
+  await fail(own, { provider: 'p-a', failure: { code: 'QUOTA', retryAfter: 600 } }) // A closes → B
+  await settle()
+  own.model.current = () => ({ provider: 'p-b', model: 'm', reasoningEffort: 'high' })
+  assert.equal(await fail(own, { provider: 'p-b', failure: { code: 'QUOTA', retryAfter: 1200 } }), DELEGATED) // B closes → wait for A (+10m)
+  assert.equal(scheduledEvents(plugin)[0].provider, 'p-a')
+  // The user moves the session to C — on the chain, but neither the origin (B) nor the target (A).
+  own.model.current = () => ({ provider: 'p-c', model: 'm', reasoningEffort: 'high' })
+  const before = own.selections.length
+  const handed = own.followups.length
+  await timers.advance(600_000 + 30_000)
+  await settle()
+  assert.equal(own.selections.length, before, 'no switch to A behind the user\'s back')
+  assert.equal(own.followups.length, handed, 'no notice either')
+  assert.ok(made.calls.warnings.some(line => line.includes('moved to another route')), made.calls.warnings.join(' | '))
+  assert.equal(resumedEvents(plugin).filter(event => event.meta?.trigger === 'timer').length, 0)
+})
+
+test('R2 P1: a user stop while the fired notice still waits for whenIdle() drops the resume', async () => {
+  const timers = fakeTimers()
+  const live = []
+  const first = setup({ models: GLM_MODELS, config: { ...GLM_CHAIN, decision: { enabled: false, enforce: false } }, mountOptions: timers, ctxOptions: { agents: { list: () => live } } })
+  const idle = Promise.withResolvers()
+  const own = first.agent({ id: 'session-r2-p1', idle: idle.promise })
+  live.push(own)
+  own.model.current = () => GLM_SELECT('智谱-glm-b')
+  await first.fail(own, { provider: '智谱-glm-b', failure: glmLimit(10 * MIN) })
+  idle.resolve() // the first switch's notice is delivered
+  await settle()
+  const idle2 = Promise.withResolvers()
+  own.whenIdle = () => idle2.promise
+  own.model.current = () => GLM_SELECT('智谱-glm-a')
+  assert.equal(await first.fail(own, { provider: '智谱-glm-a', failure: glmLimit(10 * MIN) }), DELEGATED)
+  assert.equal(timers.size(), 1)
+  // The timer fires: the route is selected and the notice waits for whenIdle().
+  await timers.advance(10 * MIN + 30_000)
+  assert.deepEqual(own.selections.at(-1), GLM_SELECT('智谱-glm-b'), 'the switch happened at fire time')
+  assert.equal(own.followups.length, 1, 'the resume notice is not delivered yet')
+  // The user stops a turn now — with the decision gate off, the cancel must still apply.
+  const controller = new AbortController()
+  controller.abort()
+  await turnStopping(first.made, { agent: own, turn: 3, signal: controller.signal })
+  idle2.resolve()
+  await settle()
+  assert.equal(own.followups.length, 1, 'the owed notice is dropped, not delivered')
+  assert.equal(resumedEvents(first.plugin).filter(event => event.meta?.trigger === 'timer').length, 0, 'no timer resume row')
+  const cancelled = first.plugin.stats.recent({ kind: 'failover_scheduled', sessionId: 'session-r2-p1', limit: 10 })[0]
+  assert.equal(cancelled.meta.cancelled, 'user-stop', 'the cancel is on the ledger for a remount')
+  assert.equal(cancelled.meta.fired, true, 'recorded as a cancel of an already-fired hand-over')
+  assert.equal(timers.size(), 0)
+})
+
+// --- K3 R3 (0.7.3) regressions --------------------------------------------
+
+test('R3 P1: a rejected whenIdle() after the fire releases the hand-over, so a later closed window can be waited for again', async () => {
+  const timers = fakeTimers()
+  const live = []
+  const { fail, agent, plugin } = setup({ models: GLM_MODELS, config: GLM_CHAIN, mountOptions: timers, ctxOptions: { agents: { list: () => live } } })
+  const own = agent({ id: 'session-r3-reject', idle: Promise.resolve() })
+  live.push(own)
+  own.model.current = () => GLM_SELECT('智谱-glm-b')
+  await fail(own, { provider: '智谱-glm-b', failure: glmLimit(10 * MIN) })
+  await settle()
+  const idle2 = Promise.withResolvers()
+  own.whenIdle = () => idle2.promise
+  own.model.current = () => GLM_SELECT('智谱-glm-a')
+  assert.equal(await fail(own, { provider: '智谱-glm-a', failure: glmLimit(10 * MIN) }), DELEGATED)
+  await timers.advance(10 * MIN + 30_000) // fires on B; the notice waits for whenIdle()
+  assert.deepEqual(own.selections.at(-1), GLM_SELECT('智谱-glm-b'))
+  idle2.reject(new Error('driver gone'))
+  await settle()
+  assert.equal(own.followups.length, 2, 'the notice is parked the way 0.7.0 did')
+  assert.equal(resumedEvents(plugin).filter(event => event.meta?.trigger === 'timer').length, 0, 'parked, not resumed')
+  // B closes again, reopening LATER than the parked wait's own instant (budget left: 1 of 2):
+  // a stale fired entry with the old `at` would block this re-arm — it must have been released.
+  own.whenIdle = () => Promise.resolve()
+  own.model.current = () => GLM_SELECT('智谱-glm-b')
+  assert.equal(await fail(own, { provider: '智谱-glm-b', failure: glmLimit(20 * MIN) }), DELEGATED, 'A is still closed, nothing to switch to')
+  assert.equal(scheduledEvents(plugin).length, 2, 'a second wait is armed despite the later reopen')
+  assert.equal(timers.size(), 1)
+  assert.equal(scheduledEvents(plugin)[0].provider, '智谱-glm-a', 'A\'s +10m reopen is the earlier one (the clock is frozen at T0), so the wait is for A')
+  await timers.advance(10 * MIN + 30_000)
+  await settle()
+  assert.deepEqual(own.selections.at(-1), GLM_SELECT('智谱-glm-a'), 'the second wait fires on A')
+  assert.equal(resumedEvents(plugin).filter(event => event.meta?.trigger === 'timer').length, 1, 'parked hand-over left no resume; this one did')
+})
+
+test('R3 P1: an idle callback of a cancelled hand-over neither delivers nor touches a newer wait of the same session', async () => {
+  const timers = fakeTimers()
+  const live = []
+  const first = setup({ models: GLM_MODELS, config: GLM_CHAIN, mountOptions: timers, ctxOptions: { agents: { list: () => live } } })
+  const idle1 = Promise.withResolvers()
+  const own = first.agent({ id: 'session-r3-stale', idle: idle1.promise })
+  live.push(own)
+  own.model.current = () => GLM_SELECT('智谱-glm-b')
+  await first.fail(own, { provider: '智谱-glm-b', failure: glmLimit(10 * MIN) })
+  idle1.resolve()
+  await settle()
+  const idle2 = Promise.withResolvers()
+  own.whenIdle = () => idle2.promise
+  own.model.current = () => GLM_SELECT('智谱-glm-a')
+  assert.equal(await first.fail(own, { provider: '智谱-glm-a', failure: glmLimit(10 * MIN) }), DELEGATED)
+  await timers.advance(10 * MIN + 30_000) // fires on B, notice owed (idle2 pending)
+  assert.equal(own.followups.length, 1)
+  // The user stops: the owed notice is cancelled.
+  const controller = new AbortController()
+  controller.abort()
+  await turnStopping(first.made, { agent: own, turn: 4, signal: controller.signal })
+  // B closes again while the budget allows: a NEW wait is armed for B's earlier reopen.
+  own.model.current = () => GLM_SELECT('智谱-glm-b')
+  assert.equal(await first.fail(own, { provider: '智谱-glm-b', failure: glmLimit(3 * MIN) }), DELEGATED)
+  assert.equal(timers.size(), 1, 'the new wait is armed')
+  assert.equal(scheduledEvents(first.plugin).length, 3, 'arming + cancel row + the new arming')
+  // Now the OLD idle promise settles: the cancelled notice must not be delivered, and the new entry must survive.
+  idle2.resolve()
+  await settle()
+  assert.equal(own.followups.length, 1, 'the stale notice is dropped')
+  assert.equal(timers.size(), 1, 'the newer wait is untouched by the stale callback')
+  assert.equal(resumedEvents(first.plugin).filter(event => event.meta?.trigger === 'timer').length, 0)
+  await timers.advance(3 * MIN + 30_000)
+  await settle()
+  assert.deepEqual(own.selections.at(-1), GLM_SELECT('智谱-glm-b'), 'the newer wait fires on B — its +3m reopen is strictly earlier than A\'s +10m, so the just-failed route is the one waited for')
+  assert.equal(resumedEvents(first.plugin).filter(event => event.meta?.trigger === 'timer').length, 1, 'exactly one timer resume: the stale one was dropped, the new one delivered')
+  assert.equal(own.followups.length, 2, 'only the new notice was delivered')
+})
+
+test('R3 P2: a cancel in the same clock tick as the arming still gets its own ledger row', async () => {
+  const timers = fakeTimers()
+  // `now()` is frozen at T0: the cancel lands on the same tick as the arming.
+  const { fail, agent, plugin, made } = setup({ models: GLM_MODELS, config: GLM_CHAIN, mountOptions: timers, ctxOptions: { agents: { list: () => [] } } })
+  const own = agent({ id: 'session-r3-tick' })
+  own.model.current = () => GLM_SELECT('智谱-glm-b')
+  await fail(own, { provider: '智谱-glm-b', failure: glmLimit(10 * MIN) })
+  own.model.current = () => GLM_SELECT('智谱-glm-a')
+  assert.equal(await fail(own, { provider: '智谱-glm-a', failure: glmLimit(10 * MIN) }), DELEGATED)
+  assert.equal(scheduledEvents(plugin).length, 1)
+  const controller = new AbortController()
+  controller.abort()
+  await turnStopping(made, { agent: own, turn: 2, signal: controller.signal })
+  await turnStopping(made, { agent: own, turn: 2, signal: controller.signal })
+  const rows = scheduledEvents(plugin)
+  assert.equal(rows.length, 2, 'one arming + one cancel; a second stop of an already-cancelled wait adds nothing')
+  assert.equal(rows[0].meta.cancelled, 'user-stop')
+  assert.equal(new Set(rows.map(row => row.key)).size, 2, 'distinct ledger keys')
+  assert.equal(timers.size(), 0)
+})
+
+// --- K3 R4 (0.7.3) regressions --------------------------------------------
+
+test('R4 P1: a cancelled fired hand-over is not parked either when its whenIdle() later rejects', async () => {
+  const timers = fakeTimers()
+  const live = []
+  const { fail, agent, plugin, made } = setup({ models: GLM_MODELS, config: GLM_CHAIN, mountOptions: timers, ctxOptions: { agents: { list: () => live } } })
+  const idle1 = Promise.withResolvers()
+  const own = agent({ id: 'session-r4-park', idle: idle1.promise })
+  live.push(own)
+  own.model.current = () => GLM_SELECT('智谱-glm-b')
+  await fail(own, { provider: '智谱-glm-b', failure: glmLimit(10 * MIN) })
+  idle1.resolve()
+  await settle()
+  const idle2 = Promise.withResolvers()
+  own.whenIdle = () => idle2.promise
+  own.model.current = () => GLM_SELECT('智谱-glm-a')
+  assert.equal(await fail(own, { provider: '智谱-glm-a', failure: glmLimit(10 * MIN) }), DELEGATED)
+  await timers.advance(10 * MIN + 30_000)
+  assert.equal(own.followups.length, 1, 'the fired notice waits for whenIdle()')
+  const controller = new AbortController()
+  controller.abort()
+  await turnStopping(made, { agent: own, turn: 2, signal: controller.signal })
+  idle2.reject(new Error('driver gone'))
+  await settle()
+  assert.equal(own.followups.length, 1, 'a cancelled hand-over is dropped on reject, not parked')
+  assert.equal(resumedEvents(plugin).filter(event => event.meta?.trigger === 'timer').length, 0)
+  assert.ok(made.calls.warnings.some(line => line.includes('waits for the next turn')), 'the reject itself is still logged')
+})
+
+test('R4 P1: cancel rows keep distinct keys across remounts, so a second cancel is never deduped and no stale wait is re-armed', async () => {
+  const timers = fakeTimers()
+  const live = []
+  const ctxOptions = { agents: { list: () => live } }
+  const first = setup({ models: GLM_MODELS, config: GLM_CHAIN, mountOptions: timers, ctxOptions })
+  const own = first.agent({ id: 'session-r4-rm', idle: Promise.resolve() })
+  live.push(own)
+  const stop = async (fixture, turn) => {
+    const controller = new AbortController()
+    controller.abort()
+    await turnStopping(fixture.made, { agent: own, turn, signal: controller.signal })
+  }
+  // Mount 1: wait armed, then cancelled by a stop.
+  own.model.current = () => GLM_SELECT('智谱-glm-b')
+  await first.fail(own, { provider: '智谱-glm-b', failure: glmLimit(10 * MIN) })
+  await settle()
+  own.model.current = () => GLM_SELECT('智谱-glm-a')
+  assert.equal(await first.fail(own, { provider: '智谱-glm-a', failure: glmLimit(10 * MIN) }), DELEGATED)
+  await stop(first, 2)
+  await first.made.runEffects()
+  // Mount 2: the cancelled wait is not re-armed (newest row is the cancel)…
+  const remount = () => mountPlugin(first.made.ctx, demoConfig(first.root, GLM_CHAIN), { home: first.home, now: () => T0, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout })
+  const second = { plugin: remount(), made: first.made }
+  assert.equal(timers.size(), 0, 'mount 2: nothing re-armed')
+  // …but a fresh failure arms a new wait, which is cancelled again — its cancel row must not collide with the first.
+  own.model.current = () => GLM_SELECT('智谱-glm-b')
+  await requestError(first.made, { agent: own, provider: '智谱-glm-b', failure: glmLimit(8 * MIN), next: async () => DELEGATED })
+  own.model.current = () => GLM_SELECT('智谱-glm-a')
+  await requestError(first.made, { agent: own, provider: '智谱-glm-a', failure: glmLimit(8 * MIN), next: async () => DELEGATED })
+  assert.equal(timers.size(), 1, 'mount 2: a new wait is armed')
+  await stop(second, 3)
+  const rows = second.plugin.stats.recent({ kind: 'failover_scheduled', sessionId: 'session-r4-rm', limit: 20 })
+  assert.equal(rows.filter(row => row.meta?.cancelled === 'user-stop').length, 2, 'two cancel rows, both kept')
+  assert.equal(new Set(rows.map(row => row.key)).size, rows.length, 'every row has a distinct key')
+  await first.made.runEffects()
+  // Mount 3: the newest row is still a cancel — nothing is re-armed.
+  remount()
+  assert.equal(timers.size(), 0, 'mount 3: no stale wait comes back')
+})
+
+test('R5 P1: a stale fired hand-over whose whenIdle() rejects is not parked when a newer, still-unfired wait is armed', async () => {
+  const timers = fakeTimers()
+  const live = []
+  const first = setup({ models: GLM_MODELS, config: GLM_CHAIN, mountOptions: timers, ctxOptions: { agents: { list: () => live } } })
+  const idle1 = Promise.withResolvers()
+  const own = first.agent({ id: 'session-r5-unfired', idle: idle1.promise })
+  live.push(own)
+  own.model.current = () => GLM_SELECT('智谱-glm-b')
+  await first.fail(own, { provider: '智谱-glm-b', failure: glmLimit(10 * MIN) })
+  idle1.resolve()
+  await settle()
+  const idle2 = Promise.withResolvers()
+  own.whenIdle = () => idle2.promise
+  own.model.current = () => GLM_SELECT('智谱-glm-a')
+  assert.equal(await first.fail(own, { provider: '智谱-glm-a', failure: glmLimit(10 * MIN) }), DELEGATED)
+  await timers.advance(10 * MIN + 30_000) // fires on B; its notice waits on idle2
+  assert.equal(own.followups.length, 1)
+  // The user stops (cancel), then B closes again and a NEW wait is armed — not fired yet.
+  const controller = new AbortController()
+  controller.abort()
+  await turnStopping(first.made, { agent: own, turn: 3, signal: controller.signal })
+  own.model.current = () => GLM_SELECT('智谱-glm-b')
+  assert.equal(await first.fail(own, { provider: '智谱-glm-b', failure: glmLimit(4 * MIN) }), DELEGATED)
+  assert.equal(timers.size(), 1, 'the new wait is armed and unfired')
+  // The OLD hand-over's idle promise now rejects: its notice must be neither delivered nor parked.
+  idle2.reject(new Error('driver gone'))
+  await settle()
+  assert.equal(own.followups.length, 1, 'the stale notice is dropped, not parked')
+  assert.equal(timers.size(), 1, 'the newer, unfired wait survives')
+  assert.equal(resumedEvents(first.plugin).filter(event => event.meta?.trigger === 'timer').length, 0)
+  own.whenIdle = () => Promise.resolve()
+  await timers.advance(4 * MIN + 30_000)
+  await settle()
+  assert.deepEqual(own.selections.at(-1), GLM_SELECT('智谱-glm-b'), 'the newer wait fires and delivers')
+  assert.equal(resumedEvents(first.plugin).filter(event => event.meta?.trigger === 'timer').length, 1)
+})
+
+test('R6 P1: a stale fired hand-over is not parked when the newer wait has already been delivered and released its entry', async () => {
+  const timers = fakeTimers()
+  const live = []
+  const first = setup({ models: GLM_MODELS, config: GLM_CHAIN, mountOptions: timers, ctxOptions: { agents: { list: () => live } } })
+  const idle1 = Promise.withResolvers()
+  const own = first.agent({ id: 'session-r6-delivered', idle: idle1.promise })
+  live.push(own)
+  own.model.current = () => GLM_SELECT('智谱-glm-b')
+  await first.fail(own, { provider: '智谱-glm-b', failure: glmLimit(10 * MIN) })
+  idle1.resolve()
+  await settle()
+  const idle2 = Promise.withResolvers()
+  own.whenIdle = () => idle2.promise
+  own.model.current = () => GLM_SELECT('智谱-glm-a')
+  assert.equal(await first.fail(own, { provider: '智谱-glm-a', failure: glmLimit(10 * MIN) }), DELEGATED)
+  await timers.advance(10 * MIN + 30_000) // generation 1 fires on B; its notice waits on idle2
+  assert.equal(own.followups.length, 1)
+  // Cancel, then a new wait is armed for B (+4m) and fires; its notice is delivered at once (idle resolves).
+  const controller = new AbortController()
+  controller.abort()
+  await turnStopping(first.made, { agent: own, turn: 3, signal: controller.signal })
+  own.model.current = () => GLM_SELECT('智谱-glm-b')
+  assert.equal(await first.fail(own, { provider: '智谱-glm-b', failure: glmLimit(4 * MIN) }), DELEGATED)
+  own.whenIdle = () => Promise.resolve()
+  await timers.advance(4 * MIN + 30_000)
+  await settle()
+  assert.equal(own.followups.length, 2, 'generation 2 delivered its notice and released its entry')
+  assert.equal(resumedEvents(first.plugin).filter(event => event.meta?.trigger === 'timer').length, 1)
+  // Now generation 1's idle rejects: the map is empty, but generation 1 is stale — no park.
+  idle2.reject(new Error('driver gone'))
+  await settle()
+  assert.equal(own.followups.length, 2, 'the stale notice is dropped, not parked')
+  assert.equal(resumedEvents(first.plugin).filter(event => event.meta?.trigger === 'timer').length, 1, 'no second timer resume')
 })
 
 test('an unregistered route is skipped: A → C when B has no adapter', async () => {

@@ -125,6 +125,61 @@ export function isRouteFailure(failure) {
   return /quota|rate limit|unauthor|forbidden|credit|balance/i.test(message)
 }
 
+const QUOTA_FAILURE_CODES = new Set(['QUOTA', 'ACCOUNT_QUOTA', 'RATE_LIMIT', 'HTTP_429', 'HTTP_402'])
+
+/**
+ * True when a route failure means the account's quota / rate window is used
+ * up — as opposed to auth, server or transport trouble. Only these have a
+ * moment at which they heal by themselves, so only these are waited for.
+ */
+export function isQuotaFailure(failure) {
+  const code = String(failure?.code ?? '').toUpperCase()
+  if (QUOTA_FAILURE_CODES.has(code)) return true
+  return /quota|rate limit|使用上限|限额|余额|balance|credit|insufficient_quota/i.test(String(failure?.message ?? ''))
+}
+
+/** A stated reset further away than this is treated as unknown: a weekly limit is left to the user. */
+export const RESET_AT_PARSE_HORIZON_MS = 24 * 3600_000
+
+function withinResetHorizon(at, now) {
+  // A minute of clock skew is tolerated; anything older is a stale message,
+  // anything beyond the horizon is not waited for.
+  return Number.isFinite(at) && at > now - 60_000 && at <= now + RESET_AT_PARSE_HORIZON_MS ? at : null
+}
+
+/**
+ * When the failed account's window reopens, as epoch ms — or `null` when the
+ * failure does not say. Sources, most exact first: a structured `retryAfter`
+ * (seconds or an HTTP date), a wall clock in the message (`2026-12-17 12:07:48`,
+ * read in the host's local zone — that is how the 智谱 API words it), or a
+ * relative hint (`try again in 20s`, `try again in 1m`, `in 1m20s`).
+ */
+export function parseResetAt(failure, now = Date.now()) {
+  const retryAfter = failure?.retryAfter
+  if (typeof retryAfter === 'number' && Number.isFinite(retryAfter) && retryAfter >= 0) return withinResetHorizon(now + retryAfter * 1000, now)
+  if (typeof retryAfter === 'string' && retryAfter.trim() !== '') {
+    const seconds = Number(retryAfter)
+    if (Number.isFinite(seconds) && seconds >= 0) return withinResetHorizon(now + seconds * 1000, now)
+    const date = Date.parse(retryAfter)
+    if (Number.isFinite(date)) return withinResetHorizon(date, now)
+  }
+  const message = String(failure?.message ?? '')
+  const wall = /(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/.exec(message)
+  if (wall !== null) {
+    const [, year, month, day, hour, minute, second] = wall
+    const date = new Date(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute), Number(second ?? 0)).getTime()
+    if (Number.isFinite(date)) return withinResetHorizon(date, now)
+  }
+  const tryAgain = /try again in\s*(\d+(?:\.\d+)?)\s*(ms|s|m|h)?\b/i.exec(message)
+  if (tryAgain !== null) {
+    const unit = { ms: 1, s: 1000, m: 60_000, h: 3_600_000 }[tryAgain[2] ?? 's']
+    return withinResetHorizon(now + Number(tryAgain[1]) * unit, now)
+  }
+  const minutesSeconds = /\bin\s*(\d+)m\s*(\d+)s\b/i.exec(message)
+  if (minutesSeconds !== null) return withinResetHorizon(now + (Number(minutesSeconds[1]) * 60 + Number(minutesSeconds[2])) * 1000, now)
+  return null
+}
+
 /**
  * Every `user/message` on the session surface (newest last) plus whether the
  * whole read completed. An incomplete read (`complete: false`) may be a subset
@@ -285,6 +340,29 @@ export function buildFailoverMessage({ from, to, code, id }) {
     + `${to.provider}/${to.model}（${to.effort}）。继续 handoff 第一件未完成项；`
     + '不要重做已完成项；在回复中登记实际路由与切换原因。'
     + `\n${formatMeta({ kind: 'failover', from, to: `${to.provider}/${to.model}`, code })}`
+  return notice(id, text, 'Route failover')
+}
+
+/**
+ * The follow-up turn queued when a waited-for quota window has reopened:
+ * same marker and source as a plain failover, so the mount sweep treats it
+ * as its own; `resumeTrigger=timer` in the trailer lets the backfill tell it
+ * from a switch (it resumes, it does not switch). The text names the route
+ * the session was on when every candidate turned out to be out of quota,
+ * how long it waited, and the route whose window reopened and was selected —
+ * the restored route is the target, never the one named as the origin.
+ */
+export function buildQuotaResumeMessage({ from, to, code, resetAt, waitedMs, id }) {
+  const minutes = typeof waitedMs === 'number' && Number.isFinite(waitedMs) && waitedMs >= 0 ? Math.max(1, Math.round(waitedMs / 60_000)) : null
+  const waited = minutes === null ? '' : `，已等待约 ${minutes} 分钟`
+  // `from` is the provider id, as in every other failover notice: the ledger's
+  // `from` column and the backfill's `meta.from` are a provider, not a route.
+  const fromProvider = typeof from === 'string' ? from.split('/')[0] : String(from ?? '')
+  const text = `${FAILOVER_MARKER} 等待结束：${fromProvider} 限额打满后等待了额度恢复（${String(code || 'QUOTA').slice(0, 40)}${waited}），`
+    + `${to.provider}/${to.model} 声明的限额窗口已恢复。下一步已切到 `
+    + `${to.provider}/${to.model}（${to.effort}）。继续 handoff 第一件未完成项；`
+    + '不要重做已完成项；在回复中登记实际路由与切换原因。'
+    + `\n${formatMeta({ kind: 'failover', from: fromProvider, to: `${to.provider}/${to.model}`, code, resumeTrigger: 'timer', resetAt: typeof resetAt === 'number' ? new Date(resetAt).toISOString() : undefined })}`
   return notice(id, text, 'Route failover')
 }
 

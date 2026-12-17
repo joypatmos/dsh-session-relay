@@ -228,7 +228,7 @@ plugin_manager install_bundle <plugin-dir>
 `dsh-session-relay` 是另一个不相关的插件，不要安装它。让 DSH 里的 agent 执行：
 
 ```
-plugin_manager install_bundle @joypatmos/dsh-session-relay@0.7.2
+plugin_manager install_bundle @joypatmos/dsh-session-relay@0.7.3
 ```
 
 从 0.4.2 起，npm 包名与仓库里的 `package.json` 一致；在此之前本地安装的包名是不带 scope 的
@@ -357,6 +357,12 @@ bootstrap 审批门禁只在**下一会话启动（turn 1 / step 1）时**才执
 记 `failover_resume`。每个会话最多切换 `maxFailovers` 次（默认 2）。非路由类错误不切换。
 **链尾不是终点**：失败路由之后没有可用路由时，环形回到链首继续找（永不重选刚失败的那条；目录不可见的照旧跳过），台账 `failover`
 事件的 `meta.wrap` 为 `true` 表示目标在失败路由之前。`maxFailovers` 仍是总上限：两条都耗尽的路由来回切到上限即停，不会无限续跑。
+
+**额度全部打满：订时等待最早恢复的账号**（0.7.3）：额度类失败（`QUOTA` / `RATE_LIMIT` / 429 / 402，或消息含 quota / 使用上限 / 余额）会把该路由记为「已关闭」
+（进程内、所有会话共享），冷却期内环形转移跳过它；失败消息里写了重置时刻的会解析出来（`retryAfter` 秒 / HTTP 日期、`2026-12-17 12:07:48` 这类墙上时钟、
+`try again in 20s`）。一圈都不可切且至少一条写明重置时，给会话订时到**最早**的重置 + 30s（最长 8 小时），记 `failover_scheduled`；到点切到那条路由、
+把「限额已恢复」通知交给 `whenIdle()` 续跑，记 `failover_resume`（`meta.trigger: timer`）。后到的更早重置会提前订时；订时续跑每会话每挂载最多 `maxFailovers` 次；
+用户中途把会话切到链外路由则不动它；插件重新加载时从台账找回仍在等待的订时重新装上。
 
 **切换后自动继续**：DSH 的 loop 只在驱动处于 maintenance 或已中止时才锁存唤醒，正在运行的驱动会在下一个回合边界自行领取队列——
 而失败的回合到不了那个边界（监听器不返回 `{ kind: 'retry' }`，失败保持终端，`turn/end` 以 error 收尾），所以 0.7.0 在失败回合里

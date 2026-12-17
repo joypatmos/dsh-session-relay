@@ -36,7 +36,7 @@ import { join } from 'node:path'
 import { ensureDataDir, writeFileAtomic } from './config.js'
 import { resolveReviewer } from './reviewers.js'
 
-export const EVENT_KINDS = Object.freeze(['relay_due', 'bootstrap_grant', 'workspace_grant', 'bootstrap_seen', 'failover', 'failover_resume', 'reviewer_pick', 'handoff_seen', 'decision_nudge'])
+export const EVENT_KINDS = Object.freeze(['relay_due', 'bootstrap_grant', 'workspace_grant', 'bootstrap_seen', 'failover', 'failover_scheduled', 'failover_resume', 'reviewer_pick', 'handoff_seen', 'decision_nudge'])
 export const LEDGER_VERSION = 1
 export const ROTATE_BYTES = 8 * 1024 * 1024
 export const ROTATE_KEEP = 2
@@ -274,6 +274,7 @@ export function normalizeEvent(event, now) {
     if (event.to && typeof event.to === 'object') record.to = { provider: String(event.to.provider ?? '').slice(0, 80), model: String(event.to.model ?? '').slice(0, 80), priority: String(event.to.priority ?? '').slice(0, 8) }
     if (typeof event.code === 'string') record.code = event.code.slice(0, 40)
   }
+  if (kind === 'failover_scheduled' && typeof event.code === 'string') record.code = event.code.slice(0, 40)
   if (kind === 'bootstrap_grant' || kind === 'handoff_seen') {
     for (const field of ['handoff', 'sha256', 'reviewer', 'verdict', 'relayId']) {
       if (typeof event[field] === 'string' && event[field]) record[field] = event[field].slice(0, 512)

@@ -153,6 +153,39 @@ export function mountPlugin(ctx, config = {}, options = {}) {
   return mount(ctx, config, { schemaAvailable: false, ...options, home })
 }
 
+/**
+ * Deterministic `setTimeout` / `clearTimeout` for the quota-resume tests:
+ * nothing fires by itself, `advance(ms)` runs what has come due, in order.
+ * Pass as `options.setTimeout` / `options.clearTimeout` of `mountPlugin`.
+ */
+export function fakeTimers() {
+  let seq = 0
+  const pending = new Map()
+  const api = {
+    pending,
+    setTimeout(fn, ms) {
+      const timer = { id: ++seq, unref() {} }
+      pending.set(timer.id, { timer, fn, left: Math.max(0, Number(ms) || 0) })
+      return timer
+    },
+    clearTimeout(timer) {
+      pending.delete(timer?.id)
+    },
+    size() {
+      return pending.size
+    },
+    async advance(ms) {
+      for (const entry of pending.values()) entry.left -= ms
+      for (const [id, entry] of [...pending.entries()]) {
+        if (entry.left > 0) continue
+        pending.delete(id)
+        await entry.fn()
+      }
+    },
+  }
+  return api
+}
+
 /** A workspace rule of kind `path` with a stable id. */
 export function pathRule(path, extra = {}) {
   return { id: 'demo', match: 'path', path, label: 'Demo', ...extra }

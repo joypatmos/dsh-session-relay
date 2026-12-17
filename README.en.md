@@ -257,7 +257,7 @@ plugin_manager install_bundle <plugin-dir>
 `dsh-session-relay` is a different, unrelated plugin — do not install it. Ask the agent in DSH to run:
 
 ```
-plugin_manager install_bundle @joypatmos/dsh-session-relay@0.7.2
+plugin_manager install_bundle @joypatmos/dsh-session-relay@0.7.3
 ```
 
 Since 0.4.2 the npm name equals the `name` in this repository's `package.json`; before that, a local installation
@@ -412,6 +412,14 @@ route failure switches nothing. **The end of the chain is not a dead end**: when
 the walk wraps to the front of the chain (never re-selecting the route that just failed; routes missing from the catalog are
 skipped as before) and the ledger's `failover` event carries `meta.wrap: true` when the target lies before the failed route.
 `maxFailovers` remains the total cap: two exhausted routes ping-pong at most until the cap, so nothing loops forever.
+
+**Every candidate out of quota: wait for the earliest reopen** (0.7.3): a quota-class failure (`QUOTA` / `RATE_LIMIT` / 429 / 402, or a message
+mentioning quota / 使用上限 / balance) marks the route *closed* in-process (shared by every session, since an account's quota is shared), and the
+wrap skips it while the cooldown lasts. A stated reset is parsed (`retryAfter` seconds / HTTP date, a wall clock such as `2026-12-17 12:07:48`,
+`try again in 20s`). When nothing is switchable and at least one route states when it reopens, the session is *scheduled* for the earliest reset + 30 s
+(at most 8 h), recorded as `failover_scheduled`; when the timer fires the route is selected and the "quota restored" notice is handed to `whenIdle()`,
+recorded as `failover_resume` with `meta.trigger: timer`. A later failure with an earlier reset moves the wait; at most `maxFailovers` scheduled resumes
+per session and mount; a session the user moved off the chain is left alone; a plugin reload re-arms the waits the ledger still holds.
 
 **Continuing after the switch**: DSH's loop latches a wake only for a driver in maintenance or already aborted; a live
 driver "claims queued work itself" at its next turn boundary — which the failing turn never reaches (the listener answers

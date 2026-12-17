@@ -1132,8 +1132,8 @@ describe('client.js: locale dictionaries', () => {
     const literal = [...code.matchAll(/\bt\('([^']+)'/g)].map(match => match[1])
     const groups = {
       'range.': ['24h', '7d', '30d', 'all'],
-      'kind.': ['relay_due', 'bootstrap_grant', 'workspace_grant', 'bootstrap_seen', 'failover', 'failover_resume', 'reviewer_pick', 'handoff_seen', 'decision_nudge'],
-      'resumeTrigger.': ['idle', 'created', 'mount'],
+      'kind.': ['relay_due', 'bootstrap_grant', 'workspace_grant', 'bootstrap_seen', 'failover', 'failover_scheduled', 'failover_resume', 'reviewer_pick', 'handoff_seen', 'decision_nudge'],
+      'resumeTrigger.': ['idle', 'created', 'mount', 'timer'],
       'v.': ['required', 'integer', 'range', 'step', 'softBelowHard', 'hardBelowEmergency', 'tooMany', 'absolutePath', 'duplicate', 'pattern', 'tooLong', 'enum', 'atLeastOne', 'noneEnabled'],
       'threshold.preset.': ['default', 'early', 'late'],
       'refresh.': ['off', '5000', '15000', '30000', '60000', 'custom'],
@@ -2337,7 +2337,7 @@ describe('client.js: full access (read-only host authorization)', () => {
     try {
       let tree = await openTab(own, 'ledger')
       const filter = byProp(tree, 'name', 'ledger.kind')[0]
-      assert.deepEqual(filter.children.map(text), ['全部类型', '接力触发', '提权', '工作区提权', 'bootstrap（日志）', '故障转移', '切换后续跑', '选定复核方', '交接记录', '决策催办'])
+      assert.deepEqual(filter.children.map(text), ['全部类型', '接力触发', '提权', '工作区提权', 'bootstrap（日志）', '故障转移', '等待额度恢复', '切换后续跑', '选定复核方', '交接记录', '决策催办'])
       const rows = byType(byClass(tree, 'sr-table')[1], 'tbody')[0].children
       assert.equal(rows.length, 8)
       const row = rows.find(node => flatText(node).includes('工作区提权'))
@@ -2439,6 +2439,49 @@ describe('client.js: full access (read-only host authorization)', () => {
       assert.deepEqual([...new Set(own.host.missingKeys)], [])
     } finally {
       events.pop()
+    }
+    own.renderer.unmount()
+  })
+
+  it('ledger renders failover_scheduled in zh and en with the resume instant, and a timer-triggered failover_resume', async () => {
+    const own = createWorld()
+    const at = new Date(2026, 11, 10, 13, 30, 30).getTime()
+    events.push(
+      {
+        v: 1, id: 'evt-fs', at: NOW - 10_000, kind: 'failover_scheduled', sessionId: SESSION_ALPHA, cwd: '/workspace/demo', workspaceId: 'ws-demo-path',
+        key: 'failover_scheduled#notice-3#1', origin: 'live', provider: '智谱-glm-b', model: 'glm-5.4', code: 'RATE_LIMIT', meta: { at, resetAt: at - 30_000, waitMs: 5_430_000, rearmed: false, seq: 1, exhausted: '智谱-glm-a/glm-5.4,智谱-glm-b/glm-5.4' },
+      },
+      {
+        v: 1, id: 'evt-fr-3', at: NOW - 5_000, kind: 'failover_resume', sessionId: SESSION_ALPHA, cwd: '/workspace/demo', workspaceId: 'ws-demo-path',
+        key: 'failover_resume#notice-4', origin: 'live', provider: '智谱-glm-b', model: 'glm-5.4', meta: { trigger: 'timer', code: 'RATE_LIMIT' },
+      },
+    )
+    try {
+      let tree = await openTab(own, 'ledger')
+      const filter = byProp(tree, 'name', 'ledger.kind')[0]
+      assert.ok(byProp(filter, 'value', 'failover_scheduled').length === 1 || flatText(filter).includes('等待额度恢复'), 'the filter lists the new kind')
+      change(filter, 'failover_scheduled')
+      tree = await own.settle()
+      let rows = byType(byClass(tree, 'sr-table')[1], 'tbody')[0].children
+      assert.equal(rows.length, 1)
+      assert.ok(/等待额度恢复.*全部候选限额打满，已订时 .*13:30.* 切到 智谱-glm-b\/glm-5\.4（RATE_LIMIT）/.test(text(rows[0])), flatText(tree))
+
+      change(byProp(tree, 'name', 'ledger.kind')[0], 'failover_resume')
+      tree = await own.settle()
+      rows = byType(byClass(tree, 'sr-table')[1], 'tbody')[0].children
+      assert.ok(rows.some(row => /切换后已自动继续：智谱-glm-b\/glm-5\.4（额度恢复订时到点）/.test(text(row))), flatText(tree))
+
+      own.host.setLanguage('en')
+      tree = await own.settle()
+      const english = byType(byClass(tree, 'sr-table')[1], 'tbody')[0].children
+      assert.ok(english.some(row => /Resumed after the switch: 智谱-glm-b\/glm-5\.4 \(when the quota window reopened\)/.test(text(row))), flatText(tree))
+      change(byProp(tree, 'name', 'ledger.kind')[0], 'failover_scheduled')
+      tree = await own.settle()
+      const en = byType(byClass(tree, 'sr-table')[1], 'tbody')[0].children
+      assert.ok(en.some(row => /Quota wait scheduled.*Every candidate is out of quota; scheduled to switch to 智谱-glm-b\/glm-5\.4 at .*\d{2}:30.* \(RATE_LIMIT\)/.test(text(row))), flatText(tree))
+      assert.deepEqual([...new Set(own.host.missingKeys)], [])
+    } finally {
+      events.splice(-2, 2)
     }
     own.renderer.unmount()
   })

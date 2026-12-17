@@ -71,7 +71,7 @@ window.__ModuleLoader__.load({
     const STRATEGIES = ['first-available', 'priority']
     const LEAD_STRATEGIES = ['inherit', 'lock', 'availability', 'round-robin']
     const MATCH_KINDS = ['path', 'project-id']
-    const EVENT_KINDS = ['relay_due', 'bootstrap_grant', 'workspace_grant', 'bootstrap_seen', 'failover', 'failover_resume', 'reviewer_pick', 'handoff_seen', 'decision_nudge']
+    const EVENT_KINDS = ['relay_due', 'bootstrap_grant', 'workspace_grant', 'bootstrap_seen', 'failover', 'failover_scheduled', 'failover_resume', 'reviewer_pick', 'handoff_seen', 'decision_nudge']
     const THRESHOLD_KEYS = ['softThresholdTokens', 'thresholdTokens', 'emergencyThresholdTokens']
 
     /** Bounds mirrored from the host (src/config.js `LIMITS`). */
@@ -875,6 +875,7 @@ window.__ModuleLoader__.load({
       'kind.workspace_grant': '工作区提权',
       'kind.bootstrap_seen': 'bootstrap（日志）',
       'kind.failover': '故障转移',
+      'kind.failover_scheduled': '等待额度恢复',
       'kind.failover_resume': '切换后续跑',
       'kind.reviewer_pick': '选定复核方',
       'kind.handoff_seen': '交接记录',
@@ -885,10 +886,12 @@ window.__ModuleLoader__.load({
       'event.workspaceGrant': '按工作区规则「{rule}」自动授予完全访问',
       'event.bootstrapSeen': '日志中出现 bootstrap 标记（仅记录，不推断提权）',
       'event.failover': '路由 {from} → {to}（{code}）',
+      'event.failoverScheduled': '全部候选限额打满，已订时 {at} 切到 {route}（{code}）',
       'event.failoverResume': '切换后已自动继续：{route}（{trigger}）',
       'resumeTrigger.idle': '失败回合结束后',
       'resumeTrigger.created': '会话重新打开时',
       'resumeTrigger.mount': '插件重新加载时',
+      'resumeTrigger.timer': '额度恢复订时到点',
       'event.reviewerPick': '选定复核方 {route}（策略 {strategy}）',
       'event.handoffSeen': '交接文件 {handoff}',
       'event.decisionNudge': '第 {turn} 回合未向用户提出决策，已催办',
@@ -1039,7 +1042,7 @@ window.__ModuleLoader__.load({
       'lead.strategyRoundRobin': '按会话轮询',
       'lead.strategyHint': '继承：插件不选，会话保持启动时的模型；锁定：匹配会话首个 step 固定到第一个启用候选，relay_route 拒绝切到其他候选；可用性：按顺序取第一个模型目录可见的候选；轮询：按会话轮转候选，把负载分散到不同账号。',
       'lead.autoFailoverTitle': '额度耗尽自动切换',
-      'lead.autoFailoverHint': '路由失败（额度 / 限流 / 鉴权 / 传输 / 5xx）时按候选顺序切到下一个可用路由（链尾回到链首）并自动继续；与「高级」里的「路由失败时自动切换」是同一个开关',
+      'lead.autoFailoverHint': '路由失败（额度 / 限流 / 鉴权 / 传输 / 5xx）时按候选顺序切到下一个可用路由（链尾回到链首）并自动继续；全部限额打满时订时到最早恢复的账号自动切回。与「高级」里的「路由失败时自动切换」是同一个开关',
       'lead.semantics': '「目录可见」只表示 provider 模型目录登记了该模型；额度、凭据与思考档均未探测。lead 负责拆解、指挥、验收、收口，不包办主力实现。',
       'lead.enabledLabel': '启用候选 {name}',
       'lead.rank': '第 {n} 顺位',
@@ -1067,7 +1070,7 @@ window.__ModuleLoader__.load({
       'settings.autoFullAccessTitle': 'bootstrap 自动授予完全访问',
       'settings.autoFullAccessHint': '仅当 handoff 文件与审批记录的 sha256 校验通过时提权；手写标记不会提权',
       'settings.autoFailoverTitle': '路由失败时自动切换',
-      'settings.autoFailoverHint': '请求路由出错时按 A → B → C（链尾回到 A）切换，非路由错误不切换',
+      'settings.autoFailoverHint': '请求路由出错时按 A → B → C（链尾回到 A）切换，全部限额打满时订时等待最早恢复；非路由错误不切换',
       'settings.maxFailovers': '最多切换次数',
       'settings.maxFailoversHint': '每个会话允许的故障转移上限',
       'settings.excludeSubagentsTitle': '子代理不参与接力',
@@ -1273,6 +1276,7 @@ window.__ModuleLoader__.load({
       'kind.workspace_grant': 'Workspace grant',
       'kind.bootstrap_seen': 'Bootstrap (log)',
       'kind.failover': 'Failover',
+      'kind.failover_scheduled': 'Quota wait scheduled',
       'kind.failover_resume': 'Failover resume',
       'kind.reviewer_pick': 'Reviewer pick',
       'kind.handoff_seen': 'Handoff',
@@ -1283,10 +1287,12 @@ window.__ModuleLoader__.load({
       'event.workspaceGrant': 'Full access granted by workspace rule "{rule}"',
       'event.bootstrapSeen': 'Bootstrap marker found in the log (recorded only, no grant inferred)',
       'event.failover': 'Route {from} → {to} ({code})',
+      'event.failoverScheduled': 'Every candidate is out of quota; scheduled to switch to {route} at {at} ({code})',
       'event.failoverResume': 'Resumed after the switch: {route} ({trigger})',
       'resumeTrigger.idle': 'once the failed turn closed',
       'resumeTrigger.created': 'when the session was reopened',
       'resumeTrigger.mount': 'when the plugin reloaded',
+      'resumeTrigger.timer': 'when the quota window reopened',
       'event.reviewerPick': 'Reviewer picked: {route} (strategy {strategy})',
       'event.handoffSeen': 'Handoff {handoff}',
       'event.decisionNudge': 'Turn {turn} ended without a user decision; nudge sent',
@@ -1437,7 +1443,7 @@ window.__ModuleLoader__.load({
       'lead.strategyRoundRobin': 'Round-robin per session',
       'lead.strategyHint': 'Inherit: the plugin never selects, the session keeps the model it started with. Lock: the first enabled candidate is pinned on the first step and relay_route refuses other candidates. Availability: the first candidate whose model the provider catalog lists. Round-robin: rotate candidates across sessions to spread accounts.',
       'lead.autoFailoverTitle': 'Switch on quota exhaustion',
-      'lead.autoFailoverHint': 'On a route failure (quota, rate limit, auth, transport, 5xx) take the next available candidate in order (wrapping to the front of the chain at its end) and continue by itself. This is the same switch as "Fail over on route errors" under Advanced',
+      'lead.autoFailoverHint': 'On a route failure (quota, rate limit, auth, transport, 5xx) take the next available candidate in order (wrapping to the front of the chain at its end) and continue by itself; when every candidate is out of quota, wait for the earliest reset and switch back by itself. This is the same switch as "Fail over on route errors" under Advanced',
       'lead.semantics': '"Listed" only means the provider catalog registers the model; quota, credentials and the reasoning tier are not probed. The lead decomposes, commands, verifies and closes; it does not do the main implementation.',
       'lead.enabledLabel': 'Enable candidate {name}',
       'lead.rank': 'No. {n}',
@@ -1465,7 +1471,7 @@ window.__ModuleLoader__.load({
       'settings.autoFullAccessTitle': 'Grant full access on bootstrap',
       'settings.autoFullAccessHint': 'Only when the handoff file and its approval record verify by sha256; a pasted marker never grants',
       'settings.autoFailoverTitle': 'Fail over on route errors',
-      'settings.autoFailoverHint': 'Switches A → B → C (then back to A) when a request route fails; other errors do not switch',
+      'settings.autoFailoverHint': 'Switches A → B → C (then back to A) when a request route fails; waits for the earliest quota reset when all are out of quota; other errors do not switch',
       'settings.maxFailovers': 'Max failovers',
       'settings.maxFailoversHint': 'Per session',
       'settings.excludeSubagentsTitle': 'Exclude subagents',
@@ -2847,9 +2853,9 @@ window.__ModuleLoader__.load({
               columns.map(column => h('td', { key: column.key, className: column.num === true ? 'sr-cell-num' : undefined }, column.render ? column.render(row, index) : null)))))))
     }
 
-    const KIND_TONES = { relay_due: 'warn', bootstrap_grant: 'ok', workspace_grant: 'ok', bootstrap_seen: 'idle', failover: 'err', failover_resume: 'ok', reviewer_pick: 'brand', handoff_seen: 'idle', decision_nudge: 'warn' }
+    const KIND_TONES = { relay_due: 'warn', bootstrap_grant: 'ok', workspace_grant: 'ok', bootstrap_seen: 'idle', failover: 'err', failover_scheduled: 'warn', failover_resume: 'ok', reviewer_pick: 'brand', handoff_seen: 'idle', decision_nudge: 'warn' }
     /** The `meta.trigger` values a `failover_resume` row carries, each with its own label. */
-    const RESUME_TRIGGERS = ['idle', 'created', 'mount']
+    const RESUME_TRIGGERS = ['idle', 'created', 'mount', 'timer']
 
     function kindTag(kind, t) {
       const known = EVENT_KINDS.includes(kind)
@@ -2873,6 +2879,12 @@ window.__ModuleLoader__.load({
           return t('event.bootstrapSeen')
         case 'failover':
           return t('event.failover', { from: event.from ?? '?', to: event.to?.provider ?? '?', code: event.code ?? '—' })
+        case 'failover_scheduled':
+          return t('event.failoverScheduled', {
+            route: `${event.provider ?? '?'}/${event.model ?? '?'}`,
+            at: typeof event.meta?.at === 'number' ? formatDateTime(event.meta.at, locale) : '—',
+            code: event.code ?? '—',
+          })
         case 'failover_resume': {
           const trigger = typeof event.meta?.trigger === 'string' ? event.meta.trigger : ''
           return t('event.failoverResume', {

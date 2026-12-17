@@ -166,6 +166,23 @@ export function extractEvents({ sessionId, cwd, workspaceId, events, marker = '[
         })
       } else {
         const target = typeof meta.to === 'string' ? meta.to.split('/') : []
+        // A quota-resume notice (trailer `resumeTrigger=timer`) carries the
+        // failover marker only so the inbox sweep treats it as its own: what
+        // happened was a resume on the waited-for route, not a switch. Count
+        // it as one, under the same key the live `failover_resume` row uses,
+        // so the two dedupe instead of inflating the failover count.
+        if (meta.resumeTrigger === 'timer') {
+          out.push({
+            ...base,
+            kind: 'failover_resume',
+            key: id !== null ? `failover_resume#${id}` : `failover_resume#${sessionId}#${seq ?? event.time}`,
+            provider: target[0] || undefined,
+            model: target.length === 2 ? target[1] : undefined,
+            code: typeof meta.code === 'string' ? meta.code : undefined,
+            meta: { trigger: 'timer', code: typeof meta.code === 'string' ? meta.code : undefined },
+          })
+          continue
+        }
         out.push({
           ...base,
           from: typeof meta.from === 'string' ? meta.from : undefined,
