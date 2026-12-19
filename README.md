@@ -170,6 +170,11 @@ project:
   `model.select`、选择被拒绝或抛错时都不会在后续 step 重试；改配置触发热重载后会重新尝试一次。
 - `round-robin` 的游标按**会话**占用，不按 step 增长（失败或拒绝也不额外消耗）。
 - 每条候选的 `effort` 是该路由的思考强度，`relay_route` 只接受链内候选，且 effort 必须与配置一致。
+- **`relay_route` 与策略**：`lock` 只放行第一条启用候选；`inherit` / `availability` / `round-robin` 下链内任意候选随时可切——包括 lead 模型**自己**依据工作区的账号规则
+  （例如「可用账号取实际重置最早者」的额度探针）发起的切换。工具描述要求这类自愿切换只在用户指令或工作区规则下调用；每次实际切换、每次被拒绝的调用都记一条
+  `route_switch`（无 owning agent 的调用、重申当前路由、插件禁用 / 未命中工作区 / 被排除的子代理不记；见[事件类型](#事件类型)），路由失败触发的自动切换仍只记 `failover`。
+- **重新挂载会重新选择**：配置热重载、插件重装或 DSH 重启后，「每会话一次」的标记清空，已在运行的会话下一步会再按策略选一次——停在非首选候选上的会话
+  会被移回策略选中的路由，同样记 `route_switch`（`meta.source: auto`）。
 - 选择 `availability` 或 `round-robin` 时，单选项下方多出一个勾选框**「额度耗尽自动切换」**（默认勾选）。它和「高级」里的
   「路由失败时自动切换」是同一个开关（`autoFailover`，两处联动）：勾选后，bootstrap 会话的路由遇到额度 / 限流 / 鉴权 / 传输 / 5xx
   失败时按候选顺序切到下一个可用路由（链尾环形回到链首）并自动继续（见[路由故障转移](#路由故障转移agentrequest-error)）；取消勾选则任何策略下都不切换。
@@ -383,6 +388,10 @@ bootstrap 审批门禁只在**下一会话启动（turn 1 / step 1）时**才执
 停止（收件箱被清空），通知随之丢失。续跑通知排在用户已排进 `next-turn` 的消息之后（每回合只领取一条）：若那一回合以非路由错误结束
 或被停止，通知会再次停在收件箱，直到下一次输入才被领取。扫描的「先移除再排队」是两次独立的收件箱写入，中间崩溃会丢通知。
 
+**与 `route_switch` 的区分**：本节说的都是路由**失败**触发的自动切换（`failover` / `failover_scheduled` / `failover_resume`）。
+Lead 策略在首个 step 的选择（含重新挂载后的重选）与 `relay_route` 调用造成的切换不属于本节，记 `route_switch`——
+排查「账号自己跳了」时，先在台账里看这两类行各说了什么。
+
 Lead 链来自「设置 → Lead 指挥链」（默认即下表三组，顺序可改）。同一 provider 配置多个模型时，按 `current()`
 返回的实际失败 model 精确定位，**不会**重选刚失败的模型；只有当前 model 无法确定时才回退到该 provider 的第一条候选，
 并在台账 `meta.fromModelKnown` / `meta.exactRoute` 里记录这次兼容回退。
@@ -398,7 +407,7 @@ Lead 链来自「设置 → Lead 指挥链」（默认即下表三组，顺序�
 | 工具 | 参数 | 用途 |
 | --- | --- | --- |
 | `relay_status` | 无 | 读取本会话的接力状态：压力与三阈值、`state`（`NORMAL` / `SOFT` / `RELAY_DUE` / `UNKNOWN`）、是否已注入、是否 bootstrap 会话、权限预设、当前路由是否在白名单内、工作区命中详情、复核方目录、统计摘要、持久化模式与回填状态 |
-| `relay_route` | `{provider, model, reasoningEffort?}` | 为下一步选择主模型路由。只接受配置的 Lead 链（默认上表 A / B / C；`lock` 只放行第一条启用候选）；`reasoningEffort` 省略或等于该路由的档位；provider 需已注册 |
+| `relay_route` | `{provider, model, reasoningEffort?}` | 为下一步选择主模型路由。只接受配置的 Lead 链（默认上表 A / B / C；`lock` 只放行第一条启用候选）；`reasoningEffort` 省略或等于该路由的档位；provider 需已注册；每次实际切换与每次被拒绝的调用都记一条 `route_switch`（无 owning agent 的调用、重申当前路由、插件禁用 / 未命中工作区 / 被排除的子代理不记） |
 | `relay_stats` | `{action: summary\|sessions\|ledger, range?, limit?}` | 聚合统计（默认 `summary` + `all`）、会话列表或最近事件，`limit` 1–500 |
 | `relay_reviewers` | `{action: list\|pick}` | 列出候选及 `catalogAvailable`；`pick` 按策略选定一个，成功时记 `reviewer_pick` 并返回创建只读复核子代理的提示 |
 | `relay_handoff_check` | `{handoff, sha256?, approval_suffix?}` | 纯只读封包前预检：复用 `src/handoff-gate.js` 与 bootstrap 门禁同口径校验 handoff、审批记录与复核回执绑定，不授权、不写台账；通过返回 `ok: true` 与 `proof`，拒绝返回 `reasons`（如 `review-verdict-block-missing`、`review-sha-mismatch`、`approval-missing`、`handoff-sha-mismatch`、`expected-sha-invalid` 等）与 `next` 修复建议 |
@@ -478,7 +487,7 @@ Lead 链来自「设置 → Lead 指挥链」（默认即下表三组，顺序�
 | `autoFailover` | `true` | 布尔 | 路由失败时是否自动切换 |
 | `maxFailovers` | `2` | 0–5 的整数 | 每个会话最多切换次数 |
 | `excludeSubagents` | `true` | 布尔 | 子代理会话不注入、不切换、不统计；Lead 自动选择也跳过子代理 |
-| `lead.strategy` | `inherit` | `inherit` \| `lock` \| `availability` \| `round-robin` | Lead 选择策略；候选顺序即故障转移顺序 |
+| `lead.strategy` | `inherit` | `inherit` \| `lock` \| `availability` \| `round-robin` | Lead 选择策略；候选顺序即故障转移顺序；`lock` 下 `relay_route` 拒绝其他候选 |
 | `lead.candidates` | 3 个默认候选（A/B/C） | 1–8 项，至少 1 项启用 | 有序候选列表，每项自带 `effort` |
 | `lead.candidates[].effort` | 候选自带（A/B `high`，C `max`） | `off` \| `low` \| `medium` \| `high` \| `max` | 该路由的思考强度；`relay_route` 校验一致 |
 | `lead.candidates[].provider` / `.model` | — | `^[\p{L}\p{N}._:/@+-]{1,80}$`（Unicode） | provider 路由名与模型 id |
@@ -639,6 +648,7 @@ curl -s -X POST -H 'content-type: application/json' -H "Origin: <gui-url>" \
 | `bootstrap_seen` | **仅回填**：日志里出现了 bootstrap 提示词。日志无法证明提权发生过，所以只记「看到」 |
 | `failover` | 一次路由切换（`meta.resume`：`deferred` 等待失败回合关闭后续跑 / `immediate` 宿主无 `whenIdle()`，立即排队） |
 | `failover_resume` | **仅实时**：切换后自动继续——通知已交给 `followup()` 一次即记一条（不代表已被领取；key `failover_resume#<通知 id>`；`provider` / `model` 为续跑所用路由：切换目标，或扫描时 `agent.model.current()` 的 pending 选择，取不到才回退通知的 `relay-meta`；`meta.trigger` 为 `idle` 失败回合结束后 / `created` 会话重新打开时 / `mount` 插件重新加载时；`meta.code` 为触发切换的失败码）。不计入「故障转移」次数 |
+| `route_switch` | **仅实时**、不去重：插件在路由失败之外改动了会话路由。`meta.source: auto` 为 Lead 策略在首个 step 的选择（含配置热重载 / 插件重装 / DSH 重启后对已运行会话的重选，`meta.reason` 为 `<策略>:<选择原因>`），`meta.source: tool` 为 `relay_route` 调用。成功的切换带 `from`（原路由 provider）/ `to` / `meta.fromModel` / `meta.fromEffort` / `meta.effort`，计入「路由切换」次数 `routeSwitches`；被拒绝的调用只带 `provider` / `model`（所请求的路由）与 `meta.refused`（`locked` / `not-in-chain` / `effort` / `unregistered`），不计入次数。会话原本就在目标路由上的 `relay_route` 不算切换、不记；无 owning agent 的调用不记；插件禁用、未命中工作区或（`excludeSubagents` 开启时）子代理会话不记；`from` 在写行时读取，并发调用各记各自真正做出的变动 |
 | `reviewer_pick` | `relay_reviewers pick` 成功一次 |
 | `handoff_seen` | **仅实时**：bootstrap 审批门禁拒绝自动提权（`meta.gate=deny`、`meta.code`、`meta.reasons` 计数）。不参与交接 KPI |
 | `decision_nudge` | **仅实时**：`agent/turn-stopping` 回合末催办成功一次（key `decision_nudge#<sessionId>#<turn>`，`meta.turn` 为回合号） |
@@ -651,6 +661,8 @@ curl -s -X POST -H 'content-type: application/json' -H "Origin: <gui-url>" \
 - **接力触发**：`relay_due` 事件的条数，也就是实际注入提醒的次数（不是越过硬线的次数）。
   实时与回填用同一个身份 `relay_due#<注入消息 id>`（没有 id 的旧日志回退为 `relay_due#<sessionId>#<seq>`），
   所以强制回填不会与实时记录重复计数。`failover` 同理。
+- **路由切换 `routeSwitches`**：成功的 `route_switch` 条数（首个 step 的策略选择 + `relay_route` 切换），与「故障转移」（`failover`）
+  分开计；`totals.routeSwitches` 与会话行的 `routeSwitches` 同口径，被拒绝的调用不计。
 - **累计交接**：**只来自 HANDOFF 文件扫描**，按审批时间归入统计范围（没有审批记录则按文件修改时间）。
   `bootstrap_*` 事件不参与计数，避免重复。
 - **按复核方**：`picks` 来自 `reviewer_pick` 事件；`handoffs` 来自交接文件审批记录里的 `reviewer` 字段。

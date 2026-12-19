@@ -1132,8 +1132,10 @@ describe('client.js: locale dictionaries', () => {
     const literal = [...code.matchAll(/\bt\('([^']+)'/g)].map(match => match[1])
     const groups = {
       'range.': ['24h', '7d', '30d', 'all'],
-      'kind.': ['relay_due', 'bootstrap_grant', 'workspace_grant', 'bootstrap_seen', 'failover', 'failover_scheduled', 'failover_resume', 'reviewer_pick', 'handoff_seen', 'decision_nudge'],
+      'kind.': ['relay_due', 'bootstrap_grant', 'workspace_grant', 'bootstrap_seen', 'failover', 'failover_scheduled', 'failover_resume', 'reviewer_pick', 'handoff_seen', 'decision_nudge', 'route_switch'],
       'resumeTrigger.': ['idle', 'created', 'mount', 'timer'],
+      'routeSource.': ['auto', 'tool'],
+      'routeRefused.': ['locked', 'not-in-chain', 'effort', 'unregistered'],
       'v.': ['required', 'integer', 'range', 'step', 'softBelowHard', 'hardBelowEmergency', 'tooMany', 'absolutePath', 'duplicate', 'pattern', 'tooLong', 'enum', 'atLeastOne', 'noneEnabled'],
       'threshold.preset.': ['default', 'early', 'late'],
       'refresh.': ['off', '5000', '15000', '30000', '60000', 'custom'],
@@ -2337,7 +2339,7 @@ describe('client.js: full access (read-only host authorization)', () => {
     try {
       let tree = await openTab(own, 'ledger')
       const filter = byProp(tree, 'name', 'ledger.kind')[0]
-      assert.deepEqual(filter.children.map(text), ['全部类型', '接力触发', '提权', '工作区提权', 'bootstrap（日志）', '故障转移', '等待额度恢复', '切换后续跑', '选定复核方', '交接记录', '决策催办'])
+      assert.deepEqual(filter.children.map(text), ['全部类型', '接力触发', '提权', '工作区提权', 'bootstrap（日志）', '故障转移', '等待额度恢复', '切换后续跑', '选定复核方', '交接记录', '决策催办', '路由切换'])
       const rows = byType(byClass(tree, 'sr-table')[1], 'tbody')[0].children
       assert.equal(rows.length, 8)
       const row = rows.find(node => flatText(node).includes('工作区提权'))
@@ -2364,6 +2366,43 @@ describe('client.js: full access (read-only host authorization)', () => {
       assert.deepEqual([...new Set(own.host.missingKeys)], [])
     } finally {
       events.pop()
+    }
+    own.renderer.unmount()
+  })
+
+  it('the ledger lists route_switch rows: an applied switch names from → to and its source, a refused call the route and the reason, in zh and en', async () => {
+    const own = createWorld()
+    const pushed = [
+      { v: 1, id: 'evt-rs-auto', at: NOW - 20_000, kind: 'route_switch', sessionId: SESSION_ALPHA, cwd: '/workspace/demo', workspaceId: 'ws-demo-path', origin: 'live',
+        from: 'ollama', to: { provider: 'p1', model: 'm1', priority: 'A' }, provider: 'p1', model: 'm1', meta: { source: 'auto', fromModel: 'deepseek-v4.1-flash:1017', fromEffort: 'high', effort: 'high' } },
+      { v: 1, id: 'evt-rs-tool', at: NOW - 19_000, kind: 'route_switch', sessionId: SESSION_ALPHA, workspaceId: 'ws-demo-path', origin: 'live',
+        from: 'p1', to: { provider: 'p2', model: 'm2', priority: 'B' }, provider: 'p2', model: 'm2', meta: { source: 'tool', fromModel: 'm1', fromEffort: 'high', effort: 'max' } },
+      { v: 1, id: 'evt-rs-refused', at: NOW - 18_000, kind: 'route_switch', sessionId: SESSION_ALPHA, workspaceId: 'ws-demo-path', origin: 'live',
+        provider: 'p2', model: 'm2', meta: { source: 'tool', refused: 'locked', fromModel: 'm1' } },
+    ]
+    events.push(...pushed)
+    try {
+      let tree = await openTab(own, 'ledger')
+      const rowOf = (current, needle) => byType(byClass(current, 'sr-table')[1], 'tbody')[0].children.find(node => flatText(node).includes(needle))
+      const refused = rowOf(tree, '被拒绝')
+      assert.ok(refused, 'the refused call is listed')
+      assert.equal(byClass(refused, 'sr-tag')[0].props['data-tone'], 'brand')
+      assert.match(text(refused), /路由切换.*请求切到 p2\/m2 被拒绝：lock 只放行锁定的候选/)
+      assert.match(text(rowOf(tree, '路由 p1 → p2/m2')), /路由切换.*路由 p1 → p2\/m2（relay_route）/, 'an applied switch names from → to and its source')
+      assert.match(text(rowOf(tree, '路由 ollama → p1')), /路由切换.*路由 ollama → p1\/m1（首个 step 自动选择）/, 'the strategy selection names its source')
+      change(byProp(tree, 'name', 'ledger.kind')[0], 'route_switch')
+      tree = await own.settle()
+      assert.ok(gets(own, '/ledger').some(call => call.search === '?limit=100&kind=route_switch'))
+      assert.equal(byType(byClass(tree, 'sr-table')[1], 'tbody')[0].children.length, 3, 'the filter keeps only the route_switch rows')
+
+      own.host.setLanguage('en')
+      tree = await own.settle()
+      assert.match(text(rowOf(tree, 'refused')), /Route switch.*Switch to p2\/m2 refused: lock accepts only the pinned candidate/)
+      assert.match(text(rowOf(tree, 'Route p1 → p2/m2')), /Route switch.*Route p1 → p2\/m2 \(relay_route\)/)
+      assert.match(text(rowOf(tree, 'Route ollama → p1')), /Route switch.*Route ollama → p1\/m1 \(first-step selection\)/)
+      assert.deepEqual([...new Set(own.host.missingKeys)], [])
+    } finally {
+      events.splice(events.indexOf(pushed[0]), pushed.length)
     }
     own.renderer.unmount()
   })

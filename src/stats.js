@@ -20,6 +20,13 @@
  * (`workspace_grant#<sessionId>`): the key set — reloaded from the ledger —
  * keeps it at one row per session, whatever plugin remounts happen in between.
  *
+ * `route_switch` is live only and unkeyed: one row per route change the
+ * plugin itself made outside a failure — the first-step lead selection
+ * (`meta.source: auto`) and a `relay_route` call (`meta.source: tool`,
+ * `meta.refused` when the strategy turned it down). It is what makes a
+ * voluntary switch explainable in the ledger; an automatic failover keeps
+ * its own `failover` rows.
+ *
  * Only session metadata is stored (cwd, timestamps, token counts, model
  * names) — never conversation text, and never secret-shaped fields.
  *
@@ -36,7 +43,7 @@ import { join } from 'node:path'
 import { ensureDataDir, writeFileAtomic } from './config.js'
 import { resolveReviewer } from './reviewers.js'
 
-export const EVENT_KINDS = Object.freeze(['relay_due', 'bootstrap_grant', 'workspace_grant', 'bootstrap_seen', 'failover', 'failover_scheduled', 'failover_resume', 'reviewer_pick', 'handoff_seen', 'decision_nudge'])
+export const EVENT_KINDS = Object.freeze(['relay_due', 'bootstrap_grant', 'workspace_grant', 'bootstrap_seen', 'failover', 'failover_scheduled', 'failover_resume', 'reviewer_pick', 'handoff_seen', 'decision_nudge', 'route_switch'])
 export const LEDGER_VERSION = 1
 export const ROTATE_BYTES = 8 * 1024 * 1024
 export const ROTATE_KEEP = 2
@@ -269,9 +276,13 @@ export function normalizeEvent(event, now) {
   for (const field of ['pressureTokens', 'thresholdTokens', 'soft', 'emergency']) {
     if (typeof event[field] === 'number' && Number.isFinite(event[field])) record[field] = event[field]
   }
-  if (kind === 'failover') {
-    if (typeof event.from === 'string') record.from = event.from.slice(0, 80)
-    if (event.to && typeof event.to === 'object') record.to = { provider: String(event.to.provider ?? '').slice(0, 80), model: String(event.to.model ?? '').slice(0, 80), priority: String(event.to.priority ?? '').slice(0, 8) }
+  if (kind === 'failover' || kind === 'route_switch') {
+    // A turned-down `route_switch` names the route asked for (`provider` /
+    // `model`) and never a route switched to, whatever the writer put in.
+    if (kind !== 'route_switch' || typeof event.meta?.refused !== 'string') {
+      if (typeof event.from === 'string') record.from = event.from.slice(0, 80)
+      if (event.to && typeof event.to === 'object') record.to = { provider: String(event.to.provider ?? '').slice(0, 80), model: String(event.to.model ?? '').slice(0, 80), priority: String(event.to.priority ?? '').slice(0, 8) }
+    }
     if (typeof event.code === 'string') record.code = event.code.slice(0, 40)
   }
   if (kind === 'failover_scheduled' && typeof event.code === 'string') record.code = event.code.slice(0, 40)
@@ -306,6 +317,7 @@ function newSession(id) {
     pressurePeak: 0,
     relayDue: 0,
     failovers: 0,
+    routeSwitches: 0,
     bootstrap: null,
     days: {},
   }
@@ -332,6 +344,7 @@ function serializeSession(session) {
   out.pressurePeak = session.pressurePeak
   out.relayDue = session.relayDue
   out.failovers = session.failovers
+  out.routeSwitches = session.routeSwitches
   out.days = { ...session.days }
   return out
 }
@@ -557,6 +570,7 @@ export class StatsStore {
     if (session.lastSeen === undefined || at > session.lastSeen) session.lastSeen = at
     if (event.kind === 'relay_due') session.relayDue += 1
     else if (event.kind === 'failover') session.failovers += 1
+    else if (event.kind === 'route_switch' && typeof event.meta?.refused !== 'string') session.routeSwitches += 1
     else if (event.kind === 'bootstrap_grant') session.bootstrap = 'granted'
     else if (event.kind === 'bootstrap_seen' && session.bootstrap === null) session.bootstrap = 'seen'
     if (!quiet) this.scheduleFlush()
@@ -833,6 +847,7 @@ export class StatsStore {
       relayDue: events.filter(event => event.kind === 'relay_due').length,
       handoffs: handoffRows.length,
       failovers: events.filter(event => event.kind === 'failover').length,
+      routeSwitches: events.filter(event => event.kind === 'route_switch' && typeof event.meta?.refused !== 'string').length,
       reviewerPicks: events.filter(event => event.kind === 'reviewer_pick').length,
       avgActiveMs: monitored > 0 ? Math.round(totalActiveMs / monitored) : 0,
       totalActiveMs,
@@ -854,6 +869,7 @@ export class StatsStore {
         pressurePeak: session.pressurePeak,
         relayDue: session.relayDue,
         failovers: session.failovers,
+        routeSwitches: session.routeSwitches,
         bootstrap: session.bootstrap !== null,
         bootstrapKind: session.bootstrap,
       }))

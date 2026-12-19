@@ -5,6 +5,37 @@
 
 ## [Unreleased]
 
+### 新增
+
+- **台账新增「路由切换」/「Route switch」（`route_switch`）类型：插件在路由失败之外改动会话路由的每一次都有据可查**（线上 `session-d1faa8bb…`，the-problem-of-pain-v2，2026-12-18）。该会话 07:56 以 `智谱-glm-a` 起跑，07:57:51 被切到 `智谱-glm-b`：不是 Lead 策略，也不是故障转移，而是 lead 模型按项目账号规则**自己调用了 `relay_route`**（`glm_reset_probe` 当时给出 A 已用 41% / 10:54 重置、B 已用 1% / 08:18 重置 →「可用账号取实际重置最早者」= B；项目交接单要求「以 probe live 为唯一决策源」）。`availability` 本就允许链内任意候选随时切换，但台账里只有 `failover`，这一跳没有任何记录——会话「突然自己跳了账号」，而 `relay_stats` 里该会话 `failovers: 0`，无从解释。此前 `session-283997e5…`（12-17）的多次 lead 自切与重新挂载后的策略重选同样没有台账行。完整时间线见 `docs/relay/INCIDENT_20261218_glm_jump_d1faa8bb.md`。
+  - `src/stats.js`：`EVENT_KINDS` 新增 `route_switch`。成功的切换带 `from` / `to`（与 `failover` 同形）；被拒绝的调用只带 `provider` / `model`（所请求的路由）与 `meta.refused`，无论写入方传了什么都不落 `from` / `to`。会话行与 `totals` 新增 `routeSwitches`（只数成功的切换；旧版 `sessions.json` 没有该字段时从 0 起算，`totals` 始终按台账行统计）。该类型不去重、不回填。
+  - `index.js`：新增内部函数 `recordRouteSwitch(...)`。`applyLeadStrategy` 在策略真正改动会话路由后记一条（`meta.source: auto`，`meta.reason` 为 `<策略>:<选择原因>`；含配置热重载 / 插件重装 / DSH 重启后对已运行会话的重选——「每会话一次」的标记是挂载内的）；`relay_route` 的每次成功切换记一条（`meta.source: tool`，带原路由 model / effort 与新 effort；会话原本就在目标路由上时不算切换、不记），四种拒绝（`locked` / `not-in-chain` / `effort` / `unregistered`）各记一条带 `meta.refused` 的行。插件禁用、未命中工作区或（`excludeSubagents` 开启时）子代理会话不记（手动选择本身照常生效，与「总开关关闭不记实时活动」「子代理不统计」的既有口径一致）；`from` 在写行时读取，并发调用各自只记自己真正做出的变动；记录函数向外抛出的异常只告警、不影响已做的选择（磁盘写入失败由 `StatsStore` 自行吞掉、仅保留内存态，与其它事件类型一致）。
+  - `relay_route` 工具描述补充：`lock` 之外的策略随时接受链内候选，自愿切换会移动整个会话，只在用户指令或工作区规则下调用，不要凭自己对额度的判断切换；每次切换与拒绝都写入台账。`relay_stats` 工具描述列出 `route_switch` 并说明「用它解释没有 failover 行的那一跳」。
+  - 面板台账新增「路由切换」类型、筛选与详情（中英同步）：成功的切换显示「路由 <from> → <to>（首个 step 自动选择 | relay_route）」，被拒绝的显示「请求切到 <路由> 被拒绝：<原因>」。
+
+### 文档
+
+- README / README.en / DETAIL：明确 `relay_route` 与策略的关系——`lock` 只放行第一条启用候选，其余策略下链内任意候选随时可切（包括 lead 按工作区账号规则自切）；补充「重新挂载会重新选择」及其 `route_switch` 记录；故障转移一节说明与 `route_switch` 的区分；事件类型表与统计口径加入 `route_switch` / `routeSwitches`，与 `failover` 分开计。
+- 事故报告 `docs/relay/INCIDENT_20261218_glm_jump_d1faa8bb.md`：三类切换来源（lead 自切 / 自动故障转移 / 订时切回）与手动切回的时间线、探针时点决策为何先 B 后 A、插件侧根因、排查方法与待用户决定的策略选项。
+
+### 测试
+
+- 新增 host 用例（`test/lead.test.mjs`）：`lock` 下首个 step 的自动选择记一条 `route_switch`（`source: auto`，带 `to.priority`），被拒的 `relay_route` 记一条 `meta.refused: locked` 且不计入次数，重申当前路由不记；`availability` 下会话已在首选候选时首个 step 不记，自愿 `relay_route` 切换记一条（`source: tool`，含原路由 model 与新 effort），对同一目标重复调用不记，effort 不符 / 链外 / provider 未注册各记一条拒绝且不做选择；未命中工作区的会话不记。
+- 新增 store 用例（`test/stats.test.mjs`）：`route_switch` 的落盘形状、拒绝行不落 `to`、不去重、会话行与 `totals` 只数成功切换、重启后台账与索引都保留计数、旧索引缺字段时从 0 起算而 `totals` 仍按台账行。
+- K3 R1 回归（`test/lead.test.mjs`）：并发的同目标 `relay_route` 只记一条 A → B（第二条只是重申）；并发的相反目标各记一条（B → A、A → B），`from` 不是缓存值。插件禁用 / 被排除的子代理下选择照常生效但不记任何行（拒绝也不记）、会话索引无条目；`excludeSubagents: false` 时子代理照记；`autoFailover: false` 不影响手动切换的记录；台账 `append` 抛错时选择不回滚、告警一次。
+- K3 R1 回归（`test/client.test.mjs`）：台账里成功切换 / 被拒调用两类 `route_switch` 行的中英文详情、`brand` 语气色与按类型筛选。
+- 更新 `test/api.test.mjs` / `test/stats.test.mjs` 的 `totals` 与会话行断言（新增 `routeSwitches`）、`test/client.test.mjs` 的类型筛选列表与键覆盖组（`kind.route_switch`、`routeSource.*`、`routeRefused.*`）。
+- 完整套件 `npm test`：415 tests / 9 suites / 414 pass / **已知失败 1 条**（`test/packaging.test.mjs` hygiene，8 条发现全在未跟踪交接材料，改动前即存在）。
+- K3.1-pro 复核（`kimi-a/k3.1-pro`，effort medium，只读，独立上下文）：R1 NEEDS_FIX，P0 0 / P1 3 / P2 4——P1-1 并发同目标调用重复记账（`from` 跨 `await` 缓存）、P1-2 插件禁用 / 被排除子代理仍记行、P1-3 事故报告对后续四个会话的概括有误，连同四条 P2（GUI 判定过强、「每次都记录」与「写入失败只告警」文案超出实现、覆盖不足）全部修复并加回归；R2 READY，P0 0 / P1 0 / P2 2（文案残留、报告计数），已修；R3 READY，P0 0 / P1 0 / P2 1（`relay_route` 工具描述漏列「无 owning agent 不记」），三轮上限已到，R3 后按建议补齐、未再送审（仅为描述文本补一个短语）。回执原文（三轮）存档：`docs/relay/INCIDENT_20261218_glm_jump_K3_REVIEW.md`。
+
+### 升级注意
+
+- **行为变化**：命中工作区（且插件启用、非被排除的子代理）的会话里，`relay_route` 的每次实际切换与每种工具内拒绝、以及 Lead 策略的每次实际选择，现在都会写台账 `route_switch` 行；会话已在目标路由上的重申、无 owning agent 的调用不记。`relay_stats` 的 `totals` 与会话行多出 `routeSwitches` 字段，依赖旧 `totals` 形状的消费方需容忍新字段。
+- 该类型仅实时产生、不回填：修复上线前发生的自愿切换（如 12-18 07:57 那一跳）不会补记，只能从会话日志的 `tool/call relay_route` 与随后的 `model/selection` 回看。
+- 台账可查不等于禁止：要让 lead 不能自行切到 B，需把 `lead.strategy` 设为 `lock`（故障转移不受影响）。用户 2026-12-19 决定保持 `availability`，本次不改配置。
+- 回滚到 0.7.4 时，该版本把 `route_switch` 行当作未知类型丢弃，不影响其余统计。
+- 安装：以 `link:` 指向本仓库时重新加载插件 / 重启 DSH 后生效；`plugin_manager install_bundle <仓库目录>` 或已发布的包需先发布 0.7.5。
+
 ## [0.7.4] - 2026-12-17
 
 ### 修复

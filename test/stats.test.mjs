@@ -13,7 +13,7 @@ import { test } from 'node:test'
 import { PREFIX } from '../src/http.js'
 import {
   ACTIVITY_GAP_MS, BY_DAY_LIMIT, EVENT_KINDS, INTERVAL_LIMIT, KEY_LIMIT, PERSIST_KEY_LIMIT, ROTATE_BYTES, ROTATE_KEEP, SESSIONS_LIMIT, StatsStore,
-  activeMsInWindow, activeMsOf, dayKey, intervalsOf, rangeStart, sanitizeMeta, sumIntervals,
+  activeMsInWindow, activeMsOf, dayKey, intervalsOf, normalizeEvent, rangeStart, sanitizeMeta, sumIntervals,
 } from '../src/stats.js'
 import {
   clock, demoConfig, logEventOf, makeAgent, makeCtx, mountPlugin, otherEvent, pathRule, preStep, rawRequest,
@@ -188,6 +188,65 @@ test('decision_nudge is a known kind: deduplicated by session+turn key, carries 
   assert.equal(totals.handoffs, 0)
 })
 
+test('route_switch is a known kind: applied switches count per session, a turned-down call stays visible without counting, and both survive a restart', () => {
+  assert.equal(EVENT_KINDS.includes('route_switch'), true)
+  const stats = store()
+  const GLM_A = { provider: '智谱-glm-a', model: 'glm-5.4', priority: 'A' }
+  const GLM_B = { provider: '智谱-glm-b', model: 'glm-5.4', priority: 'B' }
+  const auto = {
+    kind: 'route_switch', at: NOW - 3 * MINUTE, sessionId: 's-switch', cwd: '/ws/alpha', workspaceId: 'alpha', origin: 'live',
+    from: 'ollama', to: GLM_A, provider: '智谱-glm-a', model: 'glm-5.4',
+    meta: { source: 'auto', fromModel: 'deepseek-v4.1-flash:1017', fromEffort: 'high', effort: 'high', reason: 'availability:first-enabled-candidate-present-in-provider-catalog' },
+  }
+  assert.equal(stats.append(auto), true)
+  const [stored] = stats.recent({ kind: 'route_switch' })
+  assert.deepEqual(stored, {
+    v: 1, id: stored.id, at: NOW - 3 * MINUTE, kind: 'route_switch', origin: 'live', sessionId: 's-switch', cwd: '/ws/alpha', workspaceId: 'alpha',
+    from: 'ollama', to: GLM_A, provider: '智谱-glm-a', model: 'glm-5.4',
+    meta: { source: 'auto', fromModel: 'deepseek-v4.1-flash:1017', fromEffort: 'high', effort: 'high', reason: 'availability:first-enabled-candidate-present-in-provider-catalog' },
+  })
+  // The incident shape (0.7.5 online: session d1faa8bb): a relay_route call two minutes into the session.
+  const tool = {
+    kind: 'route_switch', at: NOW - 2 * MINUTE, sessionId: 's-switch', cwd: '/ws/alpha', workspaceId: 'alpha', origin: 'live',
+    from: '智谱-glm-a', to: GLM_B, provider: '智谱-glm-b', model: 'glm-5.4',
+    meta: { source: 'tool', fromModel: 'glm-5.4', fromEffort: 'high', effort: 'high' },
+  }
+  const refused = {
+    kind: 'route_switch', at: NOW - MINUTE, sessionId: 's-switch', cwd: '/ws/alpha', workspaceId: 'alpha', origin: 'live',
+    provider: '智谱-glm-b', model: 'glm-5.4', meta: { source: 'tool', refused: 'locked', fromModel: 'glm-5.4' },
+    to: GLM_B, conversation: 'never stored',
+  }
+  assert.equal(stats.append(tool), true)
+  assert.equal(stats.append(refused), true, 'unkeyed: a turned-down call is not deduplicated away')
+  assert.equal(stats.append(refused), true, 'and neither is a repeated attempt')
+  const [refusedRow] = stats.recent({ kind: 'route_switch', limit: 1 })
+  assert.equal(refusedRow.to, undefined, 'a refusal names the route asked for, not a route switched to')
+  assert.equal(refusedRow.provider, '智谱-glm-b')
+  assert.equal('conversation' in refusedRow, false)
+  assert.equal(stats.session('s-switch').routeSwitches, 2, 'the two applied switches; the refusals do not count')
+  assert.equal(stats.session('s-switch').failovers, 0, 'a switch outside a failure is not a failover')
+  assert.equal(stats.session('s-switch').relayDue, 0)
+  let view = stats.aggregate({ range: 'all' })
+  assert.equal(view.totals.routeSwitches, 2)
+  assert.equal(view.totals.failovers, 0)
+  assert.deepEqual(view.sessions.map(session => [session.id, session.routeSwitches]), [['s-switch', 2]])
+  assert.equal(stats.flush(), 1)
+  // Restart: the rows are in the ledger, the count in the session index.
+  const second = new StatsStore({ dataDir: stats.dir, now: () => NOW + MINUTE })
+  assert.deepEqual(second.load(), { events: 4, pruned: 0, sessions: 1 })
+  assert.equal(second.session('s-switch').routeSwitches, 2)
+  assert.equal(second.aggregate({ range: 'all' }).totals.routeSwitches, 2)
+  // Without the index the events rebuild the count too.
+  writeFileSync(second.sessionsPath, JSON.stringify({ v: 1, sessions: [{ id: 's-switch', matched: true, failovers: 0 }] }))
+  const third = new StatsStore({ dataDir: stats.dir, now: () => NOW + MINUTE })
+  third.load()
+  assert.equal(third.session('s-switch').routeSwitches, 0, 'an index written before 0.7.5 carries no count')
+  third.applyToSession(normalizeEvent(tool, NOW))
+  assert.equal(third.session('s-switch').routeSwitches, 1, 'replayed rows add to it')
+  view = third.aggregate({ range: 'all' })
+  assert.equal(view.totals.routeSwitches, 2, 'the totals come from the ledger rows, not the index')
+})
+
 test('a new store instance reloads the ledger, the keys and the session index', () => {
   const first = store()
   first.append(relayDue('relay_due#msg-fixture-a', NOW - HOUR))
@@ -310,6 +369,7 @@ test('active time is the total length of the segments: gaps of at most five minu
     pressurePeak: 0,
     relayDue: 0,
     failovers: 0,
+    routeSwitches: 0,
     bootstrap: false,
     bootstrapKind: null,
   })
@@ -673,6 +733,7 @@ test('totals: every KPI, and handoffs come from the scan alone — never from bo
     relayDue: 3,
     handoffs: 3,
     failovers: 1,
+    routeSwitches: 0,
     reviewerPicks: 2,
     avgActiveMs: 5 * MINUTE,
     totalActiveMs: 10 * MINUTE,
@@ -693,7 +754,7 @@ test('range filters events, sessions and handoffs: 24h, 7d, 30d, all', () => {
   assert.equal(rangeStart('fortnight', NOW), null, 'unknown ranges are refused by the caller')
 
   const day = stats.aggregate({ range: '24h', ...options })
-  assert.deepEqual(day.totals, { monitoredSessions: 1, activeSessions: 1, relayDue: 1, handoffs: 0, failovers: 0, reviewerPicks: 2, avgActiveMs: 8 * MINUTE, totalActiveMs: 8 * MINUTE, peakPressure: 460_000 })
+  assert.deepEqual(day.totals, { monitoredSessions: 1, activeSessions: 1, relayDue: 1, handoffs: 0, failovers: 0, routeSwitches: 0, reviewerPicks: 2, avgActiveMs: 8 * MINUTE, totalActiveMs: 8 * MINUTE, peakPressure: 460_000 })
   assert.deepEqual(day.sessions.map(session => session.id), ['s1'])
   assert.deepEqual(day.sessions.map(session => [session.activeMs, session.activeMsInRange]), [[8 * MINUTE, 8 * MINUTE]], 'a row keeps the lifetime total next to the part inside the range')
   assert.deepEqual(day.byDay.map(row => row.date), [dayKey(NOW - DAY), dayKey(NOW)], 'continuous local days through today')
@@ -702,7 +763,7 @@ test('range filters events, sessions and handoffs: 24h, 7d, 30d, all', () => {
   assert.deepEqual(day.byDay.map(row => [row.handoffs, row.failovers]), [[0, 0], [0, 0]])
 
   const week = stats.aggregate({ range: '7d', ...options })
-  assert.deepEqual(week.totals, { monitoredSessions: 1, activeSessions: 1, relayDue: 2, handoffs: 2, failovers: 1, reviewerPicks: 2, avgActiveMs: 8 * MINUTE, totalActiveMs: 8 * MINUTE, peakPressure: 460_000 })
+  assert.deepEqual(week.totals, { monitoredSessions: 1, activeSessions: 1, relayDue: 2, handoffs: 2, failovers: 1, routeSwitches: 0, reviewerPicks: 2, avgActiveMs: 8 * MINUTE, totalActiveMs: 8 * MINUTE, peakPressure: 460_000 })
   // A rolling window that starts mid-day spans one calendar day more than its length.
   assert.equal(week.byDay.length, 8)
   assert.equal(week.byDay[0].date, dayKey(NOW - 7 * DAY))
@@ -713,7 +774,7 @@ test('range filters events, sessions and handoffs: 24h, 7d, 30d, all', () => {
   assert.equal(week.byDay.find(row => row.date === dayKey(NOW - 25 * HOUR)).failovers, 1)
 
   const month = stats.aggregate({ range: '30d', ...options })
-  assert.deepEqual(month.totals, { monitoredSessions: 2, activeSessions: 1, relayDue: 3, handoffs: 2, failovers: 1, reviewerPicks: 2, avgActiveMs: 5 * MINUTE, totalActiveMs: 10 * MINUTE, peakPressure: 470_000 })
+  assert.deepEqual(month.totals, { monitoredSessions: 2, activeSessions: 1, relayDue: 3, handoffs: 2, failovers: 1, routeSwitches: 0, reviewerPicks: 2, avgActiveMs: 5 * MINUTE, totalActiveMs: 10 * MINUTE, peakPressure: 470_000 })
   assert.equal(month.byDay.length, 31)
   assert.equal(month.byDay[0].date, dayKey(NOW - 30 * DAY))
   assert.deepEqual(month.sessions.map(session => [session.id, session.activeMs, session.activeMsInRange]), [['s1', 8 * MINUTE, 8 * MINUTE], ['s2', 2 * MINUTE, 2 * MINUTE]], 'the whole month holds every segment of both sessions')

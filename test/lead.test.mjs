@@ -293,6 +293,131 @@ test('lock selects the pinned route on the first step and relay_route refuses th
   assert.equal(wrongEffort.allowedEffort, 'high')
 })
 
+test('every route change outside a failure is a route_switch ledger row: the first-step selection, a relay_route switch, and the refusals', async () => {
+  const switches = plugin => plugin.stats.recent({ limit: 100, kind: 'route_switch' })
+  // lock: the first step moves the session from its default model to the pinned candidate (one auto row);
+  // the refused jump is recorded as an attempt and does not count as a switch.
+  const locked = setup({ config: configWith({ strategy: 'lock' }) })
+  const own = locked.agent()
+  await preStep(locked.made, { agent: own })
+  assert.deepEqual(switches(locked.plugin).map(event => [event.meta.source, event.from, event.to, event.meta.reason]), [
+    ['auto', 'ollama', { provider: 'p1', model: 'm1', priority: 'A' }, 'lock:locked-to-first-enabled-candidate'],
+  ])
+  const route = locked.made.tools.get('relay_route')
+  await route.execute({ provider: 'p2', model: 'm2' }, { agent: own })
+  await route.execute({ provider: 'p1', model: 'm1' }, { agent: own })
+  // `recent()` lists newest first.
+  assert.deepEqual(switches(locked.plugin).map(event => [event.meta.source, event.meta.refused ?? null, event.provider, event.model, event.to ?? null]), [
+    ['tool', 'locked', 'p2', 'm2', null],
+    ['auto', null, 'p1', 'm1', { provider: 'p1', model: 'm1', priority: 'A' }],
+  ], 're-affirming the route the session is on is not a switch')
+  assert.equal(locked.plugin.stats.session(own.session.id).routeSwitches, 1, 'the refusal does not count')
+  assert.equal(locked.plugin.stats.session(own.session.id).failovers, 0)
+  assert.equal(switches(locked.plugin)[0].workspaceId, 'demo', 'the workspace rule that matched the session')
+  assert.equal(switches(locked.plugin)[0].cwd, locked.root)
+
+  // availability: the session already sits on the first candidate, so the first step changes nothing;
+  // a voluntary relay_route call is the switch the ledger must explain (0.7.5 online: session d1faa8bb).
+  const open = setup({ config: configWith({ strategy: 'availability' }) })
+  const session = open.agent({ selected: [{ provider: 'p1', model: 'm1', reasoningEffort: 'high' }] })
+  await preStep(open.made, { agent: session })
+  assert.deepEqual(switches(open.plugin), [], 'no change, no row')
+  const free = open.made.tools.get('relay_route')
+  const applied = await free.execute({ provider: 'p2', model: 'm2', reasoningEffort: 'max' }, { agent: session })
+  assert.equal(applied.ok, true)
+  await free.execute({ provider: 'p2', model: 'm2', reasoningEffort: 'max' }, { agent: session })
+  const wrongEffort = await free.execute({ provider: 'p2', model: 'm2', reasoningEffort: 'high' }, { agent: session })
+  assert.equal(wrongEffort.ok, false)
+  const offChain = await free.execute({ provider: 'p3', model: 'm3' }, { agent: session })
+  assert.equal(offChain.ok, false)
+  assert.deepEqual(switches(open.plugin).map(event => [event.meta.source, event.meta.refused ?? null, event.from ?? null, event.to ?? null, event.meta.fromModel ?? null, event.meta.effort ?? null]), [
+    ['tool', 'not-in-chain', null, null, 'm2', null],
+    ['tool', 'effort', null, null, 'm2', null],
+    ['tool', null, 'p1', { provider: 'p2', model: 'm2', priority: 'B' }, 'm1', 'max'],
+  ])
+  assert.equal(open.plugin.stats.session(session.session.id).routeSwitches, 1)
+  assert.equal(switches(open.plugin)[0].provider, 'p3', 'an off-chain request names the route asked for')
+  assert.equal(switches(open.plugin)[0].model, 'm3')
+  // A provider the host does not list is refused before the selection and recorded like any other refusal.
+  const gone = setup({ models: { p1: CATALOG.p1 }, config: configWith({ strategy: 'availability' }) })
+  const agent = gone.agent({ selected: [{ provider: 'p1', model: 'm1', reasoningEffort: 'high' }] })
+  const missing = await gone.made.tools.get('relay_route').execute({ provider: 'p2', model: 'm2' }, { agent })
+  assert.equal(missing.ok, false)
+  assert.equal(switches(gone.plugin).at(-1)?.meta.refused, 'unregistered')
+  assert.equal(agent.selections.length, 1, 'nothing was selected')
+  // Off the workspace nothing is tracked.
+  const other = setup({ config: configWith({ strategy: 'availability' }) })
+  const stranger = other.agent({ cwd: '/elsewhere', selected: [{ provider: 'p1', model: 'm1', reasoningEffort: 'high' }] })
+  assert.equal((await other.made.tools.get('relay_route').execute({ provider: 'p2', model: 'm2' }, { agent: stranger })).ok, true)
+  assert.deepEqual(switches(other.plugin), [])
+})
+
+test('K3 P1-1: concurrent relay_route calls each record only the change they really made', async () => {
+  const { made, plugin, agent } = setup({ config: configWith({ strategy: 'availability' }) })
+  const session = agent({ selected: [{ provider: 'p1', model: 'm1', reasoningEffort: 'high' }] })
+  // The catalog check awaits, so both calls of a pair are in flight together.
+  const listed = made.ctx.llm.listModels
+  made.ctx.llm.listModels = async provider => {
+    await new Promise(resolve => setImmediate(resolve))
+    return listed(provider)
+  }
+  const route = made.tools.get('relay_route')
+  const rows = () => plugin.stats.recent({ limit: 100, kind: 'route_switch' }).map(event => [event.from, event.to?.provider ?? null, event.meta.refused ?? null])
+  const TO_A = { provider: 'p1', model: 'm1', reasoningEffort: 'high' }
+  const TO_B = { provider: 'p2', model: 'm2', reasoningEffort: 'max' }
+  // The same target twice from A: the second call only re-affirms B — one row, not two identical A → B.
+  assert.deepEqual((await Promise.all([route.execute(TO_B, { agent: session }), route.execute(TO_B, { agent: session })])).map(result => result.ok), [true, true])
+  assert.deepEqual(rows(), [['p1', 'p2', null]])
+  // Opposite targets from B: B → A then A → B — the second call must not report a stale "A → B" nor go unrecorded.
+  assert.deepEqual((await Promise.all([route.execute(TO_A, { agent: session }), route.execute(TO_B, { agent: session })])).map(result => result.ok), [true, true])
+  assert.deepEqual(rows(), [['p1', 'p2', null], ['p2', 'p1', null], ['p1', 'p2', null]])
+  assert.deepEqual(session.selections.slice(-2), [TO_A, TO_B])
+  assert.equal(plugin.stats.session(session.session.id).routeSwitches, 3)
+})
+
+test('K3 P1-2: nothing is recorded while the plugin is disabled, for an excluded subagent or off the workspace; the manual selection itself still happens', async () => {
+  const base = configWith({ strategy: 'availability' })
+  const build = (extra = {}, agentExtra = {}) => {
+    const home = tempHome('lead-scope')
+    const root = join(home, 'project')
+    mkdirSync(root, { recursive: true })
+    const made = makeCtx({ models: CATALOG })
+    const plugin = mountPlugin(made.ctx, demoConfig(root, { lead: base.lead, worker: base.worker, ...extra }), { home, now: () => T0 })
+    const own = makeAgent({ cwd: root, selected: [{ provider: 'p1', model: 'm1', reasoningEffort: 'high' }], ...agentExtra })
+    return { made, plugin, own }
+  }
+  const rows = plugin => plugin.stats.recent({ limit: 100, kind: 'route_switch' })
+  const TO_B = { provider: 'p2', model: 'm2', reasoningEffort: 'max' }
+  const TO_A = { provider: 'p1', model: 'm1', reasoningEffort: 'high' }
+
+  const off = build({ enabled: false })
+  assert.equal((await off.made.tools.get('relay_route').execute(TO_B, { agent: off.own })).ok, true, 'the tool keeps working while the plugin is disabled')
+  assert.deepEqual(rows(off.plugin), [], 'but the disabled plugin records no live activity')
+
+  const child = build({}, { header: { origin: 'subagent' } })
+  assert.equal((await child.made.tools.get('relay_route').execute(TO_B, { agent: child.own })).ok, true)
+  assert.deepEqual(rows(child.plugin), [], 'an excluded subagent gets no row')
+  assert.equal(child.plugin.stats.session(child.own.session.id), undefined, 'and no session index entry')
+  const lockedChild = build({ lead: configWith({ strategy: 'lock' }).lead }, { header: { origin: 'subagent' } })
+  assert.equal((await lockedChild.made.tools.get('relay_route').execute(TO_B, { agent: lockedChild.own })).ok, false)
+  assert.deepEqual(rows(lockedChild.plugin), [], 'a refusal follows the same scope')
+  const kept = build({ excludeSubagents: false }, { header: { origin: 'subagent' } })
+  await kept.made.tools.get('relay_route').execute(TO_B, { agent: kept.own })
+  assert.deepEqual(rows(kept.plugin).map(event => [event.from, event.to.provider]), [['p1', 'p2']], 'a subagent the user kept is tracked like any session')
+
+  // `autoFailover` governs failures only: a manual switch is still a route change of the ledger's concern.
+  const manual = build({ autoFailover: false })
+  await manual.made.tools.get('relay_route').execute(TO_B, { agent: manual.own })
+  assert.deepEqual(rows(manual.plugin).map(event => [event.from, event.to.provider]), [['p1', 'p2']])
+  // A ledger that throws does not undo the selection; the warning names the loss.
+  manual.plugin.stats.append = () => {
+    throw new Error('ledger down')
+  }
+  assert.equal((await manual.made.tools.get('relay_route').execute(TO_A, { agent: manual.own })).ok, true)
+  assert.deepEqual(manual.own.selections.at(-1), TO_A)
+  assert.equal(manual.made.calls.warnings.filter(line => line.includes('route switch could not be recorded')).length, 1)
+})
+
 test('round-robin spreads consecutive sessions across the chain', async () => {
   const { made, agent } = setup({ config: configWith({ strategy: 'round-robin' }) })
   const first = agent({ id: 'session-lead-1' })

@@ -156,7 +156,7 @@ test('the read routes return what the panel is built on', async () => {
     assert.equal(body.totals.failovers, 1)
     assert.equal(body.totals.reviewerPicks, 1)
     assert.deepEqual(body.sessions.map(session => session.id), ['session-fixture-2', 'session-fixture-1'], 'events rebuild their session rows, newest first')
-    assert.deepEqual(body.totals, { monitoredSessions: 2, activeSessions: 2, relayDue: 1, handoffs: 0, failovers: 1, reviewerPicks: 1, avgActiveMs: 0, totalActiveMs: 0, peakPressure: 455_000 })
+    assert.deepEqual(body.totals, { monitoredSessions: 2, activeSessions: 2, relayDue: 1, handoffs: 0, failovers: 1, routeSwitches: 0, reviewerPicks: 1, avgActiveMs: 0, totalActiveMs: 0, peakPressure: 455_000 })
   }
   const refused = await env.get('/stats?range=fortnight')
   assert.equal(refused.status, 400)

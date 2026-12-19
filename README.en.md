@@ -192,6 +192,15 @@ order, and each candidate carries its own reasoning effort:
   later step; a config hot-reload lets the next step try again.
 - The `round-robin` cursor is consumed per **session**, not per step (failures and refusals do not consume an extra slot).
 - `relay_route` only accepts candidates of the configured chain, and the effort must match the route's configured tier.
+- **`relay_route` and the strategy**: `lock` allows the first enabled candidate only; under `inherit` / `availability` / `round-robin` any
+  chain candidate can be selected at any time — including by the lead model **itself**, following a workspace account rule (for example a
+  quota probe that prefers the account with the earliest reset). The tool description tells the model to make such a voluntary switch only
+  on the user's instruction or a workspace rule; every applied switch and every refused call is one `route_switch` row (a call without an owning agent, a re-affirmation of the current route, a disabled plugin,
+  an off-workspace cwd or an excluded subagent record nothing; see
+  [Event kinds](#event-kinds)), while a failure-driven switch stays a `failover` row.
+- **A remount selects again**: after a config hot-reload, a plugin reinstall or a DSH restart the "once per session" mark is gone and the next
+  step of a running session selects once more by strategy — a session parked on another candidate is moved back to the strategy's pick,
+  recorded the same way (`route_switch`, `meta.source: auto`).
 - With `availability` or `round-robin` selected, a checkbox **"Switch on quota exhaustion"** appears under the
   radio group (checked by default). It is the same switch as "Fail over on route errors" under Advanced (`autoFailover`;
   the two stay in sync): with it on, a bootstrap session whose route fails on quota, rate limit, auth, transport or 5xx
@@ -450,6 +459,11 @@ the inbox) drops it. The resume notice queues behind any message the user alread
 prompt): if that turn ends on a non-route error or is stopped, the notice stays parked until the next input. The sweep's
 remove-then-re-queue is two separate inbox writes; a crash between them loses the notice.
 
+**Not to be confused with `route_switch`**: everything in this section is a switch a route **failure** triggered (`failover` /
+`failover_scheduled` / `failover_resume`). A switch made by the lead strategy's first-step selection (including the re-selection after a
+remount) or by a `relay_route` call is not covered here and is recorded as `route_switch` — when a session "changed accounts by itself",
+read what those two kinds of rows say first.
+
 The chain comes from Settings → Lead command chain (the defaults are exactly the three routes below; the order is
 configurable). When one provider carries several models, the plugin locates the exact failing model returned by
 `current()` and **never** reselects it; only when that model is unknowable does it fall back to the provider's first
@@ -466,7 +480,7 @@ candidate, recording `meta.fromModelKnown` / `meta.exactRoute` in the ledger.
 | Tool | Parameters | Purpose |
 | --- | --- | --- |
 | `relay_status` | none | Reads the relay state of this session: pressure and the three lines, `state` (`NORMAL` / `SOFT` / `RELAY_DUE` / `UNKNOWN`), whether the notice was injected, whether it is a bootstrap session, the permission preset, whether the current route is on the whitelist, the matched workspace, the reviewer catalog, a statistics summary, the persistence mode and the backfill status |
-| `relay_route` | `{provider, model, reasoningEffort?}` | Selects the lead route for the next model step. Accepts the configured lead chain only (the defaults are A / B / C above; `lock` allows only the first enabled candidate); `reasoningEffort` is omitted or equal to the route's effort; the provider must be registered |
+| `relay_route` | `{provider, model, reasoningEffort?}` | Selects the lead route for the next model step. Accepts the configured lead chain only (the defaults are A / B / C above; `lock` allows only the first enabled candidate); `reasoningEffort` is omitted or equal to the route's effort; the provider must be registered; every applied switch and every refused call is one `route_switch` row (a call without an owning agent, a re-affirmation of the current route, a disabled plugin, an off-workspace cwd or an excluded subagent record nothing) |
 | `relay_stats` | `{action: summary\|sessions\|ledger, range?, limit?}` | The aggregate (default `summary` + `all`), the session list or the latest events; `limit` is 1–500 |
 | `relay_reviewers` | `{action: list\|pick}` | Lists the candidates with `catalogAvailable`; `pick` selects one by the strategy, records `reviewer_pick` on success and returns the hint for creating the read-only review subagent |
 | `relay_handoff_check` | `{handoff, sha256?, approval_suffix?}` | Read-only pre-flight before scheduling: reuses `src/handoff-gate.js` and the bootstrap gate's own rules to check that the handoff, approval record and reviewer receipt bind; grants nothing and writes no ledger row. Returns `ok: true` with the `proof` on success, otherwise `reasons` (`review-verdict-block-missing`, `review-sha-mismatch`, `approval-missing`, `handoff-sha-mismatch`, `expected-sha-invalid`, …) plus a `next` hint |
@@ -546,7 +560,7 @@ Every field has a built-in default; day to day you change them on the Settings t
 | `autoFailover` | `true` | boolean | Whether to switch routes on a route failure |
 | `maxFailovers` | `2` | integer 0–5 | Maximum switches per session |
 | `excludeSubagents` | `true` | boolean | Subagent sessions are neither injected, failed over nor counted; lead auto-selection also skips them |
-| `lead.strategy` | `inherit` | `inherit` \| `lock` \| `availability` \| `round-robin` | The lead selection strategy; the candidate order is also the failover order |
+| `lead.strategy` | `inherit` | `inherit` \| `lock` \| `availability` \| `round-robin` | The lead selection strategy; the candidate order is also the failover order; under `lock`, `relay_route` refuses the other candidates |
 | `lead.candidates` | 3 default candidates (A/B/C) | 1–8 entries, at least 1 enabled | The ordered candidate list, each with its own `effort` |
 | `lead.candidates[].effort` | per candidate (A/B `high`, C `max`) | `off` \| `low` \| `medium` \| `high` \| `max` | The route's reasoning tier; `relay_route` checks it matches |
 | `lead.candidates[].provider` / `.model` | — | `^[\p{L}\p{N}._:/@+-]{1,80}$` (Unicode) | Provider route id and model id |
@@ -709,6 +723,7 @@ All under `$DSH_HOME/session-relay/` (directory `0700`, files `0600`):
 | `bootstrap_seen` | **Backfill only**: the log contains a bootstrap prompt. A log cannot prove that a grant happened, so this only says "seen" |
 | `failover` | One route switch (`meta.resume`: `deferred`, the continuation waits for the failed turn to close / `immediate`, no `whenIdle()` on the host, queued at once) |
 | `failover_resume` | **Live only**: the continuation after a switch — recorded once when the notice is handed to `followup()`, not when it is claimed (key `failover_resume#<notice id>`; `provider` / `model` is the route the session continues on: the failover's target, or for the sweep the pending selection `agent.model.current()` answers, falling back to the notice's `relay-meta` only when unreadable; `meta.trigger` is `idle` once the failed turn closed / `created` when the session was reopened / `mount` when the plugin reloaded; `meta.code` is the failure that caused the switch). Not counted in the failover KPIs |
+| `route_switch` | **Live only**, never de-duplicated: the plugin changed the session's route outside a failure. `meta.source: auto` is the lead strategy's first-step selection (including the re-selection of a running session after a config hot-reload, a plugin reinstall or a DSH restart; `meta.reason` is `<strategy>:<selection reason>`), `meta.source: tool` a `relay_route` call. An applied switch carries `from` (the previous provider) / `to` / `meta.fromModel` / `meta.fromEffort` / `meta.effort` and counts towards the `routeSwitches` KPI; a refused call carries only `provider` / `model` (the route asked for) and `meta.refused` (`locked` / `not-in-chain` / `effort` / `unregistered`) and does not count. A `relay_route` to the route the session is already on is no switch and records nothing; a call without an owning agent records nothing; nothing is recorded while the plugin is disabled, off the workspace or — with `excludeSubagents` — for a subagent; `from` is read when the row is written, so concurrent calls each record the change they really made |
 | `reviewer_pick` | One successful `relay_reviewers pick` |
 | `handoff_seen` | **Live only**: the bootstrap approval gate denied the auto-grant (`meta.gate=deny`, `meta.code`, the `meta.reasons` count). Not counted in the handoff KPIs |
 | `decision_nudge` | **Live only**: one successful turn-end decision nudge on `agent/turn-stopping` (`key: decision_nudge#<sessionId>#<turn>`, `meta.turn` holds the turn number) |
@@ -723,6 +738,9 @@ All under `$DSH_HOME/session-relay/` (directory `0700`, files `0600`):
 - **Relay due**: the number of `relay_due` events, i.e. the notices actually injected (not the number of times the
   line was crossed). Live and backfill share one identity, `relay_due#<injected message id>` (logs without an id fall
   back to `relay_due#<sessionId>#<seq>`), so a forced backfill never doubles a live record. `failover` works the same way.
+- **Route switches `routeSwitches`**: the number of applied `route_switch` events (first-step strategy selections plus `relay_route`
+  switches), counted separately from failovers (`failover`); `totals.routeSwitches` and the session row's `routeSwitches` use the same
+  definition, and refused calls do not count.
 - **Handoffs**: **from the handoff document scan alone**, placed in the range by approval time (by file modification
   time when there is no approval record). `bootstrap_*` events are not counted, which avoids double counting.
 - **By reviewer**: `picks` come from `reviewer_pick` events; `handoffs` come from the `reviewer` field of the approval

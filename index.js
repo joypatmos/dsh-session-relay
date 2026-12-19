@@ -857,12 +857,19 @@ export function mount(ctx, config, options = {}) {
    * worker and must keep the explicit provider/model the lead spawned them
    * with.
    *
-   * The attempt is recorded before the first `await`: a session whose chain
-   * has no catalog-visible candidate, whose host has no `model.select` or
-   * whose selection is refused must not re-probe and re-warn on every later
-   * step (and must not advance the round-robin cursor per step).
-   */
-  async function applyLeadStrategy(agent, cfg, sessionId) {
+  * The attempt is recorded before the first `await`: a session whose chain
+  * has no catalog-visible candidate, whose host has no `model.select` or
+  * whose selection is refused must not re-probe and re-warn on every later
+  * step (and must not advance the round-robin cursor per step).
+   *
+   * A selection that moves the session to another route is written to the
+   * ledger as `route_switch` (`meta.source: auto`): the switch a session
+   * shows at its first step must be explainable there like any other
+   * (0.7.5: a session whose route changed twice in two minutes — first the
+   * strategy, then a `relay_route` call — looked like a "sudden jump" with
+   * an empty ledger).
+  */
+  async function applyLeadStrategy(agent, cfg, sessionId, workspace) {
     if (cfg.lead.strategy === 'inherit' || leadAttempted.has(sessionId)) return
     if (isSubagentHeader(agent?.session?.header)) return
     leadAttempted.add(sessionId)
@@ -899,7 +906,12 @@ export function mount(ctx, config, options = {}) {
         leadSelectionWarned.add(sessionId)
         safeWarn(ctx, 'session-relay: lead route selection was refused', error)
       }
+      return
     }
+    recordRouteSwitch({
+      sessionId, cwd: agent?.session?.header?.cwd, workspace, source: 'auto', from: current, to: target, chain: leadChainOf(cfg),
+      reason: `${cfg.lead.strategy}:${result.reason}`,
+    })
   }
 
   ctx.on('agent/pre-step', async (payload, next) => {
@@ -928,7 +940,7 @@ export function mount(ctx, config, options = {}) {
 
       // The lead strategy runs before the threshold notice so the reported
       // route and the next model step agree.
-      await applyLeadStrategy(agent, cfg, sessionId)
+      await applyLeadStrategy(agent, cfg, sessionId, workspace)
 
       /** Messages folded into this step after the entering batch. */
       const folded = []
@@ -1403,6 +1415,42 @@ export function mount(ctx, config, options = {}) {
   }
 
   /**
+   * Ledger row of a route change the plugin made outside a failure: the
+   * first-step lead selection (`source: 'auto'`) or a `relay_route` call
+   * (`source: 'tool'`). A call the strategy turned down is written with
+   * `meta.refused` and the route asked for in `provider` / `model` — the
+   * attempt stays visible without counting as a switch. Unkeyed and live
+   * only: one row per change, never deduplicated, never backfilled.
+   */
+  function recordRouteSwitch({ sessionId, cwd, workspace, source, from = null, to = null, chain = [], reason = '', refused = '', requested = null }) {
+    try {
+      const applied = refused === '' && to !== null
+      const index = applied ? chain.findIndex(route => routeMatches(route, to)) : -1
+      const meta = { source }
+      if (refused !== '') meta.refused = refused
+      if (from !== null && typeof from.model === 'string') meta.fromModel = from.model
+      if (from !== null && typeof from.reasoningEffort === 'string') meta.fromEffort = from.reasoningEffort
+      if (applied) meta.effort = to.effort ?? to.reasoningEffort
+      if (reason !== '') meta.reason = reason
+      stats.append({
+        kind: 'route_switch',
+        origin: 'live',
+        sessionId,
+        cwd,
+        workspaceId: workspace?.workspaceId,
+        ...(applied && typeof from?.provider === 'string' ? { from: from.provider } : {}),
+        ...(applied
+          ? { to: { provider: to.provider, model: to.model, priority: index >= 0 ? priorityOf(index) : '' }, provider: to.provider, model: to.model }
+          : requested !== null ? { provider: requested.provider, model: requested.model } : {}),
+        meta,
+      })
+    } catch (error) {
+      // The selection itself already happened; only the ledger row is lost.
+      safeWarn(ctx, 'session-relay: route switch could not be recorded', error)
+    }
+  }
+
+  /**
    * The resume sweep for an agent whose inbox still holds a failover notice:
    * re-queue that same notice through `followup()`, which wakes an idle driver
    * — or, while the agent is still being created (DSH holds waking input until
@@ -1776,7 +1824,11 @@ export function mount(ctx, config, options = {}) {
         'Select the lead model route for the next model step in this session. Only the configured lead chain is accepted; call relay_lead first to see it. '
         + 'Each candidate has its own reasoning effort and that exact effort must be passed. With lead.strategy = lock only the locked candidate is accepted: '
         + 'a route failure still triggers the bounded automatic failover, but a manual switch to another candidate is refused. '
-        + 'Record the actual route and reason in the handoff/ledger; never downgrade to an unlisted model.',
+        + 'Every other strategy accepts any chain candidate at any time, so a voluntary switch moves the whole session: '
+        + 'do it only on the user\'s instruction or a workspace rule, never on your own judgement of quota. '
+        + 'Every applied switch and every refusal is written to the relay ledger as route_switch (a call without an owning agent, one that re-affirms '
+        + 'the route the session is already on, or one that finds the plugin disabled, the session off its workspaces or an excluded subagent, writes nothing); '
+        + 'still record the reason in the handoff; never downgrade to an unlisted model.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -1795,31 +1847,55 @@ export function mount(ctx, config, options = {}) {
         const input = args ?? {}
         const chain = enabledRoutes(cfg.lead)
         const allowed = selectableRoutes(cfg.lead)
+        const session = agent.session
+        const workspace = matcher.match(session?.header?.cwd)
+        // Ledger rows keep the guard's own scope: a disabled plugin, an
+        // unmatched cwd and — with `excludeSubagents` — a subagent record
+        // nothing (K3 P1-2). The selection stays the manual tool it always was.
+        const tracked = cfg.enabled && workspace.matched && Boolean(session?.id) && !(cfg.excludeSubagents && isSubagentHeader(session?.header))
+        const record = (fields) => {
+          if (tracked) {
+            // `from` is read when the row is written, never cached across the
+            // catalog check below: two calls in flight together must each
+            // record the change they really made (K3 P1-1).
+            recordRouteSwitch({ sessionId: session.id, cwd: session.header?.cwd, workspace, source: 'tool', from: currentRouteOf(agent), chain: leadChainOf(cfg), ...fields })
+          }
+        }
+        /** A turned-down call: kept in the ledger as an attempt (`meta.refused`), never counted as a switch. */
+        const refuse = (code, requested, answer) => {
+          record({ refused: code, requested })
+          return answer
+        }
         const route = allowed.find(candidate => candidate.provider === input.provider && candidate.model === input.model)
         if (!route) {
           const inChain = chain.find(candidate => candidate.provider === input.provider && candidate.model === input.model)
           if (cfg.lead.strategy === 'lock' && inChain !== undefined) {
-            return {
+            return refuse('locked', inChain, {
               ok: false,
               reason: 'lead is locked to the first enabled candidate',
               locked: { provider: allowed[0].provider, model: allowed[0].model, effort: allowed[0].effort },
-            }
+            })
           }
-          return {
+          return refuse('not-in-chain', { provider: String(input.provider ?? ''), model: String(input.model ?? '') }, {
             ok: false,
             reason: 'route not in the configured lead chain',
             allowed: allowed.map(candidate => ({ provider: candidate.provider, model: candidate.model, effort: candidate.effort })),
-          }
+          })
         }
         const effort = input.reasoningEffort ?? route.effort
         if (effort !== route.effort) {
-          return { ok: false, reason: `effort ${effort} is not the configured effort for ${route.provider}/${route.model}`, allowedEffort: route.effort }
+          return refuse('effort', { ...route, effort }, { ok: false, reason: `effort ${effort} is not the configured effort for ${route.provider}/${route.model}`, allowedEffort: route.effort })
         }
         if (!(await routeAvailable(ctx, route))) {
-          return { ok: false, reason: `provider ${route.provider} is not registered` }
+          return refuse('unregistered', route, { ok: false, reason: `provider ${route.provider} is not registered` })
         }
+        // Read after the await: a concurrent call may have moved the session
+        // while the catalog was being checked.
+        const current = currentRouteOf(agent)
         const selection = { provider: route.provider, model: route.model, reasoningEffort: route.effort }
         agent.model.select(selection)
+        // Re-affirming the route the session is already on is not a switch.
+        if (current === null || !routeMatches(route, current) || current.reasoningEffort !== route.effort) record({ to: route, from: current })
         return { ok: true, selection, appliedTo: 'next model step' }
       },
     })
@@ -1928,7 +2004,8 @@ export function mount(ctx, config, options = {}) {
       description:
         'Read the relay statistics ledger. action=summary returns the totals and the by-day / by-workspace / by-reviewer breakdown of a range '
         + '(24h | 7d | 30d | all); action=sessions lists monitored sessions; action=ledger returns the newest events (relay_due, bootstrap_grant, '
-        + 'workspace_grant, bootstrap_seen, failover, failover_scheduled, failover_resume, reviewer_pick, decision_nudge). Handoffs come from the on-disk handoff scan, never from bootstrap events.',
+        + 'workspace_grant, bootstrap_seen, failover, failover_scheduled, failover_resume, reviewer_pick, decision_nudge, route_switch). Handoffs come from the on-disk handoff scan, never from bootstrap events. '
+        + 'route_switch is a route change made outside a failure (the first-step lead selection or a relay_route call; meta.refused marks a turned-down call) — read it to explain a jump that no failover row accounts for.',
       parameters: {
         type: 'object',
         additionalProperties: false,

@@ -71,7 +71,7 @@ window.__ModuleLoader__.load({
     const STRATEGIES = ['first-available', 'priority']
     const LEAD_STRATEGIES = ['inherit', 'lock', 'availability', 'round-robin']
     const MATCH_KINDS = ['path', 'project-id']
-    const EVENT_KINDS = ['relay_due', 'bootstrap_grant', 'workspace_grant', 'bootstrap_seen', 'failover', 'failover_scheduled', 'failover_resume', 'reviewer_pick', 'handoff_seen', 'decision_nudge']
+    const EVENT_KINDS = ['relay_due', 'bootstrap_grant', 'workspace_grant', 'bootstrap_seen', 'failover', 'failover_scheduled', 'failover_resume', 'reviewer_pick', 'handoff_seen', 'decision_nudge', 'route_switch']
     const THRESHOLD_KEYS = ['softThresholdTokens', 'thresholdTokens', 'emergencyThresholdTokens']
 
     /** Bounds mirrored from the host (src/config.js `LIMITS`). */
@@ -880,6 +880,7 @@ window.__ModuleLoader__.load({
       'kind.reviewer_pick': '选定复核方',
       'kind.handoff_seen': '交接记录',
       'kind.decision_nudge': '决策催办',
+      'kind.route_switch': '路由切换',
       'event.relayDue': '压力 {pressure} ≥ 硬线 {hard}',
       'event.relayDueEmergency': '压力 {pressure} ≥ 紧急线（硬线 {hard}）',
       'event.bootstrapGrant': '已授予完全访问：{handoff} · 复核 {reviewer} · 结论 {verdict}',
@@ -888,6 +889,14 @@ window.__ModuleLoader__.load({
       'event.failover': '路由 {from} → {to}（{code}）',
       'event.failoverScheduled': '全部候选限额打满，已订时 {at} 切到 {route}（{code}）',
       'event.failoverResume': '切换后已自动继续：{route}（{trigger}）',
+      'event.routeSwitch': '路由 {from} → {to}（{source}）',
+      'event.routeSwitchRefused': '请求切到 {to} 被拒绝：{refused}',
+      'routeSource.auto': '首个 step 自动选择',
+      'routeSource.tool': 'relay_route',
+      'routeRefused.locked': 'lock 只放行锁定的候选',
+      'routeRefused.not-in-chain': '不在 Lead 链内',
+      'routeRefused.effort': 'effort 与配置不一致',
+      'routeRefused.unregistered': 'provider 未注册',
       'resumeTrigger.idle': '失败回合结束后',
       'resumeTrigger.created': '会话重新打开时',
       'resumeTrigger.mount': '插件重新加载时',
@@ -1281,6 +1290,7 @@ window.__ModuleLoader__.load({
       'kind.reviewer_pick': 'Reviewer pick',
       'kind.handoff_seen': 'Handoff',
       'kind.decision_nudge': 'Decision nudge',
+      'kind.route_switch': 'Route switch',
       'event.relayDue': 'Pressure {pressure} ≥ hard line {hard}',
       'event.relayDueEmergency': 'Pressure {pressure} ≥ emergency line (hard line {hard})',
       'event.bootstrapGrant': 'Full access granted: {handoff} · reviewer {reviewer} · verdict {verdict}',
@@ -1289,6 +1299,14 @@ window.__ModuleLoader__.load({
       'event.failover': 'Route {from} → {to} ({code})',
       'event.failoverScheduled': 'Every candidate is out of quota; scheduled to switch to {route} at {at} ({code})',
       'event.failoverResume': 'Resumed after the switch: {route} ({trigger})',
+      'event.routeSwitch': 'Route {from} → {to} ({source})',
+      'event.routeSwitchRefused': 'Switch to {to} refused: {refused}',
+      'routeSource.auto': 'first-step selection',
+      'routeSource.tool': 'relay_route',
+      'routeRefused.locked': 'lock accepts only the pinned candidate',
+      'routeRefused.not-in-chain': 'not in the lead chain',
+      'routeRefused.effort': 'effort differs from the configured one',
+      'routeRefused.unregistered': 'provider not registered',
       'resumeTrigger.idle': 'once the failed turn closed',
       'resumeTrigger.created': 'when the session was reopened',
       'resumeTrigger.mount': 'when the plugin reloaded',
@@ -2853,9 +2871,12 @@ window.__ModuleLoader__.load({
               columns.map(column => h('td', { key: column.key, className: column.num === true ? 'sr-cell-num' : undefined }, column.render ? column.render(row, index) : null)))))))
     }
 
-    const KIND_TONES = { relay_due: 'warn', bootstrap_grant: 'ok', workspace_grant: 'ok', bootstrap_seen: 'idle', failover: 'err', failover_scheduled: 'warn', failover_resume: 'ok', reviewer_pick: 'brand', handoff_seen: 'idle', decision_nudge: 'warn' }
+    const KIND_TONES = { relay_due: 'warn', bootstrap_grant: 'ok', workspace_grant: 'ok', bootstrap_seen: 'idle', failover: 'err', failover_scheduled: 'warn', failover_resume: 'ok', reviewer_pick: 'brand', handoff_seen: 'idle', decision_nudge: 'warn', route_switch: 'brand' }
     /** The `meta.trigger` values a `failover_resume` row carries, each with its own label. */
     const RESUME_TRIGGERS = ['idle', 'created', 'mount', 'timer']
+    /** The `meta.source` / `meta.refused` values a `route_switch` row carries, each with its own label. */
+    const ROUTE_SOURCES = ['auto', 'tool']
+    const ROUTE_REFUSALS = ['locked', 'not-in-chain', 'effort', 'unregistered']
 
     function kindTag(kind, t) {
       const known = EVENT_KINDS.includes(kind)
@@ -2894,6 +2915,19 @@ window.__ModuleLoader__.load({
         }
         case 'reviewer_pick':
           return t('event.reviewerPick', { route: `${event.provider ?? '?'}/${event.model ?? '?'}`, strategy: event.strategy ?? '—' })
+        case 'route_switch': {
+          const source = typeof event.meta?.source === 'string' ? event.meta.source : ''
+          const refused = typeof event.meta?.refused === 'string' ? event.meta.refused : ''
+          const route = `${event.provider ?? '?'}/${event.model ?? '?'}`
+          if (refused !== '') {
+            return t('event.routeSwitchRefused', { to: route, refused: ROUTE_REFUSALS.includes(refused) ? t(`routeRefused.${refused}`) : refused })
+          }
+          return t('event.routeSwitch', {
+            from: event.from ?? '?',
+            to: event.to?.provider ? `${event.to.provider}/${event.to.model ?? '?'}` : route,
+            source: ROUTE_SOURCES.includes(source) ? t(`routeSource.${source}`) : (source || '—'),
+          })
+        }
         case 'handoff_seen':
           return t('event.handoffSeen', { handoff: event.handoff ?? t('common.unknown') })
         case 'decision_nudge':
