@@ -366,6 +366,11 @@ bootstrap 审批门禁只在**下一会话启动（turn 1 / step 1）时**才执
 记 `failover_resume`。每个会话最多切换 `maxFailovers` 次（默认 2）。非路由类错误不切换。
 **链尾不是终点**：失败路由之后没有可用路由时，环形回到链首继续找（永不重选刚失败的那条；目录不可见的照旧跳过），台账 `failover`
 事件的 `meta.wrap` 为 `true` 表示目标在失败路由之前。`maxFailovers` 仍是总上限：两条都耗尽的路由来回切到上限即停，不会无限续跑。
+**压缩或重新挂载之后仍然认得 bootstrap 会话**（0.7.5）：DSH 压缩（compaction / checkpoint）会把被替换的范围从模型可见的 surface 上遮蔽掉，bootstrap 投递随之下 surface，
+但仍在 append-only 的会话日志里；插件重新加载 / DSH 重启后，挂载内存里的活授权记录也没了。判定「已校验的 bootstrap 会话」时，除本挂载内的活授权与当前 surface 外，
+还会读会话日志**开头 256 个事件**（`BOOTSTRAP_LOG_SCAN_EVENTS`；`readEvents` → `snapshotEvents` → `eventAt` 逐级回退）找 schedule 投递，校验与 surface 路径完全相同
+（schedule 来源、配置 marker、handoff sha 与审批记录 / 复核回执一致）。256 是按当前投递链路（投递是 turn 1 / step 1 的入批，前面只有少量前导事件）取的保守上界，
+**不是宿主保证**：记在更后面的投递日志路径不识别，活授权与 surface 路径照常。日志识别不授予任何权限，只恢复识别；`relay_status.bootstrapSession` 同理。
 
 **额度全部打满：订时等待最早恢复的账号**（0.7.3）：额度类失败（`QUOTA` / `RATE_LIMIT` / 429 / 402，或消息含 quota / 使用上限 / 余额）会把该路由记为「已关闭」
 （进程内、所有会话共享），冷却期内环形转移跳过它；失败消息里写了重置时刻的会解析出来（`retryAfter` 秒 / HTTP 日期、`2026-12-17 12:07:48` 这类墙上时钟、

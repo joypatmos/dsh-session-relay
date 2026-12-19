@@ -12,7 +12,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 
 import { defaultConfig } from '../src/config.js'
-import { BOOTSTRAP_MARKER_ALT, DEFAULT_BOOTSTRAP_MARKER, bootstrapMessageOf, buildFailoverMessage, buildQuotaResumeMessage, isBootstrapPrompt, isQuotaFailure, isRouteFailure, parseMeta, parseResetAt, scheduledPrompt, textOf } from '../src/protocol.js'
+import { BOOTSTRAP_LOG_SCAN_EVENTS, BOOTSTRAP_MARKER_ALT, DEFAULT_BOOTSTRAP_MARKER, bootstrapMessageOf, buildFailoverMessage, buildQuotaResumeMessage, isBootstrapPrompt, isQuotaFailure, isRouteFailure, logUserMessages, parseMeta, parseResetAt, scheduledPrompt, textOf } from '../src/protocol.js'
 import { extractEvents } from '../src/backfill.js'
 import { EVENT_KINDS } from '../src/stats.js'
 import {
@@ -1131,6 +1131,217 @@ test('0.7.3 online (session 283997e5): a bootstrap whose marker lost its bracket
   const pasted = setup({ surface: 'none' })
   const pastedOwn = pasted.agent({ surface: [{ type: 'user/message', seq: 1, time: T0, data: message(bootstrapTextBracketless(pasted.digest), 'user') }] })
   assert.equal(await pasted.fail(pastedOwn, { provider: 'ollama', failure: QUOTA }), DELEGATED, 'a pasted header is no scheduled delivery')
+})
+
+test('a compacted session is still a bootstrap session: the delivery left the surface but sits in the head of the log', async () => {
+  // 0.7.5 online (session c1ed473b…): DSH compacted the session at 08:20:05
+  // (`compaction/summary`, `shadowedRange {start: 12, end: 868}`), which took
+  // the seq-12 `[SCHEDULE REMINDER]` + `[DSH-RELAY-BOOTSTRAP]` delivery off
+  // the model-visible surface. `isBootstrapSession()` looked only at the
+  // in-mount grant set and the surface, so the two 429s that followed
+  // (09:13:47, 11:50:03) were delegated and the user switched by hand. The
+  // log is append-only: the delivery is still there.
+  const { fail, agent, digest, plugin } = setup({ surface: 'none' })
+  const own = agent({ id: 'session-c1ed473b', events: [{ type: 'user/message', seq: 1, time: T0, data: scheduleMessage(bootstrapText(digest)) }] })
+  assert.deepEqual(own.session.surface.nodes, [], 'the delivery is shadowed, not on the surface')
+  assert.equal(await fail(own, { provider: 'ollama', failure: QUOTA }), undefined, 'the listener owns the recovery')
+  assert.deepEqual(own.selections, [ROUTE_B])
+  assert.equal(failoverEvents(plugin).length, 1)
+})
+
+test('0.7.5 online (session c1ed473b): live grant → compaction → remount → the 429 still switches to B by itself', async () => {
+  const { made, agent, digest, root, home, plugin } = setup({ surface: 'none' })
+  const delivery = scheduleMessage(bootstrapText(digest))
+  const own = agent({
+    id: 'session-c1ed473b',
+    // Turn 1 / step 1: the scheduled delivery is the entering batch and enters
+    // the log at seq 12, as online (behind the fixed preamble; the fake leaves
+    // the preamble out, the seq is the one the real log carried).
+    surface: [{ type: 'user/message', seq: 12, time: T0, data: delivery }],
+  })
+  assert.equal(own.session.seq, 13)
+  await preStep(made, { agent: own, messages: [delivery] })
+  assert.equal(made.calls.fullAccess, 1)
+  assert.equal(plugin.stats.recent({ limit: 100, kind: 'bootstrap_grant' }).length, 1)
+  // 08:20:05 — the compaction shadows the delivery off the surface; the log keeps it.
+  own.session.surface.nodes.length = 0
+  own.session.pushEvent({ type: 'compaction/summary', time: T0, data: {} })
+  assert.equal(own.session.eventAt(12)?.type, 'user/message', 'the delivery is still in the append-only log')
+  assert.deepEqual(own.session.surface.nodes, [])
+  assert.ok((await own.session.readEvents(0, 13)).some(event => event.type === 'user/message'), 'and a read of the log head sees it, surface or not')
+  // The plugin is reloaded (or DSH restarted): the fresh mount remembers no grant.
+  const remounted = mountPlugin(made.ctx, demoConfig(root), { home, now: () => T0 })
+  // 09:13:47 — 智谱-glm-a answers 429 (and again at 11:50:03, same shape).
+  assert.equal(await requestError(made, { agent: own, provider: 'ollama', failure: { code: 'RATE_LIMIT', message: '429 已达到 5 小时的使用上限' } }), undefined, 'the listener owns the recovery')
+  assert.deepEqual(own.selections, [ROUTE_B])
+  assert.equal(remounted.stats.recent({ limit: 100, kind: 'failover' }).length, 1)
+  assert.equal(remounted.stats.session(own.session.id).failovers, 1)
+})
+
+test('a fork inherits the delivery in its prefix: the log scan starts at seq 0, like the surface path', async () => {
+  // A session forked from a bootstrap session carries the parent's log as its
+  // leading events; the scan does not skip them, so the child is recognised
+  // by the parent's delivery — which grants nothing, exactly as the surface
+  // path already does for an inherited delivery.
+  const { fail, agent, digest, plugin } = setup({ surface: 'none' })
+  const own = agent({ id: 'session-fixture-fork', events: [{ type: 'user/message', seq: 0, time: T0, data: scheduleMessage(bootstrapText(digest)) }] })
+  own.session.inheritedEventCount = 1
+  assert.equal(await fail(own, { provider: 'ollama', failure: QUOTA }), undefined, 'the listener owns the recovery')
+  assert.deepEqual(own.selections, [ROUTE_B])
+  assert.equal(failoverEvents(plugin).length, 1)
+})
+
+test('found in the log, the proof is unchanged: a forged or pasted delivery is no bootstrap; the bracket-less spelling still is', async () => {
+  const cases = {
+    forged: () => scheduleMessage(bootstrapText('0'.repeat(64))),
+    manual: run => message(bootstrapText(run.digest), 'user'),
+  }
+  for (const [label, delivery] of Object.entries(cases)) {
+    const run = setup({ surface: 'none' })
+    const own = run.agent({ events: [{ type: 'user/message', seq: 1, time: T0, data: delivery(run) }] })
+    assert.equal(await run.fail(own, { provider: 'ollama', failure: QUOTA }), DELEGATED, label)
+    assert.deepEqual(own.selections, [])
+    assert.deepEqual(failoverEvents(run.plugin), [])
+  }
+  // The bracket-less variant of the default marker counts in the log too…
+  const variant = setup({ surface: 'none' })
+  const variantOwn = variant.agent({ events: [{ type: 'user/message', seq: 1, time: T0, data: scheduleMessage(bootstrapTextBracketless(variant.digest)) }] })
+  await variant.fail(variantOwn, { provider: 'ollama', failure: QUOTA })
+  assert.deepEqual(variantOwn.selections, [ROUTE_B], 'as on the surface')
+  // …and, as on the surface, only under the default marker.
+  const custom = setup({ surface: 'none', config: { policy: { bootstrapMarker: '[MY-RELAY-START]' } } })
+  const customOwn = custom.agent({ events: [{ type: 'user/message', seq: 1, time: T0, data: scheduleMessage(bootstrapTextBracketless(custom.digest)) }] })
+  assert.equal(await custom.fail(customOwn, { provider: 'ollama', failure: QUOTA }), DELEGATED, 'a custom marker does not inherit the variant')
+  assert.deepEqual(customOwn.selections, [])
+})
+
+test('the log scan is bounded: a delivery beyond BOOTSTRAP_LOG_SCAN_EVENTS is found on the surface only', async () => {
+  const far = BOOTSTRAP_LOG_SCAN_EVENTS + 44
+  const { fail, agent, digest } = setup({ surface: 'none' })
+  const delivery = scheduleMessage(bootstrapText(digest))
+  const logged = agent({ events: [{ type: 'user/message', seq: far, time: T0, data: delivery }] })
+  assert.ok(logged.session.seq > BOOTSTRAP_LOG_SCAN_EVENTS, 'the log really is longer than the scan')
+  assert.equal(await fail(logged, { provider: 'ollama', failure: QUOTA }), DELEGATED, 'the log scan does not read that far')
+  assert.deepEqual(logged.selections, [])
+  // On the surface the same delivery is recognised as before: that read is not bounded.
+  const shown = agent({ surface: [{ type: 'user/message', seq: far, time: T0, data: delivery }] })
+  assert.equal(await fail(shown, { provider: 'ollama', failure: QUOTA }), undefined)
+  assert.deepEqual(shown.selections, [ROUTE_B])
+})
+
+test('relay_status.bootstrapSession agrees with the failover after a compaction', async () => {
+  const run = setup({ surface: 'none' })
+  const status = own => run.made.tools.get('relay_status').execute({}, { agent: own })
+  const shadowed = run.agent({ events: [{ type: 'user/message', seq: 1, time: T0, data: scheduleMessage(bootstrapText(run.digest)) }] })
+  assert.deepEqual(shadowed.session.surface.nodes, [])
+  assert.equal((await status(shadowed)).bootstrapSession, true)
+  const forged = run.agent({ events: [{ type: 'user/message', seq: 1, time: T0, data: scheduleMessage(bootstrapText('0'.repeat(64))) }] })
+  assert.equal((await status(forged)).bootstrapSession, false)
+})
+
+test('logUserMessages: the head of the log in seq order, through readEvents, snapshotEvents or eventAt; no session → []', async () => {
+  const root = tempHome('log-user-messages')
+  const first = scheduleMessage(bootstrapText('a'.repeat(64)))
+  const later = message('later', 'user')
+  const far = message('far', 'user')
+  /** A log of one delivery, an assistant event, a later user message and one beyond the scan. */
+  const build = () => makeAgent({
+    cwd: root,
+    surface: [{ type: 'user/message', seq: 0, time: T0, data: first }],
+    events: [{ type: 'assistant/message', seq: 1, time: T0, data: {} }, { type: 'user/message', seq: 2, time: T0, data: later }, { type: 'user/message', seq: BOOTSTRAP_LOG_SCAN_EVENTS + 44, time: T0, data: far }],
+  })
+  const own = build()
+  assert.deepEqual(await logUserMessages(own, 3), [first, later], 'seq order, bounded by the limit, surface or not')
+  assert.deepEqual(await logUserMessages(own), [first, later], 'the default limit is BOOTSTRAP_LOG_SCAN_EVENTS')
+
+  // A host without readEvents: the deprecated snapshotEvents, else eventAt.
+  const without = (agent, ...methods) => {
+    for (const method of methods) delete agent.session[method]
+    return agent
+  }
+  const snapshotsOnly = build()
+  const snapshot = snapshotsOnly.session.snapshotEvents.bind(snapshotsOnly.session)
+  let snapshotReads = 0
+  snapshotsOnly.session.snapshotEvents = (...args) => {
+    snapshotReads += 1
+    return snapshot(...args)
+  }
+  assert.deepEqual(await logUserMessages(without(snapshotsOnly, 'readEvents'), 3), [first, later])
+  assert.equal(snapshotReads, 1)
+  assert.deepEqual(await logUserMessages(without(build(), 'readEvents', 'snapshotEvents'), 3), [first, later], 'the eventAt walk')
+  // A throwing read falls through to the next one; a missing seq is skipped.
+  const throwing = without(build(), 'snapshotEvents')
+  throwing.session.readEvents = async () => {
+    throw new Error('log busy')
+  }
+  assert.deepEqual(await logUserMessages(throwing, 3), [first, later])
+  const hole = without(build(), 'readEvents', 'snapshotEvents')
+  hole.session.eventAt = seq => (seq === 2 ? { type: 'user/message', seq, time: T0, data: later } : undefined)
+  assert.deepEqual(await logUserMessages(hole, 3), [later])
+  // No session, or a seq that is not a number: nothing to read.
+  assert.deepEqual(await logUserMessages({}), [])
+  assert.deepEqual(await logUserMessages({ session: { seq: 'many' } }), [])
+  assert.deepEqual(await logUserMessages(undefined, 3), [])
+  // K3 R1 P2-1, fail closed on the numeric edges: a seq or a limit that is
+  // not a non-negative safe integer, or an empty range, answers [] without
+  // the host being read at all (an `Infinity` bound must never reach the
+  // `eventAt` walk).
+  const counted = agent => {
+    const counts = { readEvents: 0, snapshotEvents: 0, eventAt: 0 }
+    for (const method of Object.keys(counts)) {
+      const original = agent.session[method].bind(agent.session)
+      agent.session[method] = (...args) => {
+        counts[method] += 1
+        return original(...args)
+      }
+    }
+    return counts
+  }
+  const noHostRead = { readEvents: 0, snapshotEvents: 0, eventAt: 0 }
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -1, 0, 1.5, 2 ** 53, '12', null, undefined]) {
+    const own = build()
+    own.session.seq = bad
+    const counts = counted(own)
+    assert.deepEqual(await logUserMessages(own, 12), [], `seq ${String(bad)}`)
+    assert.deepEqual(counts, noHostRead, `seq ${String(bad)}: the host is not read`)
+  }
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -1, 2.5, '12', null]) {
+    const own = build()
+    const counts = counted(own)
+    assert.deepEqual(await logUserMessages(own, bad), [], `limit ${String(bad)}`)
+    assert.deepEqual(counts, noHostRead, `limit ${String(bad)}: the host is not read`)
+  }
+  const empty = build()
+  const emptyCounts = counted(empty)
+  assert.deepEqual(await logUserMessages(empty, 0), [], 'limit 0 reads nothing')
+  assert.deepEqual(emptyCounts, noHostRead)
+})
+
+test('the fake session keeps a surface event at its own seq: 12 is read at 12, the ranges stay half-open', async () => {
+  // K3 R1 P1-1: the fake used to key a surface event by its array index, so a
+  // `{ seq: 12 }` envelope answered at `eventAt(0)` — the opposite of DSH's
+  // `seq = log.length` contract. Pinned here so the log scan is tested on the
+  // real shape: the online delivery sits at seq 12 behind a preamble.
+  const root = tempHome('seq-model')
+  const preamble = { type: 'system/message', seq: 0, time: T0, data: { role: 'system', content: [] } }
+  const delivery = scheduleMessage(bootstrapText('a'.repeat(64)))
+  const own = makeAgent({ cwd: root, surface: [preamble, { type: 'user/message', seq: 12, time: T0, data: delivery }] })
+  assert.deepEqual(own.session.surface.nodes, [0, 12], 'the surface lists seqs, not indexes')
+  assert.equal(own.session.seq, 13, 'the log length is the highest seq + 1')
+  assert.equal(own.session.eventAt(12)?.data, delivery)
+  assert.equal(own.session.eventAt(1), undefined, 'no event was parked at the index')
+  assert.equal(own.session.eventAt(0), preamble, 'eventAt(0) is the preamble, not the delivery')
+  const seqs = events => events.map(event => event.seq)
+  assert.deepEqual(seqs(await own.session.readEvents(0, 13)), [0, 12], 'readEvents(0, 13) includes 12: to is exclusive')
+  assert.deepEqual(seqs(await own.session.readEvents(0, 12)), [0], 'readEvents(0, 12) excludes 12')
+  assert.deepEqual(seqs(own.session.snapshotEvents(0, 13)), [0, 12], 'snapshotEvents has the same half-open shape')
+  assert.deepEqual(seqs(own.session.snapshotEvents(0, 12)), [0])
+  // An event without a seq takes the next free one — 13 here, after the delivery.
+  assert.equal(own.session.pushEvent({ type: 'compaction/summary', time: T0, data: {} }), 13)
+  // The scan sees the delivery through the same semantics, shadowed or not.
+  own.session.surface.nodes.length = 0
+  assert.deepEqual(await logUserMessages(own, 13), [delivery])
+  assert.deepEqual(await logUserMessages(own, 12), [], 'a bound of 12 stops short of the delivery')
 })
 
 test('isBootstrapPrompt: the default marker and its bracket-less spelling; batch framing picks either', () => {

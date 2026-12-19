@@ -284,6 +284,87 @@ export function surfaceMessages(agent) {
 }
 
 /**
+ * How many events at the *start* of the session log the bootstrap scan
+ * reads. With the delivery path the relay tooling uses today — the
+ * scheduled delivery is the entering batch of turn 1 / step 1, behind only
+ * a few preamble events; the online sample sat at seq 12 — 256 is a
+ * conservative upper bound. It is not a guarantee of the host protocol: a
+ * delivery logged beyond it is not found on the log path (the live grant
+ * and the surface path recognise it as before).
+ */
+export const BOOTSTRAP_LOG_SCAN_EVENTS = 256
+
+/**
+ * The `data` of every `user/message` in the first `min(session.seq, limit)`
+ * events of the session log, in seq order — whether or not the message is
+ * still on the model-visible surface.
+ *
+ * DSH's surface deliberately shadows the ranges a compaction replaces, so a
+ * bootstrap delivery that was compacted away is gone from
+ * `surfaceMessages()` while it stays in the append-only log (0.7.5 online:
+ * session c1ed473b was compacted at 08:20 with `shadowedRange 12–868`, the
+ * seq-12 delivery left the surface, and the two 429s that followed found no
+ * bootstrap session). This reads the head of the log instead, so a bootstrap
+ * session stays recognisable after a compaction or a remount. The surface
+ * readers (`readSurface`, `surfaceMessages`, `alreadyInjected`,
+ * `hasDecisionMessage`) keep reading the surface on purpose: they ask what
+ * the model sees now.
+ *
+ * The scan starts at seq 0, so it includes the leading events a forked
+ * session inherits from its parent — the inheritance the surface path has
+ * too: a child forked from a bootstrap session is recognised by the parent's
+ * delivery, and that grants nothing. When the inherited prefix alone is
+ * longer than `limit`, a delivery of the child's own beyond it is not seen
+ * on the log path.
+ *
+ * Fail closed on the numeric edges: `session.seq` and `limit` must both be
+ * non-negative safe integers, and an empty range (`min` of them `<= 0`)
+ * reads nothing — in each case `[]` without the host being read at all (an
+ * `Infinity` bound must never reach an `eventAt` walk).
+ *
+ * Reads through `session.readEvents(0, end)` when the host has it (the
+ * recommended API), else the deprecated `snapshotEvents(0, end)`, else
+ * `eventAt(seq)` from 0 to `end` (a missing seq is skipped); a step that
+ * throws or answers no array falls through to the next. No session answers
+ * `[]` as well.
+ */
+export async function logUserMessages(agent, limit = BOOTSTRAP_LOG_SCAN_EVENTS) {
+  const session = agent?.session
+  if (!session || !Number.isSafeInteger(session.seq) || session.seq < 0) return []
+  if (!Number.isSafeInteger(limit) || limit < 0) return []
+  const end = Math.min(session.seq, limit)
+  if (end <= 0) return []
+  let events
+  if (typeof session.readEvents === 'function') {
+    try {
+      events = await session.readEvents(0, end)
+    } catch { /* fall through */ }
+  }
+  if (!Array.isArray(events) && typeof session.snapshotEvents === 'function') {
+    try {
+      events = session.snapshotEvents(0, end)
+    } catch { /* fall through */ }
+  }
+  if (!Array.isArray(events)) {
+    if (typeof session.eventAt !== 'function') return []
+    events = []
+    for (let seq = 0; seq < end; seq += 1) {
+      let event
+      try {
+        event = session.eventAt(seq)
+      } catch {
+        continue
+      }
+      if (event) events.push(event)
+    }
+  }
+  return events
+    .filter(event => event?.type === 'user/message' && event.data !== undefined && event.data !== null)
+    .sort((a, b) => (Number(a?.seq) || 0) - (Number(b?.seq) || 0))
+    .map(event => event.data)
+}
+
+/**
  * 接力到期通知（`relay_due`）是否已经落在会话表面上。
  *
  * 与 `backfill.js` 同源，同时校验 `source.kind === RELAY_SOURCE` 与

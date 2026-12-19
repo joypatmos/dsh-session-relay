@@ -497,28 +497,40 @@ export function fakeInbox({ nextTurn = [], nextStep = [] } = {}) {
 }
 
 /**
- * Fake agent bound to one session. `surface` holds session-log events; `events` appends extra events (e.g. tool/call, turn/start).
- * `idle` is the promise `whenIdle()` answers (a host that exposes it); `inbox`
- * is a fake `Inbox` (see `fakeInbox`), omitted unless given.
+ * Fake agent bound to one session. `surface` holds session-log events; `events` appends extra events (e.g. tool/call, turn/start)
+ * that are in the log but not on the surface — the shape of a range a compaction shadowed.
+ * Like DSH's log, an event sits at its own `seq` when it carries a non-negative integer one (a surface event with `seq: 12` is read
+ * back by `eventAt(12)`, never by `eventAt(0)`); without one it takes the next free seq. `seq` overrides the log length.
+ * The fake session reads its log like DSH `Session`: `readEvents(from, to)` (async) and `snapshotEvents(from, to)` answer every
+ * logged event of the half-open seq range `[from, to)`, on the surface or not; `surface.nodes` lists the seqs `surface` put there.
+ * `idle` is the promise `whenIdle()` answers (a host that exposes it); `inbox` is a fake `Inbox` (see `fakeInbox`), omitted unless given.
  */
 export function makeAgent({ cwd, surface = [], events: extraEvents, seq, steer, selected, header = {}, id = 'session-fixture-1', createdAt, idle, inbox } = {}) {
   const eventMap = new Map()
   const surfaceNodes = []
-  surface.forEach((event, index) => {
-    eventMap.set(index, event)
-    surfaceNodes.push(index)
+  let nextSeq = 0
+  /** Where an event sits in the log: its own seq when valid, else the next free one. */
+  const seqOf = event => (typeof event?.seq === 'number' && Number.isInteger(event.seq) && event.seq >= 0 ? event.seq : nextSeq)
+  const log = (event) => {
+    const eventSeq = seqOf(event)
+    eventMap.set(eventSeq, event)
+    nextSeq = Math.max(nextSeq, eventSeq + 1)
+    return eventSeq
+  }
+  surface.forEach((event) => {
+    surfaceNodes.push(log(event))
   })
-  let nextSeq = surface.length
   if (Array.isArray(extraEvents)) {
-    extraEvents.forEach((event) => {
-      const eventSeq = typeof event?.seq === 'number' && Number.isInteger(event.seq) ? event.seq : nextSeq
-      eventMap.set(eventSeq, event)
-      if (eventSeq >= nextSeq) nextSeq = eventSeq + 1
-    })
+    extraEvents.forEach(event => log(event))
   }
   const selections = selected ? [...selected] : []
   const followups = []
   const steers = []
+  /** Every logged event with `seq` in `[from, to)`, oldest first — on the surface or not. */
+  const logEventsIn = (from, to) => [...eventMap.entries()]
+    .filter(([seq]) => seq >= from && seq < to)
+    .sort((a, b) => a[0] - b[0])
+    .map(([, event]) => event)
   const session = {
     id,
     seq: seq ?? nextSeq,
@@ -526,6 +538,14 @@ export function makeAgent({ cwd, surface = [], events: extraEvents, seq, steer, 
     surface: { nodes: surfaceNodes },
     eventAt(index) {
       return eventMap.get(index)
+    },
+    /** The host's recommended async read of a half-open seq range (DSH `Session.readEvents`). */
+    async readEvents(from = 0, to = session.seq) {
+      return logEventsIn(from, to)
+    },
+    /** Its deprecated synchronous twin (DSH `Session.snapshotEvents`). */
+    snapshotEvents(from = 0, to = session.seq) {
+      return logEventsIn(from, to)
     },
     pushEvent(event) {
       const eventSeq = typeof event?.seq === 'number' && Number.isInteger(event.seq) ? event.seq : session.seq

@@ -428,6 +428,14 @@ route failure switches nothing. **The end of the chain is not a dead end**: when
 the walk wraps to the front of the chain (never re-selecting the route that just failed; routes missing from the catalog are
 skipped as before) and the ledger's `failover` event carries `meta.wrap: true` when the target lies before the failed route.
 `maxFailovers` remains the total cap: two exhausted routes ping-pong at most until the cap, so nothing loops forever.
+**A bootstrap session stays recognisable after a compaction or a remount** (0.7.5): DSH's compaction (compaction / checkpoint) shadows the replaced
+range off the model-visible surface, so the bootstrap delivery leaves the surface while it stays in the append-only session log — and after a plugin reload or a DSH
+restart the mount's in-memory grant is gone too. To decide "verified bootstrap session" the plugin therefore reads, besides its own live grant and the current surface,
+the **first 256 events** of the session log (`BOOTSTRAP_LOG_SCAN_EVENTS`; `readEvents`, falling back to `snapshotEvents` and `eventAt`) for the scheduled delivery,
+held to exactly the same proof as the surface path (a scheduled source, the configured marker, a handoff sha that matches the approval record and the reviewer receipt).
+The bound of 256 is a conservative upper bound taken from the delivery path in use today (the delivery is the entering batch of turn 1 / step 1, behind only a few
+preamble events) — **not a host guarantee**: a delivery logged beyond it is not found on the log path, while the live grant and the surface path recognise it as before.
+Recognising it from the log grants nothing — it only restores the recognition; `relay_status.bootstrapSession` recovers the same way.
 
 **Every candidate out of quota: wait for the earliest reopen** (0.7.3): a quota-class failure (`QUOTA` / `RATE_LIMIT` / 429 / 402, or a message
 mentioning quota / 使用上限 / balance) marks the route *closed* in-process (shared by every session, since an account's quota is shared), and the

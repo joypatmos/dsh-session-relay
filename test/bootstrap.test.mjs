@@ -485,6 +485,22 @@ test('a verified bootstrap is recognised without a live grant; an unverified one
   assert.equal(grants(run.plugin).length, 0)
 })
 
+test('a delivery the compaction shadowed off the surface is recognised from the log alone — and grants nothing', async () => {
+  const run = setup()
+  // 0.7.5 online (session c1ed473b…): the delivery sat at seq 12, DSH's compaction
+  // took it off the surface, the append-only log kept it. Only the log tells now.
+  const shadowed = run.agent({ id: 'session-fixture-shadowed', events: [{ type: 'user/message', seq: 1, time: 1, data: run.delivery() }] })
+  assert.deepEqual(shadowed.session.surface.nodes, [], 'nothing on the surface')
+  const status = await run.made.tools.get('relay_status').execute({}, { agent: shadowed })
+  assert.equal(status.bootstrapSession, true, 'recognised from the head of the log')
+  assert.equal(status.permissionPreset, 'workspace-write', 'recognising it grants nothing: only turn 1 / step 1 does')
+  assert.equal(run.made.calls.fullAccess, 0)
+  assert.equal(grants(run.plugin).length, 0)
+  // The proof is still the gate's: a forged sha in the log is no bootstrap.
+  const forged = run.agent({ events: [{ type: 'user/message', seq: 1, time: 1, data: scheduleMessage(bootstrapText('f'.repeat(64))) }] })
+  assert.equal((await run.made.tools.get('relay_status').execute({}, { agent: forged })).bootstrapSession, false)
+})
+
 test('a gate denial does not suppress relay_due and does not arm the failover', async () => {
   const run = setup({ bound: false, ctxOptions: { pressure: 460_000 } })
   const own = run.agent({ id: 'session-fixture-denied-relay' })

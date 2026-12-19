@@ -50,9 +50,10 @@ import { checkApproval, evaluateBootstrap } from './src/handoff-gate.js'
 import { SCAN_CACHE_MS, handoffRoots, scanHandoffs } from './src/handoffs.js'
 import { HttpError, PREFIX, createRouter, sanitizeMessage } from './src/http.js'
 import {
-  alreadyInjected, bootstrapMessageOf, buildDecisionNudgeMessage, buildDecisionRuleMessage,
-  buildFailoverMessage, buildHandoffGateMessage, buildQuotaResumeMessage, buildRelayDueMessage, hasDecisionMessage, isBootstrapPrompt, isQuotaFailure,
-  isRouteFailure, parseMeta, parseResetAt, pendingFailover, surfaceMessages, scheduledPrompt, textOf,
+  BOOTSTRAP_LOG_SCAN_EVENTS, DEFAULT_BOOTSTRAP_MARKER, alreadyInjected, bootstrapMessageOf, buildDecisionNudgeMessage,
+  buildDecisionRuleMessage, buildFailoverMessage, buildHandoffGateMessage, buildQuotaResumeMessage, buildRelayDueMessage,
+  hasDecisionMessage, isBootstrapPrompt, isQuotaFailure, isRouteFailure, logUserMessages, parseMeta, parseResetAt,
+  pendingFailover, surfaceMessages, scheduledPrompt, textOf,
 } from './src/protocol.js'
 import { RouteDirectory, enabledRoutes, normalizeRoutes, priorityOf, routeMatches, selectableRoutes } from './src/lead.js'
 import { ReviewerDirectory } from './src/reviewers.js'
@@ -1161,7 +1162,11 @@ export function mount(ctx, config, options = {}) {
       const workspace = matcher.match(header?.cwd)
       if (!workspace.matched) return next()
       const sessionId = agent.session.id
-      if (!isBootstrapSession({ ctx, agent, workspace, cfg }) || !isRouteFailure(failure)) return next()
+      // The route failure is checked first: it is free, and a non-route
+      // failure must not read the session log for a bootstrap delivery.
+      if (!isRouteFailure(failure)) return next()
+      const bootstrap = await isBootstrapSession({ ctx, agent, workspace, cfg })
+      if (!bootstrap) return next()
       const chain = leadChainOf(cfg)
       // A provider may carry several models: locate the exact route that
       // failed instead of the first candidate of that provider. `current()`
@@ -1255,16 +1260,45 @@ export function mount(ctx, config, options = {}) {
     }
   })
 
-  function isBootstrapSession({ agent, workspace, cfg }) {
+  /**
+   * Whether `agent` is a verified bootstrap session, for the failover and for
+   * `relay_status.bootstrapSession`.
+   *
+   * Three places tell, fastest first: the mount's own live grant
+   * (`verifiedBootstrapSessions`, the short-circuit), the scheduled delivery
+   * on the model-visible surface, and — when the surface carries none — the
+   * head of the session log. The delivery leaves the surface when DSH
+   * compacts the session (the surface deliberately shadows the replaced
+   * range; 0.7.5 online: session c1ed473b, `shadowedRange 12–868`), while it
+   * stays in the append-only log; and after a remount or a restart the
+   * in-mount memory of the grant is gone too. Wherever the prompt is read
+   * from, the proof is the same: a scheduled delivery, the configured
+   * marker, and a handoff sha that matches the approval record and the
+   * reviewer receipt (`verifyBootstrap`). The log read is bounded to
+   * `BOOTSTRAP_LOG_SCAN_EVENTS` events and starts at seq 0: with today's
+   * delivery path a bootstrap delivery sits at the start of the log (one
+   * logged beyond the bound is not seen on this path), and a fork's
+   * inherited prefix is included — the inheritance the surface path has
+   * too, so a child of a bootstrap session is recognised by the parent's
+   * delivery, which grants nothing.
+   */
+  async function isBootstrapSession({ agent, workspace, cfg }) {
     if (verifiedBootstrapSessions.has(agent?.session?.id)) return true
     const cwd = agent?.session?.header?.cwd
-    return surfaceMessages(agent).some(message => {
+    const onSurface = surfaceMessages(agent).some(message => {
       if (message?.source?.kind !== 'schedule') return false
       const prompt = scheduledPrompt(textOf(message), cfg.policy.bootstrapMarker)
       if (!isBootstrapPrompt(prompt, cfg.policy.bootstrapMarker)) return false
       // A surface marker alone is not proof: re-check the handoff/approval sha.
       return verifyBootstrap({ root: workspace.root, cwd, prompt, approvalSuffix: cfg.policy.approvalSuffix }) !== null
     })
+    if (onSurface) return true
+    // Not on the surface: compacted away, or a fresh mount — the log's head
+    // may still carry the delivery. Same marker, same proof.
+    const marker = cfg.policy?.bootstrapMarker ?? DEFAULT_BOOTSTRAP_MARKER
+    const logged = bootstrapMessageOf(await logUserMessages(agent, BOOTSTRAP_LOG_SCAN_EVENTS), marker)
+    if (logged === undefined) return false
+    return verifyBootstrap({ root: workspace.root, cwd, prompt: logged.prompt, approvalSuffix: cfg.policy.approvalSuffix }) !== null
   }
 
   // --- failover continuation ---------------------------------------------
@@ -1776,6 +1810,7 @@ export function mount(ctx, config, options = {}) {
         } catch {
           reviewers = { ok: false, candidates: reviewerDirectory.describe(cfg.reviewers, null) }
         }
+        const bootstrapSession = verifiedBootstrapSessions.has(session?.id) || (workspace.matched && await isBootstrapSession({ agent, workspace, cfg }))
         return {
           ok: true,
           policy: cfg.policy.policyPath,
@@ -1790,7 +1825,7 @@ export function mount(ctx, config, options = {}) {
           ratio: pressure !== null && window ? Number((pressure / window).toFixed(3)) : null,
           state,
           relayInjected: alreadyInjected(agent),
-          bootstrapSession: verifiedBootstrapSessions.has(session?.id) || (workspace.matched && isBootstrapSession({ agent, workspace, cfg })),
+          bootstrapSession,
           permissionPreset: preset,
           currentRoute,
           currentRouteAllowed: matchedRoute !== undefined && currentRoute.reasoningEffort === matchedRoute.effort,
