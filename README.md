@@ -162,7 +162,7 @@ project:
 | 策略 | 行为 |
 | --- | --- |
 | `inherit`（默认） | 插件不选，会话保持启动时的模型；升级前后行为一致 |
-| `lock` | 首个 step 固定到第一个启用候选；`relay_route` 拒绝切到其他候选，故障转移仍走整条链 |
+| `lock` | 首个 step 固定到第一个启用且未已知关闭的候选（全部关闭则不选）；`relay_route` 只放行第一个启用候选、拒绝其他，故障转移仍走整条链 |
 | `availability` | 按顺序取第一个模型目录可见、且声明了该思考档的候选；找不到则保持原模型并只告警一次 |
 | `round-robin` | 进程内游标按会话轮转起点，再向后取第一个目录可见候选；进程重启后归零 |
 
@@ -173,8 +173,12 @@ project:
 - **`relay_route` 与策略**：`lock` 只放行第一条启用候选；`inherit` / `availability` / `round-robin` 下链内任意候选随时可切——包括 lead 模型**自己**依据工作区的账号规则
   （例如「可用账号取实际重置最早者」的额度探针）发起的切换。工具描述要求这类自愿切换只在用户指令或工作区规则下调用；每次实际切换、每次被拒绝的调用都记一条
   `route_switch`（无 owning agent 的调用、重申当前路由、插件禁用 / 未命中工作区 / 被排除的子代理不记；见[事件类型](#事件类型)），路由失败触发的自动切换仍只记 `failover`。
-- **重新挂载会重新选择**：配置热重载、插件重装或 DSH 重启后，「每会话一次」的标记清空，已在运行的会话下一步会再按策略选一次——停在非首选候选上的会话
-  会被移回策略选中的路由，同样记 `route_switch`（`meta.source: auto`）。
+- **重新挂载不搬动运行中的会话**（0.7.5）：配置热重载、插件重装或 DSH 重启后，「每会话一次」的标记清空，已在运行的会话（走过首个 step 的）下一步**保留当前路由**——
+  首个 step 选的、故障转移切到的、用户手工选的都算——除非该路由已不在链内（被删 / 禁用）或本挂载内已知额度关闭；只有那时才按策略移动，记 `route_switch`
+  （`meta.source: auto`，`meta.trigger` 为 `route-off-chain` / `route-closed` / `route-unknown`，`meta.skipped` 列出跳过的关闭路由）。`lock` 同理：故障转移到 B 的会话
+  重挂载后留在 B（`lock` 仍只钉首个 step）。要让会话回链首，用 `relay_route` 或手工切换。
+- **选择跳过已知关闭的路由**：首个 step 与上述移动都跳过本挂载内已知额度关闭的候选（`lock` 也跳过；全部关闭则不选、告警一次），台账 `meta.skipped` 与
+  `relay_lead.skipped` 列出被跳过的路由。
 - 选择 `availability` 或 `round-robin` 时，单选项下方多出一个勾选框**「额度耗尽自动切换」**（默认勾选）。它和「高级」里的
   「路由失败时自动切换」是同一个开关（`autoFailover`，两处联动）：勾选后，bootstrap 会话的路由遇到额度 / 限流 / 鉴权 / 传输 / 5xx
   失败时按候选顺序切到下一个可用路由（链尾环形回到链首）并自动继续（见[路由故障转移](#路由故障转移agentrequest-error)）；取消勾选则任何策略下都不切换。
@@ -394,7 +398,7 @@ bootstrap 审批门禁只在**下一会话启动（turn 1 / step 1）时**才执
 或被停止，通知会再次停在收件箱，直到下一次输入才被领取。扫描的「先移除再排队」是两次独立的收件箱写入，中间崩溃会丢通知。
 
 **与 `route_switch` 的区分**：本节说的都是路由**失败**触发的自动切换（`failover` / `failover_scheduled` / `failover_resume`）。
-Lead 策略在首个 step 的选择（含重新挂载后的重选）与 `relay_route` 调用造成的切换不属于本节，记 `route_switch`——
+Lead 策略的选择（首个 step，或运行中会话的路由已不在链内 / 已知关闭时的移动）与 `relay_route` 调用造成的切换不属于本节，记 `route_switch`——
 排查「账号自己跳了」时，先在台账里看这两类行各说了什么。
 
 Lead 链来自「设置 → Lead 指挥链」（默认即下表三组，顺序可改）。同一 provider 配置多个模型时，按 `current()`
@@ -653,7 +657,7 @@ curl -s -X POST -H 'content-type: application/json' -H "Origin: <gui-url>" \
 | `bootstrap_seen` | **仅回填**：日志里出现了 bootstrap 提示词。日志无法证明提权发生过，所以只记「看到」 |
 | `failover` | 一次路由切换（`meta.resume`：`deferred` 等待失败回合关闭后续跑 / `immediate` 宿主无 `whenIdle()`，立即排队） |
 | `failover_resume` | **仅实时**：切换后自动继续——通知已交给 `followup()` 一次即记一条（不代表已被领取；key `failover_resume#<通知 id>`；`provider` / `model` 为续跑所用路由：切换目标，或扫描时 `agent.model.current()` 的 pending 选择，取不到才回退通知的 `relay-meta`；`meta.trigger` 为 `idle` 失败回合结束后 / `created` 会话重新打开时 / `mount` 插件重新加载时；`meta.code` 为触发切换的失败码）。不计入「故障转移」次数 |
-| `route_switch` | **仅实时**、不去重：插件在路由失败之外改动了会话路由。`meta.source: auto` 为 Lead 策略在首个 step 的选择（含配置热重载 / 插件重装 / DSH 重启后对已运行会话的重选，`meta.reason` 为 `<策略>:<选择原因>`），`meta.source: tool` 为 `relay_route` 调用。成功的切换带 `from`（原路由 provider）/ `to` / `meta.fromModel` / `meta.fromEffort` / `meta.effort`，计入「路由切换」次数 `routeSwitches`；被拒绝的调用只带 `provider` / `model`（所请求的路由）与 `meta.refused`（`locked` / `not-in-chain` / `effort` / `unregistered`），不计入次数。会话原本就在目标路由上的 `relay_route` 不算切换、不记；无 owning agent 的调用不记；插件禁用、未命中工作区或（`excludeSubagents` 开启时）子代理会话不记；`from` 在写行时读取，并发调用各记各自真正做出的变动 |
+| `route_switch` | **仅实时**、不去重：插件在路由失败之外改动了会话路由。`meta.source: auto` 为 Lead 策略的选择（`meta.trigger`：`first-step` 首个 step；`route-off-chain` / `route-closed` / `route-unknown` 为运行中会话的路由已不在链内 / 已知关闭 / 不可知时的移动；0.7.5 之前的行没有 `trigger`，按首个 step 读；`meta.reason` 为 `<策略>:<选择原因>`；跳过了已知关闭的路由时 `meta.skipped` 以逗号列出），`meta.source: tool` 为 `relay_route` 调用。成功的切换带 `from`（原路由 provider）/ `to` / `meta.fromModel` / `meta.fromEffort` / `meta.effort`，计入「路由切换」次数 `routeSwitches`；被拒绝的调用只带 `provider` / `model`（所请求的路由）与 `meta.refused`（`locked` / `not-in-chain` / `effort` / `unregistered`），不计入次数。会话原本就在目标路由上的 `relay_route` 不算切换、不记；无 owning agent 的调用不记；插件禁用、未命中工作区或（`excludeSubagents` 开启时）子代理会话不记；`from` 在写行时读取，并发调用各记各自真正做出的变动 |
 | `reviewer_pick` | `relay_reviewers pick` 成功一次 |
 | `handoff_seen` | **仅实时**：bootstrap 审批门禁拒绝自动提权（`meta.gate=deny`、`meta.code`、`meta.reasons` 计数）。不参与交接 KPI |
 | `decision_nudge` | **仅实时**：`agent/turn-stopping` 回合末催办成功一次（key `decision_nudge#<sessionId>#<turn>`，`meta.turn` 为回合号） |

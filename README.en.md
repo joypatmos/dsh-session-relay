@@ -183,7 +183,7 @@ order, and each candidate carries its own reasoning effort:
 | Strategy | Behaviour |
 | --- | --- |
 | `inherit` (default) | The plugin selects nothing; the session keeps its startup model (same behaviour as before) |
-| `lock` | The first step is pinned to the first enabled candidate; `relay_route` refuses the others, while failover still walks the whole chain |
+| `lock` | The first step is pinned to the first enabled candidate that is not known closed (none left: no selection); `relay_route` admits the first enabled candidate only and refuses the others, while failover still walks the whole chain |
 | `availability` | Takes the first candidate the provider catalog lists whose declared efforts include the configured tier; otherwise keeps the current model and warns once |
 | `round-robin` | An in-process cursor rotates the starting candidate across sessions, then walks forward to the first catalog-visible one; it resets when the process restarts |
 
@@ -198,9 +198,14 @@ order, and each candidate carries its own reasoning effort:
   on the user's instruction or a workspace rule; every applied switch and every refused call is one `route_switch` row (a call without an owning agent, a re-affirmation of the current route, a disabled plugin,
   an off-workspace cwd or an excluded subagent record nothing; see
   [Event kinds](#event-kinds)), while a failure-driven switch stays a `failover` row.
-- **A remount selects again**: after a config hot-reload, a plugin reinstall or a DSH restart the "once per session" mark is gone and the next
-  step of a running session selects once more by strategy — a session parked on another candidate is moved back to the strategy's pick,
-  recorded the same way (`route_switch`, `meta.source: auto`).
+- **A remount does not move a running session** (0.7.5): after a config hot-reload, a plugin reinstall or a DSH restart the "once per session" mark
+  is gone, and the next step of a running session (one past its first step) **keeps its current route** — the one the first step chose, a failover
+  moved it to, or the user picked by hand — unless that route is no longer in the chain (removed or disabled) or is known closed in this mount.
+  Only then is it moved, by strategy, recorded as `route_switch` (`meta.source: auto`; `meta.trigger` is `route-off-chain` / `route-closed` /
+  `route-unknown`, and `meta.skipped` lists the closed routes left out). `lock` follows the same rule — a session a failover moved to B stays
+  on B after a remount (`lock` still pins the first step only). To bring a session back to the head of the chain, use `relay_route` or switch by hand.
+- **Routes known closed are skipped**: the first step and the moves above leave out candidates known closed in this mount (`lock` included; when
+  every candidate is closed nothing is selected and a warning is logged once); the ledger's `meta.skipped` and `relay_lead.skipped` list them.
 - With `availability` or `round-robin` selected, a checkbox **"Switch on quota exhaustion"** appears under the
   radio group (checked by default). It is the same switch as "Fail over on route errors" under Advanced (`autoFailover`;
   the two stay in sync): with it on, a bootstrap session whose route fails on quota, rate limit, auth, transport or 5xx
@@ -468,8 +473,8 @@ prompt): if that turn ends on a non-route error or is stopped, the notice stays 
 remove-then-re-queue is two separate inbox writes; a crash between them loses the notice.
 
 **Not to be confused with `route_switch`**: everything in this section is a switch a route **failure** triggered (`failover` /
-`failover_scheduled` / `failover_resume`). A switch made by the lead strategy's first-step selection (including the re-selection after a
-remount) or by a `relay_route` call is not covered here and is recorded as `route_switch` — when a session "changed accounts by itself",
+`failover_scheduled` / `failover_resume`). A switch made by the lead strategy (the first-step selection, or the move of a running session whose route left the chain or is known closed)
+or by a `relay_route` call is not covered here and is recorded as `route_switch` — when a session "changed accounts by itself",
 read what those two kinds of rows say first.
 
 The chain comes from Settings → Lead command chain (the defaults are exactly the three routes below; the order is
@@ -731,7 +736,7 @@ All under `$DSH_HOME/session-relay/` (directory `0700`, files `0600`):
 | `bootstrap_seen` | **Backfill only**: the log contains a bootstrap prompt. A log cannot prove that a grant happened, so this only says "seen" |
 | `failover` | One route switch (`meta.resume`: `deferred`, the continuation waits for the failed turn to close / `immediate`, no `whenIdle()` on the host, queued at once) |
 | `failover_resume` | **Live only**: the continuation after a switch — recorded once when the notice is handed to `followup()`, not when it is claimed (key `failover_resume#<notice id>`; `provider` / `model` is the route the session continues on: the failover's target, or for the sweep the pending selection `agent.model.current()` answers, falling back to the notice's `relay-meta` only when unreadable; `meta.trigger` is `idle` once the failed turn closed / `created` when the session was reopened / `mount` when the plugin reloaded; `meta.code` is the failure that caused the switch). Not counted in the failover KPIs |
-| `route_switch` | **Live only**, never de-duplicated: the plugin changed the session's route outside a failure. `meta.source: auto` is the lead strategy's first-step selection (including the re-selection of a running session after a config hot-reload, a plugin reinstall or a DSH restart; `meta.reason` is `<strategy>:<selection reason>`), `meta.source: tool` a `relay_route` call. An applied switch carries `from` (the previous provider) / `to` / `meta.fromModel` / `meta.fromEffort` / `meta.effort` and counts towards the `routeSwitches` KPI; a refused call carries only `provider` / `model` (the route asked for) and `meta.refused` (`locked` / `not-in-chain` / `effort` / `unregistered`) and does not count. A `relay_route` to the route the session is already on is no switch and records nothing; a call without an owning agent records nothing; nothing is recorded while the plugin is disabled, off the workspace or — with `excludeSubagents` — for a subagent; `from` is read when the row is written, so concurrent calls each record the change they really made |
+| `route_switch` | **Live only**, never de-duplicated: the plugin changed the session's route outside a failure. `meta.source: auto` is the lead strategy's selection (`meta.trigger`: `first-step`; `route-off-chain` / `route-closed` / `route-unknown` for the move of a running session whose route left the chain / is known closed / cannot be read; rows written before 0.7.5 carry no `trigger` and read as first-step; `meta.reason` is `<strategy>:<selection reason>`; `meta.skipped` comma-lists the known-closed routes left out), `meta.source: tool` a `relay_route` call. An applied switch carries `from` (the previous provider) / `to` / `meta.fromModel` / `meta.fromEffort` / `meta.effort` and counts towards the `routeSwitches` KPI; a refused call carries only `provider` / `model` (the route asked for) and `meta.refused` (`locked` / `not-in-chain` / `effort` / `unregistered`) and does not count. A `relay_route` to the route the session is already on is no switch and records nothing; a call without an owning agent records nothing; nothing is recorded while the plugin is disabled, off the workspace or — with `excludeSubagents` — for a subagent; `from` is read when the row is written, so concurrent calls each record the change they really made |
 | `reviewer_pick` | One successful `relay_reviewers pick` |
 | `handoff_seen` | **Live only**: the bootstrap approval gate denied the auto-grant (`meta.gate=deny`, `meta.code`, the `meta.reasons` count). Not counted in the handoff KPIs |
 | `decision_nudge` | **Live only**: one successful turn-end decision nudge on `agent/turn-stopping` (`key: decision_nudge#<sessionId>#<turn>`, `meta.turn` holds the turn number) |

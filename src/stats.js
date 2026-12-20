@@ -70,6 +70,33 @@ export const RANGES = Object.freeze(['24h', '7d', '30d', 'all'])
 const SECRET_FIELD = /(api[-_]?key|^access[-_]?token|^token$|^tokens$|secret|pass(word|wd|phrase)?|authorization|credential|cookie|bearer)/i
 const META_VALUE_LIMIT = 200
 
+/**
+ * A list of short names for a scalar-only meta field, packed within
+ * `META_VALUE_LIMIT`: as many whole `provider/model` entries as fit, then
+ * `…(+N)` for the ones that did not. Never a half route — the panel reads the
+ * field with `split(',')` and could not tell a cut name from a whole one.
+ */
+export function packMetaList(names, limit = META_VALUE_LIMIT) {
+  const kept = []
+  let length = 0
+  for (const name of names) {
+    const cost = name.length + (kept.length === 0 ? 0 : 1)
+    if (length + cost > limit) break
+    kept.push(name)
+    length += cost
+  }
+  const suffixFor = rest => `…(+${rest})`
+  if (names.length === kept.length) return kept.join(',')
+  /** `kept` plus the suffix, with the comma between them when something is kept. */
+  const withSuffix = () => (kept.length === 0 ? suffixFor(names.length) : `${kept.join(',')},${suffixFor(names.length - kept.length)}`)
+  let packed = withSuffix()
+  while (kept.length > 0 && packed.length > limit) {
+    kept.pop()
+    packed = withSuffix()
+  }
+  return packed
+}
+
 export function dayKey(ms) {
   const date = new Date(ms)
   const month = String(date.getMonth() + 1).padStart(2, '0')

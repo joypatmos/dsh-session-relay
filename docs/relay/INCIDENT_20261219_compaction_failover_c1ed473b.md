@@ -81,7 +81,12 @@ if (!isBootstrapSession({ ctx, agent, workspace, cfg }) || !isRouteFailure(failu
 为什么有界：当前投递链路下，投递是 turn 1 / step 1 的入批，前面只有少量前导（线上样本在 seq 12，前 12 个事件）；256 是据此取的保守上界，
 **不是宿主协议保证**——投递若落在上界之外，日志路径不识别（活授权与 surface 路径照常），这样又不必读整份日志。
 
-## 5. 相关的第二个问题（本次不改，待用户决定）
+## 5. 相关的第二个问题：重新挂载后的重选覆盖用户手工选择（用户 2026-12-19 已决定修改）
+
+**用户决定（2026-12-19，13:4x）：保留当前路由，除非已不在链内或已知关闭。** 实现见 CHANGELOG `[Unreleased]` 的「变更」：
+走过首个 step 的会话在重新挂载 / 配置热重载后保留当前路由，只有当该路由已不在链内（被删 / 禁用）或在本挂载内已知额度关闭时才按策略移动
+（`route_switch{source: auto}`，`meta.trigger: route-off-chain | route-closed | route-unknown`，`meta.skipped` 列出跳过的关闭路由）；
+首个 step 的选择照旧但跳过已知关闭的路由。下表保留为当时的选项记录。
 
 11:49:46 的 `route_switch{source: auto}`：重新挂载后 `leadAttempted` 为空，`applyLeadStrategy` 在该会话下一步把它从用户 **36 秒前手工选的 B** 搬回链首 A，
 而 A 当时仍在限额窗口内（12:05:09 才重置），17 秒后 429。这是 `INCIDENT_20261218_glm_jump_d1faa8bb.md` §4.2 已记录的「重新挂载会重新选择」，
@@ -90,7 +95,7 @@ if (!isBootstrapSession({ ctx, agent, workspace, cfg }) || !isRouteFailure(failu
 | 选项 | 效果 | 后果 |
 | --- | --- | --- |
 | A. 重选时跳过已知关闭的路由（`exhaustionOf(route) !== null` 则不选） | 新挂载内若已有某路由的额度失败记录，重选不会再把会话搬上去 | 只对新挂载内观察到的关闭有效（09:13 → 11:49 这种跨挂载的关闭仍不知道）；不解决「覆盖用户手工选择」 |
-| B. 重选只在 turn 1 生效（已在运行的会话重挂载后不再重选） | 用户的手工选择与故障转移结果在重挂载后保持 | `round-robin` 的游标语义与「配置改动后对运行中会话生效」的既有说明需同步改；0.7.5 刚加的 `route_switch{auto}` 重选样本会变少 |
+| B. 运行中的会话保留当前路由，除非该路由已不在链内或已知关闭（**已采纳**） | 用户的手工选择与故障转移结果在重挂载后保持；配置删掉路由仍能对运行中会话生效；turn 1 的首选跳过已知关闭的路由 | `round-robin` 对运行中会话不再重选；「重新挂载会重新选择」的说明与 `route_switch{auto}` 重选样本相应变化；`lock` 下故障转移到 B 的会话重挂载后留在 B |
 | C. 保持现状 | 行为不变 | 每次重载后，停在非链首路由上的会话都会被搬回链首，无论用户是否刚手工选过 |
 
 ## 6. 今后如何排查「429 后没自动切」
@@ -102,7 +107,9 @@ if (!isBootstrapSession({ ctx, agent, workspace, cfg }) || !isRouteFailure(failu
 3. 会话日志 grep `compaction/summary` 的 `shadowedRange`：若覆盖了投递所在 seq（首条 `source.kind: schedule` 的 `user/message`），
    修复前的插件就会把它当成非 bootstrap 会话。
 
-## 7. 上线注意
+## 7. 上线记录与注意
 
 - 修复对已卡住的会话生效需要重新加载插件 / 重启 DSH，且该会话要在**下一次路由失败时**才会被认出；插件不会主动对闲置会话重放。
-- 重新挂载本身会触发 §5 的重选：c1ed473b 目前在 B 上（12:31:56 用户手工选），重载后下一步会被搬回 A（A 的窗口已于 12:05:09 重置）。
+- **2026-12-19 13:35 用户同意后已重载**（`include:session-relay` 禁用 → 启用，均 applied；`relay_status` 的 `backfill.lastRunAt` 随之重置，证明是新挂载）。
+  重载立刻触发了 §5 的重选：13:35:47 `route_switch{source: auto}` 把 c1ed473b 从用户 12:31 手选的 B 搬回 A（台账可查）——这是旧语义的最后一个样本；
+  §5 的改动上线后，同类重载不再搬动运行中的会话。

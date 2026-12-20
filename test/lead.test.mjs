@@ -16,6 +16,7 @@ import { test } from 'node:test'
 import { LEAD_STRATEGIES, defaultConfig } from '../src/config.js'
 import { RouteDirectory, enabledRoutes, priorityOf, selectableRoutes } from '../src/lead.js'
 import { RELAY_DUE_MARKER, textOf } from '../src/protocol.js'
+import { packMetaList } from '../src/stats.js'
 import {
   bootstrapText, clock, demoConfig, makeAgent, makeCtx, modelInfo, mountPlugin, prepareProject, preStep, requestError,
   scheduleMessage, tempHome,
@@ -26,13 +27,44 @@ const ORIGIN = 'http://127.0.0.1:54216'
 
 const LEAD_A = { id: 'p1/m1', provider: 'p1', model: 'm1', label: 'P1 · M1', effort: 'high', enabled: true }
 const LEAD_B = { id: 'p2/m2', provider: 'p2', model: 'm2', label: 'P2 · M2', effort: 'max', enabled: true }
+const LEAD_C = { id: 'p3/m3', provider: 'p3', model: 'm3', label: 'P3 · M3', effort: 'high', enabled: true }
 const WORKER_A = { id: '智谱-glm-a/glm-5.4', provider: '智谱-glm-a', model: 'glm-5.4', label: 'GLM A', enabled: true }
 const WORKER_B = { id: '智谱-glm-b/glm-5.4', provider: '智谱-glm-b', model: 'glm-5.4', label: 'GLM B', enabled: true }
 const CATALOG = {
   p1: [modelInfo('m1', ['low', 'high'])],
   p2: [modelInfo('m2', ['high', 'max'])],
+  p3: [modelInfo('m3', ['high'])],
   '智谱-glm-a': [modelInfo('glm-5.4', ['low', 'high'])],
   '智谱-glm-b': [modelInfo('glm-5.4', ['low', 'high'])],
+}
+const ON_B = { provider: 'p2', model: 'm2', reasoningEffort: 'max' }
+const ON_A = { provider: 'p1', model: 'm1', reasoningEffort: 'high' }
+const routeSwitches = plugin => plugin.stats.recent({ limit: 100, kind: 'route_switch' })
+/**
+ * The selections the plugin *made*: `makeAgent` seeds `selections` with the
+ * `selected:` route so `model.current()` answers it, so a session parked on B
+ * starts with one entry and "nothing was selected" is "no entry was added".
+ */
+const selectionsMade = agent => agent.selections.slice(agent.seeded)
+
+/**
+ * Close `route` in this mount the way the host does: a verified bootstrap
+ * session running on it hits QUOTA and the failover moves it off, which
+ * remembers the closed window (`exhaustionOf`) for every session.
+ */
+async function closeRoute(run, route) {
+  const digest = prepareProject(run.root)
+  const own = run.agent({
+    id: `session-lead-closing-${route.provider}`,
+    surface: [{ type: 'user/message', seq: 1, time: T0, data: scheduleMessage(bootstrapText(digest)) }],
+    selected: [{ provider: route.provider, model: route.model, reasoningEffort: route.effort }],
+  })
+  await requestError(run.made, { agent: own, provider: route.provider, failure: { code: 'QUOTA', message: 'quota' }, next: async () => ({ kind: 'delegate' }) })
+  // The closed window is remembered before the walk decides, so the route is
+  // known closed even when every other candidate is closed too and the
+  // session cannot move; the ledger's `failover` row is the proof otherwise.
+  const moved = own.selections.at(-1)?.provider !== route.provider
+  assert.ok(moved || run.plugin.stats.recent({ limit: 5, kind: 'failover' }).every(event => event.sessionId !== own.session.id), `${route.provider}/${route.model} is known closed in this mount`)
 }
 
 function configWith({ strategy = 'inherit', lead = [LEAD_A, LEAD_B], worker = { enabled: true, effort: 'high', candidates: [WORKER_A, WORKER_B] } } = {}) {
@@ -150,7 +182,10 @@ test('relay_lead exposes the strategy, the pick and the worker', async () => {
   assert.ok(view.candidates.every(candidate => candidate.catalogAvailable === true))
   assert.match(view.semantics, /NOT probed/)
   assert.equal(view.worker.enabled, true)
-  assert.match(view.next, /next model step/)
+  assert.deepEqual(view.skipped, [], 'nothing is known closed, nothing is skipped')
+  assert.match(tool.description, /known-closed routes skipped/)
+  assert.match(view.next, /At the first step of a session the next model step uses it/)
+  assert.match(view.next, /a running session keeps its current route unless/)
 })
 
 test('relay_worker lists and picks a catalog-visible account', async () => {
@@ -482,4 +517,263 @@ test('a configured chain drives failover: p1 → p2', async () => {
   await requestError(made, { agent: own, provider: 'p1', failure: { code: 'QUOTA', message: 'quota' }, next: async () => ({ kind: 'delegate' }) })
   assert.deepEqual(own.selections.at(-1), { provider: 'p2', model: 'm2', reasoningEffort: 'max' })
   plugin.dispose()
+})
+
+test('a running session keeps its route: availability re-selects nothing at turn 2, the first step still picks p1', async () => {
+  const { made, agent, plugin } = setup({ config: configWith({ strategy: 'availability' }) })
+  // The session is past its first step and sits on B — the user's pick, or a failover's.
+  const running = agent({ id: 'session-lead-running', selected: [ON_B] })
+  await preStep(made, { agent: running, turn: 2 })
+  assert.deepEqual(selectionsMade(running), [], 'no selection, no probe-driven move back to the head of the chain')
+  assert.deepEqual(routeSwitches(plugin), [], 'and no row: nothing changed')
+  // A fresh session's first step is unchanged: the strategy's pick, recorded as first-step.
+  const fresh = agent({ id: 'session-lead-fresh' })
+  await preStep(made, { agent: fresh })
+  assert.deepEqual(fresh.selections, [ON_A])
+  const [row] = routeSwitches(plugin)
+  assert.equal(row.sessionId, 'session-lead-fresh')
+  assert.deepEqual([row.meta.source, row.meta.trigger, row.meta.skipped, row.meta.reason], ['auto', 'first-step', undefined, 'availability:first-enabled-candidate-present-in-provider-catalog'])
+})
+
+test('a running session whose route left the chain is moved back on it: route-off-chain', async () => {
+  // The chain changed under the session: p2 was disabled since it started there.
+  const { made, agent, plugin } = setup({ config: configWith({ strategy: 'availability', lead: [LEAD_A, { ...LEAD_B, enabled: false }] }) })
+  const running = agent({ id: 'session-lead-off-chain', selected: [ON_B] })
+  await preStep(made, { agent: running, turn: 2 })
+  assert.deepEqual(selectionsMade(running), [ON_A], 'moved to the first candidate still in the chain')
+  const [row] = routeSwitches(plugin)
+  assert.deepEqual([row.meta.source, row.meta.trigger, row.from, row.to], ['auto', 'route-off-chain', 'p2', { provider: 'p1', model: 'm1', priority: 'A' }])
+  assert.equal(row.meta.reason, 'availability:first-enabled-candidate-present-in-provider-catalog', 'the reason stays the strategy\'s own')
+  assert.equal(row.meta.skipped, undefined, 'nothing was known closed')
+  // The same with a chain that simply no longer lists the route.
+  const trimmed = setup({ config: configWith({ strategy: 'availability', lead: [LEAD_A] }) })
+  const parked = trimmed.agent({ id: 'session-lead-trimmed', selected: [ON_B] })
+  await preStep(trimmed.made, { agent: parked, turn: 2 })
+  assert.deepEqual(selectionsMade(parked), [ON_A])
+  assert.equal(routeSwitches(trimmed.plugin)[0].meta.trigger, 'route-off-chain')
+})
+
+test('a running session on a route known closed in this mount is moved: route-closed, the closed route skipped', async () => {
+  const run = setup({ config: configWith({ strategy: 'availability' }) })
+  await closeRoute(run, LEAD_B)
+  const running = run.agent({ id: 'session-lead-on-closed', selected: [ON_B] })
+  await preStep(run.made, { agent: running, turn: 2 })
+  assert.deepEqual(selectionsMade(running), [ON_A], 'a closed route is no reason to stay')
+  const row = routeSwitches(run.plugin).find(event => event.sessionId === running.session.id)
+  assert.deepEqual([row.meta.source, row.meta.trigger, row.meta.skipped, row.from, row.to?.provider], ['auto', 'route-closed', 'p2/m2', 'p2', 'p1'])
+})
+
+test('the first step skips a route known closed: first-step with meta.skipped; round-robin rotates over what is left and still spends one slot per session', async () => {
+  // availability: p1 is closed, so a new session starts on p2 and the row says what was skipped.
+  const availability = setup({ config: configWith({ strategy: 'availability' }) })
+  await closeRoute(availability, LEAD_A)
+  const fresh = availability.agent({ id: 'session-lead-fresh-after-close' })
+  await preStep(availability.made, { agent: fresh })
+  assert.deepEqual(selectionsMade(fresh), [ON_B], 'p1 is known closed: the first step starts on p2')
+  const [row] = routeSwitches(availability.plugin)
+  assert.deepEqual([row.meta.trigger, row.meta.skipped, row.meta.reason], ['first-step', 'p1/m1', 'availability:first-enabled-candidate-present-in-provider-catalog'])
+
+  // round-robin over three candidates with p1 closed: the rotation is taken
+  // modulo the two that are left (p2, p3), and each session still spends one
+  // slot — once p1 reopens, the third session starts at index 2, not 0.
+  const ticker = clock(T0)
+  const rotating = setup({ models: { ...CATALOG }, config: configWith({ strategy: 'round-robin', lead: [LEAD_A, LEAD_B, LEAD_C] }), now: ticker.fn })
+  await closeRoute(rotating, LEAD_A)
+  const first = rotating.agent({ id: 'session-lead-rr-1' })
+  const second = rotating.agent({ id: 'session-lead-rr-2' })
+  await preStep(rotating.made, { agent: first })
+  await preStep(rotating.made, { agent: second })
+  assert.deepEqual([first.selections.at(-1).provider, second.selections.at(-1).provider], ['p2', 'p3'], 'start index 0 and 1 of the two routes left')
+  assert.deepEqual(routeSwitches(rotating.plugin).map(event => [event.sessionId, event.meta.trigger, event.meta.skipped, event.meta.reason]), [
+    ['session-lead-rr-2', 'first-step', 'p1/m1', 'round-robin:round-robin-from-index-1'],
+    ['session-lead-rr-1', 'first-step', 'p1/m1', 'round-robin:round-robin-from-index-0'],
+  ], 'newest first')
+  ticker.tick(5 * 60_000 + 1) // past the quota cooldown: p1 is open again
+  const third = rotating.agent({ id: 'session-lead-rr-3' })
+  await preStep(rotating.made, { agent: third })
+  assert.equal(third.selections.at(-1).provider, 'p3', 'the two earlier sessions consumed slots 0 and 1: the third starts at index 2 of all three')
+  assert.equal(routeSwitches(rotating.plugin)[0].meta.reason, 'round-robin:round-robin-from-index-2')
+  assert.equal(routeSwitches(rotating.plugin)[0].meta.skipped, undefined)
+})
+
+test('every candidate known closed: the first step selects nothing and warns once; a running session stays put', async () => {
+  const run = setup({ config: configWith({ strategy: 'availability' }) })
+  await closeRoute(run, LEAD_A)
+  await closeRoute(run, LEAD_B)
+  const warned = () => run.made.calls.warnings.filter(line => line.includes('selected no route (all-lead-candidates-closed)')).length
+  const fresh = run.agent({ id: 'session-lead-all-closed' })
+  await preStep(run.made, { agent: fresh })
+  await preStep(run.made, { agent: fresh, turn: 2 })
+  assert.deepEqual(selectionsMade(fresh), [])
+  assert.equal(warned(), 1, 'once per session, not once per step')
+  const running = run.agent({ id: 'session-lead-running-all-closed', selected: [ON_B] })
+  await preStep(run.made, { agent: running, turn: 2 })
+  assert.deepEqual(selectionsMade(running), [], 'a running session on a closed route with nowhere to go stays where it is')
+  assert.equal(warned(), 2, 'and warns once too')
+  assert.deepEqual(routeSwitches(run.plugin), [], 'no change, no row')
+})
+
+test('lock: a running session stays where it is (a failover to B survives a remount), the first step still pins, a closed first candidate is skipped, relay_route still refuses the rest', async () => {
+  const run = setup({ config: configWith({ strategy: 'lock' }) })
+  const running = run.agent({ id: 'session-lead-lock-running', selected: [ON_B] })
+  await preStep(run.made, { agent: running, turn: 2 })
+  assert.deepEqual(selectionsMade(running), [], 'lock does not drag a running session back to the pinned route')
+  const fresh = run.agent({ id: 'session-lead-lock-fresh' })
+  await preStep(run.made, { agent: fresh })
+  assert.deepEqual(fresh.selections, [ON_A], 'the first step is still pinned to the first candidate')
+  assert.equal(routeSwitches(run.plugin).length, 1)
+
+  // p1 closed: the first step lands on p2 (skipping p1), while relay_route
+  // still admits only the first enabled candidate — p1 — so even p2 is refused.
+  const closed = setup({ config: configWith({ strategy: 'lock' }) })
+  await closeRoute(closed, LEAD_A)
+  const own = closed.agent({ id: 'session-lead-lock-closed' })
+  await preStep(closed.made, { agent: own })
+  assert.deepEqual(selectionsMade(own), [ON_B], 'the first candidate that is not known closed')
+  assert.deepEqual([routeSwitches(closed.plugin)[0].meta.trigger, routeSwitches(closed.plugin)[0].meta.skipped], ['first-step', 'p1/m1'])
+  const refused = await closed.made.tools.get('relay_route').execute({ provider: 'p2', model: 'm2' }, { agent: own })
+  assert.equal(refused.ok, false)
+  assert.match(refused.reason, /locked/)
+})
+
+test('a running session whose effort differs from the configuration is left alone; relay_status.currentRouteAllowed says so', async () => {
+  const { made, agent, plugin } = setup({ config: configWith({ strategy: 'availability' }) })
+  const running = agent({ id: 'session-lead-low-effort', selected: [{ provider: 'p1', model: 'm1', reasoningEffort: 'low' }] })
+  await preStep(made, { agent: running, turn: 2 })
+  assert.deepEqual(selectionsMade(running), [], 'an effort mismatch is no reason to move a running session')
+  assert.deepEqual(routeSwitches(plugin), [])
+  const status = await made.tools.get('relay_status').execute({}, { agent: running })
+  assert.equal(status.currentRoute.provider, 'p1')
+  assert.equal(status.currentRouteAllowed, false, 'the effort is reported as it is')
+})
+
+test('a running session whose current route cannot be read is selected by strategy: route-unknown', async () => {
+  const { made, agent, plugin } = setup({ config: configWith({ strategy: 'availability' }) })
+  const running = agent({ id: 'session-lead-unknown' })
+  delete running.model.current
+  await preStep(made, { agent: running, turn: 2 })
+  assert.deepEqual(selectionsMade(running), [ON_A], 'with nothing to keep, the strategy picks')
+  assert.deepEqual([routeSwitches(plugin)[0].meta.trigger, routeSwitches(plugin)[0].from], ['route-unknown', undefined])
+})
+
+test('a config hot-reload forgets the once-per-session mark and still leaves a running session alone (0.7.5 online: c1ed473b was moved from the user\'s B back to A)', async () => {
+  const { made, agent, plugin } = setup({ config: configWith({ strategy: 'availability' }) })
+  const own = agent({ id: 'session-c1ed473b' })
+  await preStep(made, { agent: own })
+  assert.deepEqual(own.selections, [ON_A], 'the first step selected A')
+  // 11:3x — the user moves the session to B by hand.
+  assert.equal((await made.tools.get('relay_route').execute(ON_B, { agent: own })).ok, true)
+  // 11:49:46 — the plugin is reloaded: the marks are gone, the next step looks again.
+  await made.listeners.get('loader/volatile-update')()
+  await preStep(made, { agent: own, turn: 2 })
+  // `relay_route` is the one selection after the first step's; the remount added none.
+  assert.deepEqual(selectionsMade(own), [ON_A, ON_B], 'the running session keeps B: no move back to A')
+  assert.deepEqual(routeSwitches(plugin).map(event => [event.meta.source, event.meta.trigger ?? null, event.to.provider]), [
+    ['tool', null, 'p2'],
+    ['auto', 'first-step', 'p1'],
+  ], 'only the first-step row and the hand switch exist')
+})
+
+test('relay_lead lists the skipped routes and states the rule; relay_stats shows a running session\'s trigger', async () => {
+  const run = setup({ config: configWith({ strategy: 'availability' }) })
+  await closeRoute(run, LEAD_B)
+  const tool = run.made.tools.get('relay_lead')
+  const view = await tool.execute({}, { agent: run.agent() })
+  assert.deepEqual([view.selected.provider, view.skipped, view.selectionReason], ['p1', ['p2/m2'], 'first-enabled-candidate-present-in-provider-catalog'])
+  assert.equal(view.candidates.length, 2, 'the closed route is still described; only the pick leaves it out')
+  // A running session moved off the closed route: the row and its trigger show through relay_stats.
+  const running = run.agent({ id: 'session-lead-stats-trigger', selected: [ON_B] })
+  await preStep(run.made, { agent: running, turn: 2 })
+  const ledger = await run.made.tools.get('relay_stats').execute({ action: 'ledger', limit: 20 }, {})
+  const row = ledger.events.find(event => event.kind === 'route_switch' && event.sessionId === running.session.id)
+  assert.deepEqual([row.meta.source, row.meta.trigger, row.meta.skipped], ['auto', 'route-closed', 'p2/m2'])
+})
+
+test('K3 R1 P1-1: a disabled duplicate listed first does not shadow the enabled route the session is on — it stays put', async () => {
+  // The configuration forbids duplicate ids, not duplicate provider/model pairs.
+  const run = setup({ config: configWith({ strategy: 'availability', lead: [{ ...LEAD_B, id: 'p2/old', enabled: false }, LEAD_A, LEAD_B] }) })
+  const running = run.agent({ id: 'session-lead-duplicate', selected: [ON_B] })
+  await preStep(run.made, { agent: running, turn: 2 })
+  assert.deepEqual(selectionsMade(running), [], 'B is still in the chain through its enabled duplicate')
+  assert.deepEqual(routeSwitches(run.plugin), [])
+  // With every duplicate disabled the route really has left the chain.
+  const gone = setup({ config: configWith({ strategy: 'availability', lead: [{ ...LEAD_B, id: 'p2/old', enabled: false }, { ...LEAD_B, enabled: false }, LEAD_A] }) })
+  const parked = gone.agent({ id: 'session-lead-duplicate-gone', selected: [ON_B] })
+  await preStep(gone.made, { agent: parked, turn: 2 })
+  assert.deepEqual(selectionsMade(parked), [ON_A])
+  assert.equal(routeSwitches(gone.plugin)[0].meta.trigger, 'route-off-chain')
+})
+
+test('K3 R1 P1-2: the closed set is read once the catalog has answered — a route that reopens meanwhile is picked, not reported skipped; one that closes is listed', async () => {
+  const ticker = clock(T0)
+  let hold = null
+  const home = tempHome('lead-snapshot')
+  const root = join(home, 'project')
+  mkdirSync(root, { recursive: true })
+  const made = makeCtx({ models: CATALOG, onListModels: provider => (hold === null ? undefined : hold(provider)) })
+  const plugin = mountPlugin(made.ctx, demoConfig(root, { lead: configWith({ strategy: 'availability' }).lead }), { home, now: ticker.fn })
+  const run = { made, plugin, root, agent: (extra = {}) => makeAgent({ cwd: root, ...extra }) }
+  await closeRoute(run, LEAD_A)
+  // While the catalog is being listed, p1's cooldown lapses: it is open again.
+  hold = () => { hold = null; ticker.tick(5 * 60_000 + 1) }
+  const reopened = run.agent({ id: 'session-lead-reopened' })
+  await preStep(made, { agent: reopened })
+  assert.deepEqual(selectionsMade(reopened), [ON_A], 'p1 reopened during the catalog read: it is picked')
+  assert.equal(routeSwitches(plugin)[0].meta.skipped, undefined, 'and not reported as skipped')
+  // While the catalog is being listed, p2 closes — another session's quota
+  // failure lands in the same mount: p2 is left out and listed as skipped.
+  const lateHome = tempHome('lead-snapshot-late')
+  const lateRoot = join(lateHome, 'project')
+  mkdirSync(lateRoot, { recursive: true })
+  let lateHold = null
+  const lateMade = makeCtx({ models: CATALOG, onListModels: provider => (lateHold === null ? undefined : lateHold(provider)) })
+  // Round-robin starts on p2: picking p1 proves p2 was left out.
+  const latePlugin = mountPlugin(lateMade.ctx, demoConfig(lateRoot, { lead: configWith({ strategy: 'round-robin', lead: [LEAD_B, LEAD_A] }).lead }), { home: lateHome, now: () => T0 })
+  const late = { made: lateMade, plugin: latePlugin, root: lateRoot, agent: (extra = {}) => makeAgent({ cwd: lateRoot, ...extra }) }
+  lateHold = async () => {
+    lateHold = null // the closing session's own catalog read must not loop
+    await closeRoute(late, LEAD_B)
+  }
+  const lateAgent = late.agent({ id: 'session-lead-late-close' })
+  await preStep(lateMade, { agent: lateAgent })
+  assert.deepEqual(selectionsMade(lateAgent), [ON_A], 'the route that closed during the read is not picked')
+  assert.equal(routeSwitches(latePlugin).find(event => event.sessionId === lateAgent.session.id)?.meta.skipped, 'p2/m2')
+})
+
+test('K3 R1 P2-1: a long skipped list is packed with whole routes and an explicit …(+N), never a half route', async () => {
+  const long = 'x'.repeat(80)
+  const names = [`${long}/${long}`, `${'y'.repeat(80)}/${'y'.repeat(80)}`, 'p3/m3']
+  const packed = packMetaList(names)
+  assert.ok(packed.length <= 200, `within the ledger's meta limit (${packed.length})`)
+  assert.equal(packed, `${long}/${long},…(+2)`, 'one whole 161-character route fits; the rest are counted')
+  assert.equal(packMetaList(['z'.repeat(200), 'p1/m1']), '…(+2)', 'a 200-character route leaves no room for the count suffix: nothing is kept')
+  assert.equal(packMetaList(['z'.repeat(194), 'p1/m1']), `${'z'.repeat(194)},p1/m1`, 'both fit exactly (194 + 1 + 5)')
+  assert.equal(packMetaList(['z'.repeat(194), 'p1/m1', 'p3/m3']), `${'z'.repeat(194)},…(+2)`, 'the route plus the suffix fits exactly (194 + 1 + 5); the rest are counted')
+  assert.equal(packMetaList(['z'.repeat(195), 'p1/m1', 'p3/m3']), `…(+3)`, 'one character too many for the suffix: nothing is kept rather than a cut route')
+  assert.equal(packMetaList(['z'.repeat(201), 'p1/m1']), '…(+2)', 'the list keeps its order: a route that does not fit ends it, the rest are counted')
+  assert.equal(packMetaList(['z'.repeat(201), 'y'.repeat(201)]), '…(+2)', 'nothing whole fits: only the count')
+  const mixed = packMetaList(['p1/m1', 'p2/m2', `${long}/${long}`, 'p4/m4'])
+  assert.equal(mixed, `p1/m1,p2/m2,${long}/${long},p4/m4`, 'all four fit (179 characters): unchanged')
+  assert.equal(packMetaList(['p1/m1', 'p2/m2', `${'x'.repeat(96)}/${'x'.repeat(96)}`, 'p4/m4']), 'p1/m1,p2/m2,…(+2)', 'a route that does not fit ends the list; the rest are counted')
+  assert.equal(packMetaList(['p1/m1', 'p2/m2']), 'p1/m1,p2/m2', 'a list that fits is unchanged')
+  assert.equal(packMetaList([]), '')
+  // Through the ledger: a closed route with a long name is reported with the marker, never cut mid-name.
+  const run = setup({ config: configWith({ strategy: 'availability', lead: [LEAD_A, LEAD_B] }) })
+  await closeRoute(run, LEAD_B)
+  const running = run.agent({ id: 'session-lead-long-skipped', selected: [ON_B] })
+  await preStep(run.made, { agent: running, turn: 2 })
+  assert.equal(routeSwitches(run.plugin)[0].meta.skipped, 'p2/m2')
+  // Two closed routes at the configuration's length ceiling (provider / model
+  // ≤ 80 characters each, so 161 per route) overflow the 200-character field:
+  // one is kept whole and the other counted — never a cut name.
+  const wideA = { id: 'wide-a/m', provider: 'x'.repeat(80), model: 'x'.repeat(80), label: 'Wide A', effort: 'high', enabled: true }
+  const wideB = { id: 'wide-b/m', provider: 'y'.repeat(80), model: 'y'.repeat(80), label: 'Wide B', effort: 'high', enabled: true }
+  const overflow = setup({ models: { ...CATALOG, [wideA.provider]: [modelInfo(wideA.model, ['high'])], [wideB.provider]: [modelInfo(wideB.model, ['high'])] }, config: configWith({ strategy: 'availability', lead: [LEAD_A, wideA, wideB] }) })
+  await closeRoute(overflow, wideA)
+  await closeRoute(overflow, wideB)
+  const parked = overflow.agent({ id: 'session-lead-wide-skipped', selected: [{ provider: wideA.provider, model: wideA.model, reasoningEffort: 'high' }] })
+  await preStep(overflow.made, { agent: parked, turn: 2 })
+  const skipped = routeSwitches(overflow.plugin)[0].meta.skipped
+  assert.equal(skipped, `${wideA.provider}/${wideA.model},…(+1)`, 'the first 161-character route is kept whole, the second counted')
+  assert.ok(skipped.length <= 200 && !skipped.includes('yyy'), 'within the ledger limit and no half of the second route')
 })

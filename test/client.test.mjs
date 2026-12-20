@@ -1136,6 +1136,7 @@ describe('client.js: locale dictionaries', () => {
       'resumeTrigger.': ['idle', 'created', 'mount', 'timer'],
       'routeSource.': ['auto', 'tool'],
       'routeRefused.': ['locked', 'not-in-chain', 'effort', 'unregistered'],
+      'routeTrigger.': ['first-step', 'route-off-chain', 'route-closed', 'route-unknown'],
       'v.': ['required', 'integer', 'range', 'step', 'softBelowHard', 'hardBelowEmergency', 'tooMany', 'absolutePath', 'duplicate', 'pattern', 'tooLong', 'enum', 'atLeastOne', 'noneEnabled'],
       'threshold.preset.': ['default', 'early', 'late'],
       'refresh.': ['off', '5000', '15000', '30000', '60000', 'custom'],
@@ -2399,6 +2400,35 @@ describe('client.js: full access (read-only host authorization)', () => {
       tree = await own.settle()
       assert.match(text(rowOf(tree, 'refused')), /Route switch.*Switch to p2\/m2 refused: lock accepts only the pinned candidate/)
       assert.match(text(rowOf(tree, 'Route p1 → p2/m2')), /Route switch.*Route p1 → p2\/m2 \(relay_route\)/)
+      assert.match(text(rowOf(tree, 'Route ollama → p1')), /Route switch.*Route ollama → p1\/m1 \(first-step selection\)/)
+      assert.deepEqual([...new Set(own.host.missingKeys)], [])
+    } finally {
+      events.splice(events.indexOf(pushed[0]), pushed.length)
+    }
+    own.renderer.unmount()
+  })
+
+  it('a strategy row names why a running session was moved (meta.trigger) and the routes it skipped (meta.skipped); rows without a trigger read as first-step', async () => {
+    const own = createWorld()
+    const pushed = [
+      { v: 1, id: 'evt-rs-off-chain', at: NOW - 30_000, kind: 'route_switch', sessionId: SESSION_ALPHA, workspaceId: 'ws-demo-path', origin: 'live',
+        from: 'p2', to: { provider: 'p1', model: 'm1', priority: 'A' }, provider: 'p1', model: 'm1', meta: { source: 'auto', trigger: 'route-off-chain', reason: 'availability:first-enabled-candidate-present-in-provider-catalog' } },
+      { v: 1, id: 'evt-rs-closed', at: NOW - 29_000, kind: 'route_switch', sessionId: SESSION_ALPHA, workspaceId: 'ws-demo-path', origin: 'live',
+        from: 'p2', to: { provider: 'p3', model: 'm3', priority: 'C' }, provider: 'p3', model: 'm3', meta: { source: 'auto', trigger: 'route-closed', skipped: 'p1/m1,p2/m2' } },
+      { v: 1, id: 'evt-rs-legacy', at: NOW - 28_000, kind: 'route_switch', sessionId: SESSION_ALPHA, workspaceId: 'ws-demo-path', origin: 'live',
+        from: 'ollama', to: { provider: 'p1', model: 'm1', priority: 'A' }, provider: 'p1', model: 'm1', meta: { source: 'auto' } },
+    ]
+    events.push(...pushed)
+    try {
+      let tree = await openTab(own, 'ledger')
+      const rowOf = (current, needle) => byType(byClass(current, 'sr-table')[1], 'tbody')[0].children.find(node => flatText(node).includes(needle))
+      assert.match(text(rowOf(tree, '路由 p2 → p1')), /路由切换.*路由 p2 → p1\/m1（运行中会话的路由已不在链内，自动移到）/, 'off-chain names the reason')
+      assert.match(text(rowOf(tree, '路由 p2 → p3')), /路由切换.*路由 p2 → p3\/m3（运行中会话的路由已知限额关闭，自动移到；跳过已知关闭的 p1\/m1, p2\/m2）/, 'closed names the reason and the skipped routes')
+      assert.match(text(rowOf(tree, '路由 ollama → p1')), /路由切换.*路由 ollama → p1\/m1（首个 step 自动选择）/, 'a row written before the trigger existed reads as first-step')
+      own.host.setLanguage('en')
+      tree = await own.settle()
+      assert.match(text(rowOf(tree, 'Route p2 → p1')), /Route switch.*Route p2 → p1\/m1 \(running session's route left the chain — moved to\)/)
+      assert.match(text(rowOf(tree, 'Route p2 → p3')), /Route switch.*Route p2 → p3\/m3 \(running session's route is known closed — moved to; known-closed p1\/m1, p2\/m2 skipped\)/)
       assert.match(text(rowOf(tree, 'Route ollama → p1')), /Route switch.*Route ollama → p1\/m1 \(first-step selection\)/)
       assert.deepEqual([...new Set(own.host.missingKeys)], [])
     } finally {

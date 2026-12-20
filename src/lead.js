@@ -157,37 +157,65 @@ export class RouteDirectory {
    * - `availability`: first enabled candidate the provider catalog lists.
    * - `round-robin`: rotate the starting candidate across sessions, then walk
    *   forward (wrapping) to the first catalog-visible one.
+   *
+   * `skip(route)` names the routes the caller knows to be closed (a quota
+   * window this mount is waiting on). They are left out before any strategy
+   * picks — `lock` included — and listed in `skipped` as `provider/model`, in
+   * configured order; `candidates` still describes every configured route.
+   * When no enabled candidate is left the answer is `ok: false` with
+   * `all-lead-candidates-closed`; otherwise each strategy keeps its own
+   * reason, and round-robin takes the rotation modulo what is left.
    */
-  async selectLead(config, { rotation = 0 } = {}) {
+  async selectLead(config, { rotation = 0, skip } = {}) {
     const strategy = LEAD_STRATEGIES.includes(config?.strategy) ? config.strategy : 'inherit'
     const routes = normalizeRoutes(config)
-    const base = { ok: false, strategy, probed: false, semantics: ROUTE_NOTE, candidate: null, candidates: routes, catalogAvailable: null, reason: '' }
+    const skipRoute = typeof skip === 'function' ? skip : () => false
+    /**
+     * The closed routes, read once per pick so that `skipped` and the pick
+     * agree: a window may reopen or close while the catalog is being listed,
+     * and a route the pick chose must never be listed as skipped (K3 R1 P1-2).
+     */
+    const snapshot = () => {
+      const skipped = routes.filter(route => route.enabled && skipRoute(route) === true).map(route => `${route.provider}/${route.model}`)
+      return { skipped, open: route => route.enabled && !skipped.includes(`${route.provider}/${route.model}`) }
+    }
+    const base = skipped => ({ ok: false, strategy, probed: false, semantics: ROUTE_NOTE, candidate: null, candidates: routes, catalogAvailable: null, reason: '', skipped })
     if (strategy === 'inherit') {
-      return { ...base, ok: true, reason: 'inherit-keeps-the-session-route' }
+      return { ...base([]), ok: true, reason: 'inherit-keeps-the-session-route' }
     }
-    if (routes.length === 0) return { ...base, reason: 'no-lead-candidate' }
+    if (routes.length === 0) return { ...base([]), reason: 'no-lead-candidate' }
     if (strategy === 'lock') {
-      const candidate = routes.find(route => route.enabled) ?? null
+      // No catalog read: the closed routes are read right here.
+      const { skipped, open } = snapshot()
+      const candidate = routes.find(open) ?? null
       return candidate === null
-        ? { ...base, reason: 'no-lead-enabled' }
-        : { ...base, ok: true, candidate, reason: 'locked-to-first-enabled-candidate' }
+        ? { ...base(skipped), reason: skipped.length > 0 ? 'all-lead-candidates-closed' : 'no-lead-enabled' }
+        : { ...base(skipped), ok: true, candidate, reason: 'locked-to-first-enabled-candidate' }
     }
+    // The catalog still covers every enabled route, so `candidates` carries
+    // the facts of the closed ones too; only the pick leaves them out — and
+    // the closed set is taken once the catalog has answered, so a route that
+    // reopened meanwhile is picked, not reported as skipped.
     const catalog = await this.catalog(routes.filter(route => route.enabled))
     const view = this.describe(config, catalog)
+    const { skipped, open } = snapshot()
+    const remaining = view.filter(open)
+    if (remaining.length === 0) {
+      return { ...base(skipped), candidates: view, catalogAvailable: false, reason: 'all-lead-candidates-closed' }
+    }
     if (strategy === 'availability') {
-      const candidate = this.firstAvailable(view)
+      const candidate = this.firstAvailable(remaining)
       return candidate === null
-        ? { ...base, candidates: view, catalogAvailable: false, reason: 'no-lead-present-in-provider-catalog' }
-        : { ...base, ok: true, candidate, candidates: view, catalogAvailable: true, reason: 'first-enabled-candidate-present-in-provider-catalog' }
+        ? { ...base(skipped), candidates: view, catalogAvailable: false, reason: 'no-lead-present-in-provider-catalog' }
+        : { ...base(skipped), ok: true, candidate, candidates: view, catalogAvailable: true, reason: 'first-enabled-candidate-present-in-provider-catalog' }
     }
     // round-robin: start at the rotating index and wrap to the first visible one.
-    const enabled = view.filter(route => route.enabled)
-    const start = Number.isInteger(rotation) && rotation >= 0 ? rotation % enabled.length : 0
-    const ordered = [...enabled.slice(start), ...enabled.slice(0, start)]
+    const start = Number.isInteger(rotation) && rotation >= 0 ? rotation % remaining.length : 0
+    const ordered = [...remaining.slice(start), ...remaining.slice(0, start)]
     const candidate = this.firstAvailable(ordered)
     return candidate === null
-      ? { ...base, candidates: view, catalogAvailable: false, reason: 'no-lead-present-in-provider-catalog' }
-      : { ...base, ok: true, candidate, candidates: view, catalogAvailable: true, reason: `round-robin-from-index-${start}` }
+      ? { ...base(skipped), candidates: view, catalogAvailable: false, reason: 'no-lead-present-in-provider-catalog' }
+      : { ...base(skipped), ok: true, candidate, candidates: view, catalogAvailable: true, reason: `round-robin-from-index-${start}` }
   }
 
   /**

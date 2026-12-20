@@ -280,6 +280,8 @@ export function makeCtx(options = {}) {
     grantFails = false,
     webServer,
     agents,
+    /** Awaited inside `listModels`: lets a test move the clock while the catalog is being read. */
+    onListModels = null,
   } = options
   const listeners = new Map()
   const tools = new Map()
@@ -337,6 +339,7 @@ export function makeCtx(options = {}) {
       async listModels(provider) {
         calls.listModels.push(provider)
         calls.listModelsCalls += 1
+        if (typeof onListModels === 'function') await onListModels(provider)
         if (models[provider] === undefined) throw new Error(`no adapter for ${provider}`)
         return models[provider]
       },
@@ -526,6 +529,8 @@ export function makeAgent({ cwd, surface = [], events: extraEvents, seq, steer, 
   const selections = selected ? [...selected] : []
   const followups = []
   const steers = []
+  /** How many `selections` entries are the seed, not a selection made for the agent. */
+  const seeded = selections.length
   /** Every logged event with `seq` in `[from, to)`, oldest first — on the surface or not. */
   const logEventsIn = (from, to) => [...eventMap.entries()]
     .filter(([seq]) => seq >= from && seq < to)
@@ -570,6 +575,7 @@ export function makeAgent({ cwd, surface = [], events: extraEvents, seq, steer, 
     selections,
     followups,
     steers,
+    seeded,
   }
   if (steer === null) {
     // Deliberately absent: tests an agent without a steer method.

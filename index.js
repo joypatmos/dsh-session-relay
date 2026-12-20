@@ -57,7 +57,7 @@ import {
 } from './src/protocol.js'
 import { RouteDirectory, enabledRoutes, normalizeRoutes, priorityOf, routeMatches, selectableRoutes } from './src/lead.js'
 import { ReviewerDirectory } from './src/reviewers.js'
-import { SESSIONS_LIMIT, StatsStore, rangeStart } from './src/stats.js'
+import { SESSIONS_LIMIT, StatsStore, packMetaList, rangeStart } from './src/stats.js'
 import { UpdateCheckError, createUpdateChecker } from './src/update-check.js'
 import { WorkspaceMatcher, createdAtOf, isSubagentHeader, pathWithin } from './src/workspaces.js'
 
@@ -858,27 +858,62 @@ export function mount(ctx, config, options = {}) {
    * worker and must keep the explicit provider/model the lead spawned them
    * with.
    *
-  * The attempt is recorded before the first `await`: a session whose chain
-  * has no catalog-visible candidate, whose host has no `model.select` or
-  * whose selection is refused must not re-probe and re-warn on every later
-  * step (and must not advance the round-robin cursor per step).
+   * The attempt is recorded before the first `await`: a session whose chain
+   * has no catalog-visible candidate, whose host has no `model.select` or
+   * whose selection is refused must not re-probe and re-warn on every later
+   * step (and must not advance the round-robin cursor per step).
+   *
+   * A session past its first step is *running*: it keeps the route it is on
+   * — the one the first step chose, a failover moved it to, or the user
+   * picked by hand — unless that route is no longer in the chain (removed or
+   * disabled) or is known closed in this mount. Only then is it moved, by
+   * strategy. The marks are forgotten on a config reload, so this is what a
+   * remount does to a running session: nothing, as a rule (0.7.5 online: a
+   * remount re-selected session c1ed473b from the user's B back to A at
+   * 11:49:46, and A answered 429 seventeen seconds later). `lock` follows
+   * the same rule — a session a failover moved to B stays on B after a
+   * remount — while it still pins the first step and `relay_route` still
+   * admits the first candidate only. An effort that differs from the
+   * configuration is no reason to move a running session: it is in the chain
+   * by provider/model, and `relay_status.currentRouteAllowed` reports the
+   * effort as it is. Routes known closed are skipped on every path, the
+   * first step included.
    *
    * A selection that moves the session to another route is written to the
    * ledger as `route_switch` (`meta.source: auto`): the switch a session
    * shows at its first step must be explainable there like any other
    * (0.7.5: a session whose route changed twice in two minutes — first the
    * strategy, then a `relay_route` call — looked like a "sudden jump" with
-   * an empty ledger).
-  */
-  async function applyLeadStrategy(agent, cfg, sessionId, workspace) {
-    if (cfg.lead.strategy === 'inherit' || leadAttempted.has(sessionId)) return
+   * an empty ledger). `meta.trigger` says why: `first-step`, or for a
+   * running session `route-off-chain` / `route-closed` / `route-unknown`;
+   * `meta.skipped` lists the routes left out because they are known closed.
+   */
+  async function applyLeadStrategy(agent, cfg, sessionId, workspace, { turn, step } = {}) {
+    const strategy = cfg.lead.strategy
+    if (strategy === 'inherit' || leadAttempted.has(sessionId)) return
     if (isSubagentHeader(agent?.session?.header)) return
     leadAttempted.add(sessionId)
+    const chain = leadChainOf(cfg)
+    const current = currentRouteOf(agent)
+    const running = !(turn === 1 && step === 1)
+    // A running session is kept only when its route is readable, still in the
+    // chain and open. "In the chain" is by provider/model over every matching
+    // candidate, not the first one: the configuration forbids duplicate ids
+    // but not duplicate provider/model pairs, and a disabled duplicate listed
+    // first must not shadow an enabled one further down (K3 R1 P1-1). The
+    // session is on the chain through its first enabled match and off it
+    // (off-chain) when every match is disabled; only an enabled route can be
+    // known closed.
+    const matches = current === null ? [] : normalizeRoutes(cfg.lead).filter(route => routeMatches(route, current))
+    const currentRoute = matches.find(route => route.enabled) ?? null
+    const currentOffChain = current !== null && currentRoute === null
+    const currentClosed = currentRoute !== null && exhaustionOf(currentRoute) !== null
+    if (running && current !== null && !currentOffChain && !currentClosed) return
     // Only a real round-robin session consumes a cursor slot, exactly once.
-    const rotation = cfg.lead.strategy === 'round-robin' ? leadRotation++ : 0
+    const rotation = strategy === 'round-robin' ? leadRotation++ : 0
     let result
     try {
-      result = await routeDirectory.selectLead(cfg.lead, { rotation })
+      result = await routeDirectory.selectLead(cfg.lead, { rotation, skip: route => exhaustionOf(route) !== null })
     } catch (error) {
       safeWarn(ctx, 'session-relay: lead selection failed', error)
       return
@@ -886,12 +921,11 @@ export function mount(ctx, config, options = {}) {
     if (!result.ok || result.candidate === null) {
       if (!leadSelectionWarned.has(sessionId)) {
         leadSelectionWarned.add(sessionId)
-        safeWarn(ctx, `session-relay: lead strategy ${cfg.lead.strategy} selected no route (${result.reason})`)
+        safeWarn(ctx, `session-relay: lead strategy ${strategy} selected no route (${result.reason})`)
       }
       return
     }
     const target = result.candidate
-    const current = currentRouteOf(agent)
     if (current !== null && routeMatches(target, current) && current.reasoningEffort === target.effort) return
     if (typeof agent?.model?.select !== 'function') {
       if (!leadSelectionWarned.has(sessionId)) {
@@ -910,8 +944,10 @@ export function mount(ctx, config, options = {}) {
       return
     }
     recordRouteSwitch({
-      sessionId, cwd: agent?.session?.header?.cwd, workspace, source: 'auto', from: current, to: target, chain: leadChainOf(cfg),
-      reason: `${cfg.lead.strategy}:${result.reason}`,
+      sessionId, cwd: agent?.session?.header?.cwd, workspace, source: 'auto', from: current, to: target, chain,
+      reason: `${strategy}:${result.reason}`,
+      trigger: running ? (current === null ? 'route-unknown' : currentClosed ? 'route-closed' : 'route-off-chain') : 'first-step',
+      skipped: result.skipped,
     })
   }
 
@@ -941,7 +977,7 @@ export function mount(ctx, config, options = {}) {
 
       // The lead strategy runs before the threshold notice so the reported
       // route and the next model step agree.
-      await applyLeadStrategy(agent, cfg, sessionId, workspace)
+      await applyLeadStrategy(agent, cfg, sessionId, workspace, { turn: payload.turn, step: payload.step })
 
       /** Messages folded into this step after the entering batch. */
       const folded = []
@@ -1450,13 +1486,18 @@ export function mount(ctx, config, options = {}) {
 
   /**
    * Ledger row of a route change the plugin made outside a failure: the
-   * first-step lead selection (`source: 'auto'`) or a `relay_route` call
+   * lead strategy's selection (`source: 'auto'`) or a `relay_route` call
    * (`source: 'tool'`). A call the strategy turned down is written with
    * `meta.refused` and the route asked for in `provider` / `model` — the
    * attempt stays visible without counting as a switch. Unkeyed and live
    * only: one row per change, never deduplicated, never backfilled.
+   *
+   * A strategy row carries `meta.trigger` — `first-step`, or the reason a
+   * running session was moved (`route-off-chain` / `route-closed` /
+   * `route-unknown`) — and, when some were left out, `meta.skipped` with the
+   * routes known closed in this mount. Tool rows carry neither.
    */
-  function recordRouteSwitch({ sessionId, cwd, workspace, source, from = null, to = null, chain = [], reason = '', refused = '', requested = null }) {
+  function recordRouteSwitch({ sessionId, cwd, workspace, source, from = null, to = null, chain = [], reason = '', refused = '', requested = null, trigger = 'first-step', skipped = [] }) {
     try {
       const applied = refused === '' && to !== null
       const index = applied ? chain.findIndex(route => routeMatches(route, to)) : -1
@@ -1466,6 +1507,13 @@ export function mount(ctx, config, options = {}) {
       if (from !== null && typeof from.reasoningEffort === 'string') meta.fromEffort = from.reasoningEffort
       if (applied) meta.effort = to.effort ?? to.reasoningEffort
       if (reason !== '') meta.reason = reason
+      if (source === 'auto') {
+        meta.trigger = trigger
+        // The ledger keeps scalar meta only (`sanitizeMeta`, 200 characters):
+        // the list travels comma-joined, whole entries first and `…(+N)` for
+        // the rest, read back with `split(',')`.
+        if (Array.isArray(skipped) && skipped.length > 0) meta.skipped = packMetaList(skipped)
+      }
       stats.append({
         kind: 'route_switch',
         origin: 'live',
@@ -1939,7 +1987,7 @@ export function mount(ctx, config, options = {}) {
       name: 'relay_lead',
       description:
         'Read-only view of the lead command chain: the lead strategy (inherit / lock / availability / round-robin), the configured lead candidates '
-        + 'with what the provider catalog proves about each, the route the strategy would pick now, the current session route and whether it is allowed, '
+        + 'with what the provider catalog proves about each, the route the strategy would pick now (known-closed routes skipped), the current session route and whether it is allowed, '
         + 'and the worker role (the model the lead hands the main implementation to). Catalog availability is registration only; quota, credentials '
         + 'and the reasoning tier are never probed. Use relay_route to switch the lead and relay_worker to pick an implementation account.',
       parameters: {
@@ -1957,7 +2005,7 @@ export function mount(ctx, config, options = {}) {
         const chain = normalizeRoutes(cfg.lead)
         let selection
         try {
-          selection = await routeDirectory.selectLead(cfg.lead, { rotation: leadRotation })
+          selection = await routeDirectory.selectLead(cfg.lead, { rotation: leadRotation, skip: route => exhaustionOf(route) !== null })
         } catch {
           selection = { ok: false, reason: 'lead-catalog-failed', candidate: null }
         }
@@ -1971,6 +2019,7 @@ export function mount(ctx, config, options = {}) {
           candidates: selection.candidates ?? chain.map(candidate => ({ ...candidate, catalogAvailable: null, catalogState: 'not-probed' })),
           selected: selection.candidate ?? null,
           selectionReason: selection.reason,
+          skipped: selection.skipped ?? [],
           current,
           currentAllowed: agent ? leadAllowed(cfg, current) : null,
           worker,
@@ -1978,8 +2027,8 @@ export function mount(ctx, config, options = {}) {
           next: cfg.lead.strategy === 'inherit'
             ? 'The plugin does not select a lead route (inherit): the session keeps its own model. Use relay_route to switch inside the configured chain.'
             : selection.ok
-              ? 'The next model step uses `selected`. Failover walks the remaining candidates in order.'
-              : 'No lead candidate is catalog-visible: fix the chain or the provider catalogs before relying on automatic selection.',
+              ? '`selected` is the strategy\'s pick now, with routes known closed in this mount left out (`skipped`). At the first step of a session the next model step uses it; a running session keeps its current route unless that route is no longer in the chain or is known closed. Failover walks the remaining candidates in order.'
+              : 'No lead candidate is open: every enabled candidate is known closed or missing from the provider catalog. Fix the chain or the catalogs, or wait for the closed window to reopen, before relying on automatic selection.',
         }
       },
     })

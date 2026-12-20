@@ -891,8 +891,13 @@ window.__ModuleLoader__.load({
       'event.failoverResume': '切换后已自动继续：{route}（{trigger}）',
       'event.routeSwitch': '路由 {from} → {to}（{source}）',
       'event.routeSwitchRefused': '请求切到 {to} 被拒绝：{refused}',
+      'event.routeSwitchSkipped': '路由 {from} → {to}（{source}；跳过已知关闭的 {routes}）',
       'routeSource.auto': '首个 step 自动选择',
       'routeSource.tool': 'relay_route',
+      'routeTrigger.first-step': '首个 step 自动选择',
+      'routeTrigger.route-off-chain': '运行中会话的路由已不在链内，自动移到',
+      'routeTrigger.route-closed': '运行中会话的路由已知限额关闭，自动移到',
+      'routeTrigger.route-unknown': '运行中会话的当前路由不可知，按策略选到',
       'routeRefused.locked': 'lock 只放行锁定的候选',
       'routeRefused.not-in-chain': '不在 Lead 链内',
       'routeRefused.effort': 'effort 与配置不一致',
@@ -1301,8 +1306,13 @@ window.__ModuleLoader__.load({
       'event.failoverResume': 'Resumed after the switch: {route} ({trigger})',
       'event.routeSwitch': 'Route {from} → {to} ({source})',
       'event.routeSwitchRefused': 'Switch to {to} refused: {refused}',
+      'event.routeSwitchSkipped': 'Route {from} → {to} ({source}; known-closed {routes} skipped)',
       'routeSource.auto': 'first-step selection',
       'routeSource.tool': 'relay_route',
+      'routeTrigger.first-step': 'first-step selection',
+      'routeTrigger.route-off-chain': "running session's route left the chain — moved to",
+      'routeTrigger.route-closed': "running session's route is known closed — moved to",
+      'routeTrigger.route-unknown': "running session's route unknown — selected",
       'routeRefused.locked': 'lock accepts only the pinned candidate',
       'routeRefused.not-in-chain': 'not in the lead chain',
       'routeRefused.effort': 'effort differs from the configured one',
@@ -2877,6 +2887,8 @@ window.__ModuleLoader__.load({
     /** The `meta.source` / `meta.refused` values a `route_switch` row carries, each with its own label. */
     const ROUTE_SOURCES = ['auto', 'tool']
     const ROUTE_REFUSALS = ['locked', 'not-in-chain', 'effort', 'unregistered']
+    /** The `meta.trigger` values a strategy (`source: auto`) row carries; rows written before 0.7.5 have none and read as `first-step`. */
+    const ROUTE_TRIGGERS = ['first-step', 'route-off-chain', 'route-closed', 'route-unknown']
 
     function kindTag(kind, t) {
       const known = EVENT_KINDS.includes(kind)
@@ -2918,14 +2930,21 @@ window.__ModuleLoader__.load({
         case 'route_switch': {
           const source = typeof event.meta?.source === 'string' ? event.meta.source : ''
           const refused = typeof event.meta?.refused === 'string' ? event.meta.refused : ''
+          const trigger = typeof event.meta?.trigger === 'string' ? event.meta.trigger : 'first-step'
+          // The ledger keeps scalar meta only, so the skipped routes travel as a comma-joined string.
+          const skipped = typeof event.meta?.skipped === 'string' ? event.meta.skipped.split(',').filter(Boolean) : []
           const route = `${event.provider ?? '?'}/${event.model ?? '?'}`
           if (refused !== '') {
             return t('event.routeSwitchRefused', { to: route, refused: ROUTE_REFUSALS.includes(refused) ? t(`routeRefused.${refused}`) : refused })
           }
-          return t('event.routeSwitch', {
+          const label = source === 'auto'
+            ? (ROUTE_TRIGGERS.includes(trigger) ? t(`routeTrigger.${trigger}`) : (trigger || '—'))
+            : (ROUTE_SOURCES.includes(source) ? t(`routeSource.${source}`) : (source || '—'))
+          return t(skipped.length > 0 ? 'event.routeSwitchSkipped' : 'event.routeSwitch', {
             from: event.from ?? '?',
             to: event.to?.provider ? `${event.to.provider}/${event.to.model ?? '?'}` : route,
-            source: ROUTE_SOURCES.includes(source) ? t(`routeSource.${source}`) : (source || '—'),
+            source: label,
+            routes: skipped.join(', '),
           })
         }
         case 'handoff_seen':
