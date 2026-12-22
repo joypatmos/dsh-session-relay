@@ -43,6 +43,7 @@
 | 工作区规则 | 两种匹配方式：绝对路径前缀、`project.yaml` 的项目标记。0–20 条，按顺序匹配，保存即生效；路径可在宿主授权文件里获得「完全权限」（只读） |
 | 决策交互约束 | 命中工作区的会话默认每回合首步注入约束（独立 `source.kind`），要求拍板事项调用 `ask_user_question` 给 2–4 个选项；回合终态不是规范化完成句「已完成，无需决策」时至多尝试催办一次，成功记 `decision_nudge` |
 | 三条阈值 | 软线 / 硬线 / 紧急线均可调（默认 430k / 450k / 480k），前后端双重校验 |
+| 禁止压缩 | 命中工作区的会话不再被 DSH 自动压缩（步间压力 / 模型切换 / 溢出恢复三条路径全部拦下），完整上下文保留到接力线并写 handoff；每次拦截记 `compaction_blocked`；手动 `/compact` 仍可用 |
 | 复核方候选 | 多选、排序、自定义 provider/model；策略「任意已注册（自动探测）」或「固定优先级」 |
 | Lead 指挥链 | 继承 / 锁定 / 可用性 / 轮询四种策略；候选顺序即故障转移顺序，每条路由自带思考强度；命中工作区的非子代理会话每会话自动选择一次（失败不重试） |
 | 干活模型（worker） | 默认开启：`relay_due` 写入分工行，建议把主实现交给目录可见的账号；`relay_worker` 只读探测，绝不创建子代理 |
@@ -136,6 +137,49 @@ project:
 约束：`软线 < 硬线 < 紧急线`，均为 1000 的倍数。设置页里拖动滑杆时相邻的线会自动让位，
 直接输入的数字由行内提示校验，保存时主机再校验一次。页面上的「上下文窗口」只用来算占比与
 「硬线超过窗口 90%」的提醒，不会保存。
+
+### 禁止压缩（no-compaction guard）
+
+DSH 自带的 `dsh-compaction-basic` 会在每个步间检查压力，达到它自己的阈值就自动把历史压成摘要。
+这个阈值是 `min(contextWindow × thresholdRatio, contextWindow − 输出预留 − headroomTokens)`，
+默认 `thresholdRatio 0.8` / `headroomTokens 65536`：glm-5.4 适配器 `contextWindow: 512000` /
+`maxTokens: 65536` 下它是 **380,928**——比本插件的软线 430k 还低 49k。结果是会话一到 ~381k 就被压缩、
+压力落回 ~136k，硬线 450k 永远到不了，`relay_due` 一次都不会注入（2026-12-22 线上 `session-9db56b9c…`
+正是如此）。政策里的「不得用上下文压缩代替接力」此前只是对 lead 的要求，机器层面没有拦截。
+
+`compaction.block`（默认开启）补上这一层：命中工作区的非子代理会话，DSH 的三条自动压缩路径全部被拦下——
+步间压力（`compactIfNeeded('pressure')`）、供应商拒绝后的溢出恢复（`'context-overflow'`，连同它内部的
+tool-result 剪枝）、以及 `agent/pre-step` 在路由切换时直接调用的 `compactPressure`（路由故障转移 A → B 就是
+这样的切换）。被拦的调用对 DSH 表现为「无需压缩」，步与切换照常进行；会话保留完整上下文继续工作，
+到接力线注入 `relay_due`，由 lead 写 handoff。其它工作区的会话、被排除的子代理、以及 `compaction.block: false`
+或插件禁用时，一切如旧。
+
+**守卫只拦 DSH 真正要压缩的那一次**：DSH 每一步都无条件询问压力入口、每次切换都无条件询问 `compactPressure`，
+「压力是否到线」的判断在原方法内部。包装器复算后端自己的阈值算术（`engine.config` 的 `thresholdRatio` /
+`headroomTokens`，含按路由的 `modelPolicies` 覆盖，缺省 0.8 / 65536；`resolveModelInfo` 的窗口与 `defaultMaxTokens`；
+请求头的 `maxTokens` → `floor(min(窗口 × 比例, 窗口 − 输出预留 − headroom))`），并与后端比较**同一个量**——
+`tokenMeter.measure(session, header).totalTokens`（上次请求的用量加本步新增的 surface，而非上一次 prompt 的滞后数字）：
+未到后端阈值时原样放行、让 DSH 自己答 `null`、不记台账；到了才答 `null` 并记一条（带 `meta.threshold` / `meta.measured`）。溢出由供应商拒绝为证，直接拦并记。模型容量读不到时
+fail-closed（照拦照记，`meta.threshold` 缺省）。
+
+**接力线按模型消息预算封顶**：禁止压缩后硬线之上再没有溢出恢复，而默认硬线 450k / 紧急线 480k 都高于
+glm-5.4 的消息预算 446,464（512k − 65,536 输出预留）——若供应商按「prompt + max_tokens ≤ 窗口」拒绝请求
+（DSH 自己的阈值正是按此前提算的），会话在 ~446k 就会被拒绝，而 `relay_due` 要到 450k 才注入。`compaction.block`
+开启时守卫用同式读出预算，`relay_due` 在 `min(硬线, 预算)` 触发，判定量同样是 `measure` 的下次请求预计量（封顶是为请求本身留空间，不能用滞后的 prompt 数字），通知里多一段「已按预算提前触发，溢出恢复不可用，
+本步只做交接」；`relay_status.budget` / `/state.budget` 报出「硬线 / 紧急线超出预算」。要让台账里的 `thresholdTokens`
+与实际触发线一致，建议把三条线下移到预算之内（例如 380k / 400k / 430k）或把该模型的 `maxTokens` 降到 32768。
+
+- 实现上，插件通过 `ctx.inject(['compaction'], …)`（与 `webServer` 同一可选服务模式）拿到压缩引擎实例（先经
+  `cordis.original` 解开 cordis traceable 代理，包装落在实例上）并包住上述两个入口与所有真实压缩的汇点 `compactRegion`
+  （兜住后端不经入口直接压缩的路径，记为 `region`；阈值判断在入口完成，三条已知路径不会落到汇点）；引擎先于 / 晚于插件加载都能接上，引擎重载时先还原旧包装再包新的，
+  重新挂载也不会叠第二层；冻结的引擎拒包时告警一次并如实报 `engine: false`。`relay_status.compaction` 与 `/state` 的
+  `compaction` 报出 `{ block, engine, methods }`：开关、是否接到了引擎、当前包住了哪些入口（后端没有 `compactPressure`
+  时只包公开入口与汇点，并告警一次）。
+- 每个会话 × 触发方式只记一条 `compaction_blocked`（带首次拦截时的压力、后端阈值与当前路由），压力线上停留
+  一百步也只写一行；台账读写失败只告警一次，绝不向 DSH 抛出（模型切换路径会把异常升级成 `MODEL_SWITCH_COMPACTION_FAILED`）。
+  面板台账可筛选「拦截压缩」。
+- **手动 `/compact` 不在拦截范围**：那是用户亲手下的命令，作为逃生口保留（模型没有可调用的压缩工具）。
+- 已被压缩过的会话不会恢复被遮蔽的上下文，拦截只对插件重新加载之后的压缩请求生效。
 
 ### 复核方候选
 
@@ -290,6 +334,9 @@ curl -s "<gui-url>/api/dsh-session-relay/health"
    追加一条接力提醒，记 `relay_due`。压力 ≥ 紧急线时用紧急措辞。路由故障转移（failover）、门禁（gate）与决策规则（decision）
    通知都不会计为已注入 `relay_due`，因此不会吞掉后续的接力提醒。
 
+命中工作区的会话还受[禁止压缩](#禁止压缩no-compaction-guard)守卫保护：DSH 的自动压缩在压缩引擎的入口被拦下，
+上文第 4 步的硬线才真正到得了。
+
 接力提醒是一条 `role: user` 的消息，内容包括：实测压力与三条阈值、策略文档路径、当前生效的复核方链、
 「先调用 `relay_reviewers(action=pick)` 选定复核方」的提示，以及「交接完成后旧会话转只读」。
 如果工作区里有 `tools/session_relay.py`，提醒会建议用它起草与封包；没有则按项目约定起草。
@@ -415,7 +462,7 @@ Lead 链来自「设置 → Lead 指挥链」（默认即下表三组，顺序�
 
 | 工具 | 参数 | 用途 |
 | --- | --- | --- |
-| `relay_status` | 无 | 读取本会话的接力状态：压力与三阈值、`state`（`NORMAL` / `SOFT` / `RELAY_DUE` / `UNKNOWN`）、是否已注入、是否 bootstrap 会话、权限预设、当前路由是否在白名单内、工作区命中详情、复核方目录、统计摘要、持久化模式与回填状态 |
+| `relay_status` | 无 | 读取本会话的接力状态：压力与三阈值、`state`（`NORMAL` / `SOFT` / `RELAY_DUE` / `UNKNOWN`）、是否已注入、是否 bootstrap 会话、权限预设、当前路由是否在白名单内、工作区命中详情、复核方目录、统计摘要、持久化模式与回填状态；禁止压缩开启时另报 `compaction: { block, engine, methods }`、生效接力线 `relayLineTokens`（硬线按模型消息预算封顶后的值）、判定用量 `projectedTokens`（后端同式的 `measure`，下次请求的预计量）与 `budget`（硬线 / 紧急线超出预算的发现，`null` 为无） |
 | `relay_route` | `{provider, model, reasoningEffort?}` | 为下一步选择主模型路由。只接受配置的 Lead 链（默认上表 A / B / C；`lock` 只放行第一条启用候选）；`reasoningEffort` 省略或等于该路由的档位；provider 需已注册；每次实际切换与每次被拒绝的调用都记一条 `route_switch`（无 owning agent 的调用、重申当前路由、插件禁用 / 未命中工作区 / 被排除的子代理不记） |
 | `relay_stats` | `{action: summary\|sessions\|ledger, range?, limit?}` | 聚合统计（默认 `summary` + `all`）、会话列表或最近事件，`limit` 1–500 |
 | `relay_reviewers` | `{action: list\|pick}` | 列出候选及 `catalogAvailable`；`pick` 按策略选定一个，成功时记 `reviewer_pick` 并返回创建只读复核子代理的提示 |
@@ -472,6 +519,7 @@ Lead 链来自「设置 → Lead 指挥链」（默认即下表三组，顺序�
     "approvalSuffix": ".approval.json"
   },
   "decision": { "enabled": true, "enforce": true },
+  "compaction": { "block": true },
   "stats": { "retentionDays": 180, "maxSessions": 2000, "rescanMinutes": 5, "autoBackfill": true },
   "ui": { "refreshMs": 15000 }
 }
@@ -520,6 +568,7 @@ Lead 链来自「设置 → Lead 指挥链」（默认即下表三组，顺序�
 | `policy.approvalSuffix` | `.approval.json` | 1–32 字符，以 `.` 开头 | 审批记录的文件后缀 |
 | `decision.enabled` | `true` | 布尔 | 是否启用工作区决策交互约束（`false` 时不注入也不催办） |
 | `decision.enforce` | `true` | 布尔 | 是否启用回合末终态催办（`false` 时仅注入规则、不催办） |
+| `compaction.block` | `true` | 布尔 | 命中工作区的会话不再被 DSH 自动压缩（步间压力 / 模型切换 / 溢出恢复），只允许 handoff；手动 `/compact` 不受影响 |
 | `stats.retentionDays` | `180` | 7–3650 | 事件保留天数，加载时裁剪 |
 | `stats.maxSessions` | `2000` | 100–10000 | 会话索引上限，超出按最近活跃时间淘汰 |
 | `stats.rescanMinutes` | `5` | 0–1440 | 自动回填间隔（分钟）。`0` 表示只在启动后回填一次 |
@@ -579,7 +628,7 @@ Lead 链来自「设置 → Lead 指挥链」（默认即下表三组，顺序�
 | --- | --- | --- | --- |
 | `GET` | `/health` | 存活探测 | 返回 `{ok, version, active, uptimeMs}` |
 | `GET` | `/version` | 名称、版本与仓库地址 | — |
-| `GET` | `/state` | 面板首屏数据 | 配置、持久化模式、阈值、KPI、最近 20 个会话、最近 30 条事件、复核方目录、`workspace.seen`、回填与台账状态 |
+| `GET` | `/state` | 面板首屏数据 | 配置、持久化模式、阈值、KPI、最近 20 个会话、最近 30 条事件、复核方目录、`workspace.seen`、回填与台账状态、`compaction`（守卫状态）、`budget`（最近一次命中步的预算发现，无则为 `null`） |
 | `GET` | `/stats` | 聚合统计 | `range=24h\|7d\|30d\|all`（默认 `7d`）、`limitSessions`（1–200） |
 | `GET` | `/ledger` | 事件台账，新的在前 | `limit`（0–500，默认 100）、`kind`（逗号分隔）、`sessionId` |
 | `GET` | `/handoffs` | 交接文件台账，≤ 200 行 | — |
@@ -661,6 +710,8 @@ curl -s -X POST -H 'content-type: application/json' -H "Origin: <gui-url>" \
 | `reviewer_pick` | `relay_reviewers pick` 成功一次 |
 | `handoff_seen` | **仅实时**：bootstrap 审批门禁拒绝自动提权（`meta.gate=deny`、`meta.code`、`meta.reasons` 计数）。不参与交接 KPI |
 | `decision_nudge` | **仅实时**：`agent/turn-stopping` 回合末催办成功一次（key `decision_nudge#<sessionId>#<turn>`，`meta.turn` 为回合号） |
+| `compaction_blocked` | **仅实时**、按键去重：禁止压缩守卫拦下一次 DSH 真正要做的自动压缩（key `compaction_blocked#<sessionId>#<trigger>`，每个会话 × 触发一条；`meta.trigger` 为 `pressure` / `context-overflow` / `model-switch` / `region`，`meta.threshold` 为被拦时对照的后端阈值（溢出与容量未知时缺省）；带首次拦截时的 `pressureTokens` 与当前路由）。压力未到后端阈值的询问原样放行、不记。计入会话行与 `totals` 的 `compactionBlocked` |
+| `relay_due`（预算封顶时） | 触发线为 `min(硬线, 模型消息预算)` 时多带 `budgetTokens` / `relayLineTokens` 与 `meta.budgetCapped: true`（见[禁止压缩](#禁止压缩no-compaction-guard)） |
 
 ### 口径
 
@@ -672,6 +723,8 @@ curl -s -X POST -H 'content-type: application/json' -H "Origin: <gui-url>" \
   所以强制回填不会与实时记录重复计数。`failover` 同理。
 - **路由切换 `routeSwitches`**：成功的 `route_switch` 条数（首个 step 的策略选择 + `relay_route` 切换），与「故障转移」（`failover`）
   分开计；`totals.routeSwitches` 与会话行的 `routeSwitches` 同口径，被拒绝的调用不计。
+- **拦截压缩 `compactionBlocked`**：`compaction_blocked` 行数（每会话 × 触发至多一条），`totals` 与会话行同口径；
+  旧版 `sessions.json` 没有该字段时从 0 起算，`totals` 始终按台账行统计。
 - **累计交接**：**只来自 HANDOFF 文件扫描**，按审批时间归入统计范围（没有审批记录则按文件修改时间）。
   `bootstrap_*` 事件不参与计数，避免重复。
 - **按复核方**：`picks` 来自 `reviewer_pick` 事件；`handoffs` 来自交接文件审批记录里的 `reviewer` 字段。
@@ -729,6 +782,15 @@ sha256 只覆盖前 512 KB（超出时标为「部分哈希」）。同目录的
 - 复核方、Lead 与 worker 的「探测」只是目录可见，额度、凭据、思考档位均未验证。
 - Lead 链与各路由的思考档在「设置 → Lead 指挥链」配置，默认即原来的 A / B / C；`lead.strategy` 默认 `inherit`，不会擅自改会话模型。
 - 软线只用于 `relay_status` 的状态展示。
+- **禁止压缩把一个此前被压缩掩盖的配置事实暴露出来**：glm-5.4 适配器 `contextWindow: 512000` / `maxTokens: 65536` 下，
+  输入 + 输出预留必须落在 512k 内，消息预算为 446,464——默认硬线 450k 与紧急线 480k 都在预算之上。插件因此把接力线封顶到
+  预算（`relay_due` 在 `min(硬线, 预算)` 触发，本机即 446,464），避免会话在 ~446k 被供应商以超窗拒绝而 `relay_due` 尚未注入；
+  `relay_status.budget` / `/state.budget` 报出超出预算的线。要让台账里的 `thresholdTokens` 与实际触发线一致，建议把三条线
+  下移到预算之内（例如 380k / 400k / 430k）或把该模型的 `maxTokens` 降到 32768（预算 479k）；手动 `/compact` 仍可用作逃生口。
+- 禁止压缩的范围沿用插件既有的「子代理」判定（`isSubagentHeader`：`parentSession` 或 `origin: 'subagent'`），`side` / `rewind`
+  与带 `parentSession` 的历史 fork 也在其中：`excludeSubagents: true`（默认）时这些会话不被拦截，仍由 DSH 自动压缩；要把它们
+  一并纳入，关闭 `excludeSubagents`。
+- 同一引擎上同时挂载两份插件（非常规）时，先卸载的那份会移除仍在运行的那份的包装；常规只挂载一份，不受影响。
 - 故障转移只对已校验的 bootstrap 会话生效；同一 provider 多模型时按实际失败 model 定位，无法确定时才回退并记台账。切换后会自动开启下一回合并消耗新路由的额度；用户在失败回合里按下停止则不续跑。
 - **`worker.enabled` 默认开启**：升级后命中工作区的 `relay_due` 会多一行分工提示；没有 `智谱-glm-a` / `智谱-glm-b` 时请改候选或关闭。
 - 工作区「完全权限」只认宿主授权文件里的**精确路径**，且只能授权 `path` 规则；文件必须由用户维护，插件不提供

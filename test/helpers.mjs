@@ -261,24 +261,37 @@ export function withEnv(name, value, fn) {
 
 /**
  * Fake cordis context. Records listeners, tools, effects and the scopes the
- * plugin injects; `services.webServer` is handed to `ctx.inject(['webServer'])`.
+ * plugin injects; `services.webServer` is handed to `ctx.inject(['webServer'])`
+ * and `services.compaction` (the `compaction` option) to the no-compaction
+ * guard's `ctx.inject(['compaction'])`.
  *
  * `pressure` is a token count, or a function `(session) => number|null` for
- * per-session or unknown pressure; `models` maps a provider to what
+ * per-session or unknown pressure (`ctx.tokenMeter.contextPressure()`, the
+ * last prompt's figure); `measure` is the same shape for
+ * `ctx.tokenMeter.measure(session, header).totalTokens` — what DSH's
+ * compaction actually compares — and defaults to `pressure` so the two agree
+ * unless a test drives them apart (the K3-flash R2 P1-1 regression). `models` maps a provider to what
  * `ctx.llm.listModels()` answers (an unlisted provider throws like a missing
- * adapter).
+ * adapter). `modelInfo` maps `provider/model` to what `ctx.llm.resolveModelInfo()`
+ * answers — `{ contextWindow, defaultMaxTokens }`, the inputs of the
+ * no-compaction guard's threshold arithmetic and of the budget-aware relay
+ * line; an unmapped route answers the fake `contextWindow` with a 65,536
+ * reservation, so a test's pressure and its model capacity agree.
  */
 export function makeCtx(options = {}) {
   const {
     pressure = 100_000,
+    measure = undefined,
     contextWindow = 1_048_576,
     models = {},
+    modelInfo: modelInfoMap = {},
     providers = [],
     entry,
     editor,
     preset = 'workspace-write',
     grantFails = false,
     webServer,
+    compaction,
     agents,
     /** Awaited inside `listModels`: lets a test move the clock while the catalog is being read. */
     onListModels = null,
@@ -320,7 +333,7 @@ export function makeCtx(options = {}) {
       runInject(record)
       return () => {}
     },
-    services: { webServer },
+    services: { webServer, compaction },
     tools: {
       register(tool) {
         tools.set(tool.name, tool)
@@ -334,6 +347,11 @@ export function makeCtx(options = {}) {
         }
         return pressure === null || pressure === undefined ? {} : { pressureTokens: pressure, contextWindow }
       },
+      measure(session, _header) {
+        const source = measure === undefined ? pressure : measure
+        const value = typeof source === 'function' ? source(session) : source
+        return { totalTokens: value === null || value === undefined ? 0 : value, surfaceTokens: 0, nodes: [] }
+      },
     },
     llm: {
       async listModels(provider) {
@@ -345,6 +363,11 @@ export function makeCtx(options = {}) {
       },
       listProviders() {
         return providers
+      },
+      async resolveModelInfo(provider, model) {
+        const entry = modelInfoMap[`${provider}/${model}`]
+        const shape = entry ?? { contextWindow, defaultMaxTokens: 65_536 }
+        return { context: { contextWindow: shape.contextWindow }, defaultMaxTokens: shape.defaultMaxTokens }
       },
     },
     get(name) {
@@ -508,7 +531,7 @@ export function fakeInbox({ nextTurn = [], nextStep = [] } = {}) {
  * logged event of the half-open seq range `[from, to)`, on the surface or not; `surface.nodes` lists the seqs `surface` put there.
  * `idle` is the promise `whenIdle()` answers (a host that exposes it); `inbox` is a fake `Inbox` (see `fakeInbox`), omitted unless given.
  */
-export function makeAgent({ cwd, surface = [], events: extraEvents, seq, steer, selected, header = {}, id = 'session-fixture-1', createdAt, idle, inbox } = {}) {
+export function makeAgent({ cwd, surface = [], events: extraEvents, seq, steer, selected, header = {}, id = 'session-fixture-1', createdAt, idle, inbox, requestHeader: request = undefined } = {}) {
   const eventMap = new Map()
   const surfaceNodes = []
   let nextSeq = 0
@@ -540,6 +563,16 @@ export function makeAgent({ cwd, surface = [], events: extraEvents, seq, steer, 
     id,
     seq: seq ?? nextSeq,
     header: { cwd, ...(createdAt === undefined ? {} : { createdAt }), ...header },
+    /**
+     * The durable routed request, as DSH's `Session.requestHeader()`: the
+     * last selection's provider/model as a `config`. `request` (an `EpochHeader`)
+     * replaces it outright — its `config.maxTokens` is a reserved output.
+     */
+    requestHeader() {
+      if (request !== undefined) return typeof request === 'function' ? request() : request
+      const route = selections.at(-1) ?? { provider: 'ollama', model: 'deepseek-v4.1-flash:1017' }
+      return { config: { ...route } }
+    },
     surface: { nodes: surfaceNodes },
     eventAt(index) {
       return eventMap.get(index)

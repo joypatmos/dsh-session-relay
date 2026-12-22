@@ -1,0 +1,627 @@
+/**
+ * The no-compaction guard (0.7.5): DSH's automatic compaction is turned away
+ * for every session in a matched workspace, so the full context stays up to
+ * the relay lines and the session hands off instead of compacting.
+ *
+ * Online trigger: compaction-basic's pressure threshold for glm-5.4 at a
+ * 512k window with a 65,536 output reservation is min(0.8 × 512k,
+ * 512k − 65,536 − 65,536) = 380,928 — below the 430k soft line — so session
+ * 9db56b9c compacted at ~380k on 2026-12-22 and never reached `relay_due`.
+ *
+ * Semantics (K3-flash R1 P1-1): DSH asks the pressure seam on *every* step.
+ * The guard therefore blocks — and records — only when DSH was about to
+ * compact for real (pressure at or above the backend's own threshold), and
+ * lets the original answer `null` below it, exactly as before.
+ * (The native schema shape of `compaction.block` is covered by
+ * native-schema.test.mjs, which loads the optional peer.)
+ */
+
+import assert from 'node:assert/strict'
+import { Readable } from 'node:stream'
+import { mkdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { test } from 'node:test'
+
+import { defaultConfig, sanitizeConfig, validateAndMerge, validateConfig } from '../src/config.js'
+import { PREFIX } from '../src/http.js'
+import { EVENT_KINDS, StatsStore } from '../src/stats.js'
+import { clock, demoConfig, fakeWebServer, makeAgent, makeCtx, message, mountPlugin, preStep, tempHome } from './helpers.mjs'
+
+const T0 = 1_766_000_000_000
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+/** The fake adapter's default route: 512k window, 65,536 reserved → threshold 380,928, budget 446,464 (the online glm-5.4 shape). */
+const ONLINE_THRESHOLD = 380_928
+const ONLINE_BUDGET = 446_464
+const BELOW = 390_000 // above the backend's line, below the plugin's soft line
+const LOW = 120_000
+/** The fake agents' default route, pinned to the online glm-5.4 shape: 512k window, 65,536 reserved. */
+const ONLINE_ROUTE = 'ollama/deepseek-v4.1-flash:1017'
+const ONLINE_MODEL_INFO = { [ONLINE_ROUTE]: { contextWindow: 512_000, defaultMaxTokens: 65_536 } }
+
+/**
+ * A compaction backend shaped like `BasicCompactionEngine`: the public
+ * `compactIfNeeded(agent, trigger, signal)` and the private `compactPressure`
+ * the model-switch branch calls directly. Every call is recorded; a block
+ * must keep the record where it was.
+ */
+class FakeEngine {
+  constructor({ withPressure = true, config } = {}) {
+    this.calls = []
+    if (config !== undefined) this.config = config
+    if (!withPressure) this.compactPressure = undefined
+  }
+
+  async compactIfNeeded(agent, trigger, signal) {
+    this.calls.push(['compactIfNeeded', agent, trigger, signal])
+    return { compacted: true, trigger }
+  }
+
+  async compactPressure(agent, header, signal, requireBelowThreshold) {
+    this.calls.push(['compactPressure', agent, header, signal, requireBelowThreshold])
+    return { compacted: true, pressure: true }
+  }
+
+  async compactRegion(start, end, agent, signal) {
+    this.calls.push(['compactRegion', start, end, agent, signal])
+    return { compacted: true, region: [start, end] }
+  }
+}
+
+function setup({ pressure = BELOW, config, engine = new FakeEngine(), modelInfo = ONLINE_MODEL_INFO, ...ctxOptions } = {}) {
+  const home = tempHome('compaction')
+  const workspace = join(home, 'ws')
+  mkdirSync(workspace, { recursive: true })
+  const time = clock(T0)
+  const made = makeCtx({ pressure, compaction: engine, modelInfo, ...ctxOptions })
+  const plugin = mountPlugin(made.ctx, demoConfig(workspace, config), { home, now: time.fn })
+  return {
+    home,
+    workspace,
+    made,
+    plugin,
+    time,
+    engine,
+    agent: (extra = {}) => makeAgent({ cwd: join(workspace, 'sub'), createdAt: T0 - 60_000, ...extra }),
+  }
+}
+
+const blockedRows = plugin => plugin.stats.recent({ limit: 100, kind: 'compaction_blocked' })
+const statusOf = env => env.made.tools.get('relay_status').execute({}, { agent: env.agent() })
+
+// ---------------------------------------------------------------------------
+// 1. Configuration
+// ---------------------------------------------------------------------------
+
+test('compaction config: on by default, boolean validation, unknown field warning, sanitize repair and merge', () => {
+  assert.equal(defaultConfig().compaction.block, true, 'the guard is on out of the box: every relay session must never compact')
+  assert.equal(EVENT_KINDS.includes('compaction_blocked'), true)
+
+  const valid = validateConfig({ compaction: { block: false } })
+  assert.equal(valid.ok, true)
+  assert.deepEqual(valid.config.compaction, { block: false })
+
+  const badType = validateConfig({ compaction: 'never' })
+  assert.equal(badType.ok, false)
+  assert.deepEqual(badType.errors.map(e => `${e.field}:${e.code}`), ['compaction:invalid_type'])
+
+  const badField = validateConfig({ compaction: { block: 'yes' } })
+  assert.equal(badField.ok, false)
+  assert.deepEqual(badField.errors.map(e => `${e.field}:${e.code}`), ['compaction.block:not_boolean'])
+
+  const unknown = validateConfig({ compaction: { block: true, extra: 1 } })
+  assert.equal(unknown.ok, true)
+  assert.deepEqual(unknown.config.compaction, { block: true })
+  assert.ok(unknown.warnings.some(w => w.field === 'compaction.extra' && w.code === 'unknown_field'))
+
+  const repaired = sanitizeConfig({ compaction: { block: 'bad' } })
+  assert.equal(repaired.ok, true)
+  assert.deepEqual(repaired.config.compaction, { block: true })
+
+  const merged = validateAndMerge(defaultConfig(), { compaction: { block: false } })
+  assert.equal(merged.ok, true)
+  assert.deepEqual(merged.config.compaction, { block: false })
+})
+
+test('a profile patch saved by 0.7.4 (no compaction key) gets the default: the guard is on after the upgrade', () => {
+  const upgraded = sanitizeConfig({ enabled: true, workspaces: [], thresholdTokens: 450_000 })
+  assert.equal(upgraded.ok, true)
+  assert.deepEqual(upgraded.config.compaction, { block: true })
+})
+
+// ---------------------------------------------------------------------------
+// 2. The guard: block only what DSH was about to do
+// ---------------------------------------------------------------------------
+
+test('above the backend line, a matched session is never compacted: all three automatic paths answer null and never reach the backend', async () => {
+  const { engine, agent } = setup({ pressure: BELOW })
+  const own = agent({ id: 'session-fixture-block-1' })
+  const signal = new AbortController().signal
+
+  assert.equal(await engine.compactIfNeeded(own, 'pressure', signal), null)
+  assert.equal(await engine.compactIfNeeded(own, 'context-overflow', signal), null)
+  assert.equal(await engine.compactPressure(own, own.session.requestHeader(), signal, true), null)
+  assert.deepEqual(engine.calls, [], 'the backend was not asked once')
+})
+
+test('below the backend line, the original runs and answers its own null: no block, and no ledger row (K3-flash R1 P1-1)', async () => {
+  // The real backend answers null below the line; this fake mirrors that so the test reads like production.
+  const realish = new FakeEngine()
+  realish.compactIfNeeded = async function (agentArg, trigger) {
+    this.calls.push(['compactIfNeeded', agentArg, trigger])
+    return null
+  }
+  realish.compactPressure = async function (agentArg, header) {
+    this.calls.push(['compactPressure', agentArg, header])
+    return null
+  }
+  const env = setup({ pressure: LOW, engine: realish })
+
+  // A step at 120k: nothing is asked of the engine yet (DSH asks on its own pre-step), nothing is recorded.
+  const decision = await preStep(env.made, {
+    agent: env.agent({ id: 'session-fixture-low-1' }),
+    messages: [message('go')],
+    turn: 1,
+    step: 1,
+    next: async () => ({ kind: 'enter', messages: [] }),
+  })
+  assert.equal(decision.kind, 'enter')
+  assert.equal(realish.calls.length, 0, 'the pre-step guard itself never asks the engine; only DSH does')
+  // DSH asks at 120k: the guard sees the backend would answer null and lets it.
+  const low = env.agent({ id: 'session-fixture-low-2' })
+  assert.equal(await realish.compactIfNeeded(low, 'pressure'), null)
+  assert.equal(realish.calls.length, 1, 'the original ran: DSH decides for itself below the line')
+  assert.equal(await realish.compactPressure(low, low.session.requestHeader()), null)
+  assert.equal(realish.calls.length, 2, 'the model-switch path too runs its original below the line')
+  assert.deepEqual(blockedRows(env.plugin), [], 'no row: nothing was turned away')
+})
+
+test('context-overflow is a compaction by proof: blocked and recorded whatever the pressure says', async () => {
+  const { engine, agent, plugin } = setup({ pressure: LOW })
+  const own = agent({ id: 'session-fixture-overflow' })
+  assert.equal(await engine.compactIfNeeded(own, 'context-overflow'), null)
+  assert.deepEqual(engine.calls, [])
+  const [row] = blockedRows(plugin)
+  assert.equal(row.meta.trigger, 'context-overflow')
+  assert.equal(row.pressureTokens, LOW)
+})
+
+test('the backend threshold is reproduced from the engine config and the model info, with a per-model override winning', async () => {
+  const engine = new FakeEngine({
+    config: {
+      thresholdRatio: 0.5, headroomTokens: 20_000,
+      modelPolicies: [{ provider: 'p', model: 'm', thresholdRatio: 0.9, headroomTokens: 10_000 }],
+    },
+  })
+  const made = makeCtx({
+    pressure: 300_000,
+    compaction: engine,
+    // window 400k, no reserved output: default policy → min(200k, 380k) = 200k; override → min(360k, 390k) = 360k.
+    modelInfo: { 'p/m': { contextWindow: 400_000, defaultMaxTokens: 0 } },
+  })
+  const home = tempHome('compaction-policy')
+  const workspace = join(home, 'ws')
+  mkdirSync(workspace, { recursive: true })
+  mountPlugin(made.ctx, demoConfig(workspace), { home, now: () => T0 })
+  const own = makeAgent({ cwd: join(workspace, 'sub'), selected: [{ provider: 'p', model: 'm' }] })
+
+  // 300k is above the default line (200k) but below the override line (360k): the override says "not yet".
+  assert.deepEqual(await engine.compactPressure(own, own.session.requestHeader()), { compacted: true, pressure: true })
+  assert.equal(engine.calls.length, 1)
+
+  // 370k is above the override line: blocked. (The guard compares the backend's
+  // own measurement, so the test moves `measure`, not the prompt pressure.)
+  made.ctx.tokenMeter.measure = () => ({ totalTokens: 370_000, surfaceTokens: 0, nodes: [] })
+  assert.equal(await engine.compactPressure(own, own.session.requestHeader()), null)
+  assert.equal(engine.calls.length, 1)
+})
+
+test('unknown model capacity blocks (fail closed) and records a row without a threshold', async () => {
+  const made = makeCtx({ pressure: LOW, compaction: new FakeEngine(), modelInfo: ONLINE_MODEL_INFO })
+  made.ctx.llm.resolveModelInfo = async () => { throw new Error('no adapter') }
+  const home = tempHome('compaction-unknown')
+  const workspace = join(home, 'ws')
+  mkdirSync(workspace, { recursive: true })
+  const plugin = mountPlugin(made.ctx, demoConfig(workspace), { home, now: () => T0 })
+  const own = makeAgent({ cwd: join(workspace, 'sub') })
+  assert.equal(await made.ctx.services.compaction.compactIfNeeded(own, 'pressure'), null)
+  const [row] = blockedRows(plugin)
+  assert.equal(row.meta.trigger, 'pressure')
+  assert.equal(row.meta.threshold, undefined, 'nothing was measured against')
+  assert.equal(row.meta.unverified, true, 'the row says the verdict rested on no measurement')
+})
+
+test('K3-flash R2 P1-1: the verdict uses the backend\'s own measurement, not the last prompt — a crossing step is blocked at the entry, never at the sink', async () => {
+  // The last successful prompt was 370k (below the 380,928 line); the backend's
+  // measurement for the next request — that prompt plus its answer and this
+  // step's input — is already 390k. A guard that compared the prompt would let
+  // the original run, the backend would reach compactRegion, our sink would
+  // answer null, and the backend's retry loop would throw (on the model-switch
+  // path: MODEL_SWITCH_COMPACTION_FAILED). The guard must decide on `measure`.
+  const made = makeCtx({ pressure: 370_000, measure: 390_000, compaction: new FakeEngine(), modelInfo: ONLINE_MODEL_INFO })
+  const home = tempHome('compaction-measure')
+  const workspace = join(home, 'ws')
+  mkdirSync(workspace, { recursive: true })
+  const plugin = mountPlugin(made.ctx, demoConfig(workspace), { home, now: () => T0 })
+  const own = makeAgent({ cwd: join(workspace, 'sub') })
+  const engine = made.ctx.services.compaction
+  const header = own.session.requestHeader()
+
+  assert.equal(await engine.compactIfNeeded(own, 'pressure'), null, 'step pressure: blocked at the entry')
+  assert.equal(await engine.compactPressure(own, header), null, 'model switch: blocked at the entry, no throw')
+  assert.deepEqual(engine.calls, [], 'the backend — and so its retry loop — was never entered')
+  const rows = blockedRows(plugin)
+  assert.deepEqual(rows.map(row => row.meta.trigger).sort(), ['model-switch', 'pressure'], 'one row per trigger, no `region` row')
+  for (const row of rows) {
+    assert.equal(row.meta.threshold, ONLINE_THRESHOLD)
+    assert.equal(row.meta.measured, 390_000, 'the measurement the verdict was made on')
+    assert.notEqual(row.meta.unverified, true)
+    assert.equal(row.pressureTokens, 370_000, 'the ledger still carries the prompt figure for the reader')
+  }
+})
+
+test('K3-flash R2 P1-1 (reverse): a prompt above the line but a measurement below it is DSH\'s own null — no block, no row', async () => {
+  // After a manual /compact or an image offload the surface shrinks; the last
+  // prompt figure can sit above the line while the next request measures below.
+  // The backend would answer null; so must the guard, without recording.
+  const made = makeCtx({ pressure: 390_000, measure: 370_000, compaction: new FakeEngine(), modelInfo: ONLINE_MODEL_INFO })
+  const home = tempHome('compaction-measure-rev')
+  const workspace = join(home, 'ws')
+  mkdirSync(workspace, { recursive: true })
+  const plugin = mountPlugin(made.ctx, demoConfig(workspace), { home, now: () => T0 })
+  const own = makeAgent({ cwd: join(workspace, 'sub') })
+  const engine = made.ctx.services.compaction
+  assert.equal((await engine.compactIfNeeded(own, 'pressure')).compacted, true, 'the original ran')
+  assert.equal(engine.calls.length, 1)
+  assert.deepEqual(blockedRows(plugin), [])
+})
+
+test('every other session reaches the backend untouched, with the same arguments', async () => {
+  const { engine } = setup({ pressure: BELOW })
+  const elsewhere = makeAgent({ cwd: join(tempHome('elsewhere'), 'sub') })
+  const signal = new AbortController().signal
+  const header = elsewhere.session.requestHeader()
+
+  assert.deepEqual(await engine.compactIfNeeded(elsewhere, 'pressure', signal), { compacted: true, trigger: 'pressure' })
+  assert.deepEqual(await engine.compactPressure(elsewhere, header, signal, true), { compacted: true, pressure: true })
+  assert.equal(engine.calls.length, 2)
+  assert.equal(engine.calls[0][1], elsewhere)
+  assert.equal(engine.calls[0][2], 'pressure')
+  assert.equal(engine.calls[0][3], signal)
+  assert.equal(engine.calls[1][1], elsewhere)
+  assert.equal(engine.calls[1][2], header)
+  assert.equal(engine.calls[1][3], signal)
+  assert.equal(engine.calls[1][4], true)
+})
+
+test('the guard stays out of the way when compaction.block is false, when the plugin is disabled, or for an excluded subagent', async () => {
+  const off = setup({ config: { compaction: { block: false } } })
+  assert.equal((await off.engine.compactIfNeeded(off.agent(), 'pressure')).compacted, true)
+  assert.equal(off.engine.calls.length, 1)
+
+  const disabled = setup({ config: { enabled: false } })
+  assert.equal((await disabled.engine.compactIfNeeded(disabled.agent(), 'pressure')).compacted, true)
+
+  // A subagent in the same workspace keeps DSH's compaction (it may be the worker).
+  const excluded = setup()
+  const subagent = excluded.agent({ id: 'session-fixture-sub', header: { parentSession: 'session-fixture-lead', origin: 'subagent' } })
+  assert.equal((await excluded.engine.compactIfNeeded(subagent, 'pressure')).compacted, true)
+  assert.deepEqual(blockedRows(excluded.plugin), [])
+  // …unless subagents are not excluded, in which case the block applies to them too.
+  const included = setup({ config: { excludeSubagents: false } })
+  const subagent2 = included.agent({ id: 'session-fixture-sub-2', header: { parentSession: 'session-fixture-lead', origin: 'subagent' } })
+  assert.equal(await included.engine.compactIfNeeded(subagent2, 'pressure'), null)
+})
+
+test('a direct compactRegion on a matched session is blocked by the sink and recorded as `region`; elsewhere it runs', async () => {
+  const { engine, agent, plugin } = setup()
+  const own = agent({ id: 'session-fixture-region' })
+  assert.equal(await engine.compactRegion(10, 20, own), null)
+  const elsewhere = makeAgent({ cwd: join(tempHome('elsewhere-9'), 'sub') })
+  assert.deepEqual(await engine.compactRegion(10, 20, elsewhere), { compacted: true, region: [10, 20] })
+  assert.equal(engine.calls.length, 1)
+  const [row] = blockedRows(plugin)
+  assert.equal(row.meta.trigger, 'region')
+  assert.equal(row.meta.method, 'compactRegion', 'the sink names itself')
+  assert.equal(row.meta.unverified, true, 'a sink block is never a measured verdict')
+})
+
+test('each turned-away trigger is one ledger row with the first-block pressure, the backend threshold and the route; repeats write nothing', async () => {
+  const { engine, agent, plugin, made, workspace } = setup({
+    pressure: BELOW,
+    modelInfo: { ...ONLINE_MODEL_INFO, '智谱-glm-a/glm-5.4': { contextWindow: 512_000, defaultMaxTokens: 65_536 } },
+  })
+  const own = agent({ id: 'session-fixture-block-ledger', selected: [{ provider: '智谱-glm-a', model: 'glm-5.4' }] })
+
+  await engine.compactIfNeeded(own, 'pressure')
+  await engine.compactPressure(own, own.session.requestHeader())
+  await engine.compactIfNeeded(own, 'context-overflow')
+  // A hundred steps above the line: the same triggers again, at a higher pressure.
+  made.ctx.tokenMeter.contextPressure = () => ({ pressureTokens: 420_000, contextWindow: 512_000 })
+  await engine.compactIfNeeded(own, 'pressure')
+  await engine.compactIfNeeded(own, 'pressure')
+  await engine.compactPressure(own, own.session.requestHeader())
+
+  const rows = blockedRows(plugin)
+  assert.equal(rows.length, 3, 'one row per session and trigger')
+  assert.deepEqual(rows.map(row => row.meta.trigger).sort(), ['context-overflow', 'model-switch', 'pressure'])
+  for (const row of rows) {
+    assert.match(row.key, /^compaction_blocked#session-fixture-block-ledger#/)
+    assert.equal(row.sessionId, 'session-fixture-block-ledger')
+    assert.equal(row.workspaceId, 'demo')
+    assert.equal(row.cwd, join(workspace, 'sub'))
+    assert.equal(row.pressureTokens, BELOW, 'the pressure of the first block, not of the latest')
+    assert.equal(row.provider, '智谱-glm-a')
+    assert.equal(row.model, 'glm-5.4')
+    assert.equal(row.origin, 'live')
+    assert.match(row.id, UUID)
+  }
+  assert.equal(rows.find(row => row.meta.trigger === 'pressure').meta.threshold, ONLINE_THRESHOLD, 'the backend line the block was measured against')
+  assert.equal(rows.find(row => row.meta.trigger === 'context-overflow').meta.threshold, undefined, 'overflow is a compaction by proof: no threshold to name')
+  assert.deepEqual(rows.map(row => row.meta.method).sort(), ['compactIfNeeded', 'compactIfNeeded', 'compactPressure'], 'each row names the entry that was blocked')
+  assert.equal(rows.find(row => row.meta.trigger === 'model-switch').meta.method, 'compactPressure')
+  // The session view counts the blocks, and the summary totals them.
+  const session = plugin.stats.allSessions().find(item => item.id === 'session-fixture-block-ledger')
+  assert.equal(session.compactionBlocked, 3)
+  assert.equal(plugin.stats.aggregate({ range: 'all' }).totals.compactionBlocked, 3)
+  // Nothing else was written for the session: no relay_due below the hard line.
+  assert.equal(plugin.stats.recent({ limit: 100, kind: 'relay_due' }).length, 0)
+})
+
+test('a ledger failure never reaches the caller: the block stands and the model-switch path still answers null (K3-flash R1 P1-2)', async () => {
+  const { engine, agent, plugin, made } = setup()
+  const own = agent({ id: 'session-fixture-ledger-throw' })
+  plugin.stats.append = () => { throw new Error('EACCES: events.jsonl') }
+  plugin.stats.has = () => { throw new Error('EACCES: events.jsonl') }
+  await assert.doesNotReject(() => engine.compactPressure(own, own.session.requestHeader()), 'the model-switch path must not see the ledger error')
+  await assert.doesNotReject(() => engine.compactIfNeeded(own, 'pressure'))
+  assert.deepEqual(engine.calls, [])
+  assert.ok(made.calls.warnings.some(message => message.includes('compaction_blocked ledger write failed')), 'warned once')
+})
+
+// ---------------------------------------------------------------------------
+// 3. The wrap itself
+// ---------------------------------------------------------------------------
+
+test('relay_status and /state report the guard: the switch, whether an engine was found, and which methods are wrapped', async () => {
+  const origin = 'http://127.0.0.1:54216'
+  const { made, plugin, agent } = setup({ webServer: fakeWebServer({ origin }) })
+  const own = agent({ id: 'session-fixture-status' })
+  const status = await made.tools.get('relay_status').execute({}, { agent: own })
+  assert.deepEqual(status.compaction, { block: true, engine: true, methods: ['compactIfNeeded', 'compactPressure', 'compactRegion'] })
+
+  const state = await call(plugin.router, 'GET', `${PREFIX}/state`)
+  assert.equal(state.status, 200)
+  assert.deepEqual(state.json().compaction, { block: true, engine: true, methods: ['compactIfNeeded', 'compactPressure', 'compactRegion'] })
+  assert.deepEqual(state.json().config.compaction, { block: true })
+})
+
+test('a backend without the private model-switch method is wrapped on its public seam and the sink, and says so once', async () => {
+  const { engine, agent, made } = setup({ engine: new FakeEngine({ withPressure: false }) })
+  assert.equal(await engine.compactIfNeeded(agent(), 'pressure'), null)
+  assert.deepEqual(engine.calls, [])
+  assert.deepEqual((await statusOf(setup({ engine: new FakeEngine({ withPressure: false }) }))).compaction, { block: true, engine: true, methods: ['compactIfNeeded', 'compactRegion'] })
+  assert.ok(made.calls.warnings.some(message => message.includes('no compactPressure')), 'the missing switch path is announced')
+})
+
+test('a cordis traceable proxy is unwrapped: the wrap lands on the instance and the proxy keeps working', async () => {
+  const engine = new FakeEngine()
+  const ORIGINAL = Symbol.for('cordis.original')
+  const proxy = new Proxy(engine, {
+    get: (target, prop, receiver) => (prop === ORIGINAL ? target : Reflect.get(target, prop, receiver)),
+     set: (target, prop, value, receiver) => Reflect.set(target, prop, value, receiver),
+   })
+  const { agent } = setup({ engine: proxy })
+  const own = agent()
+  assert.equal(await proxy.compactIfNeeded(own, 'pressure'), null, 'through the proxy, the instance wrapper is hit')
+  assert.equal(Object.prototype.hasOwnProperty.call(engine, 'compactIfNeeded'), true, 'the wrap is an own property of the instance')
+  assert.deepEqual(engine.calls, [])
+})
+
+test('an engine that loads after the plugin is wrapped when it appears; no engine at all leaves the guard idle', async () => {
+  const home = tempHome('compaction-late')
+  const workspace = join(home, 'ws')
+  mkdirSync(workspace, { recursive: true })
+  const engine = new FakeEngine()
+  const made = makeCtx({ pressure: BELOW, modelInfo: ONLINE_MODEL_INFO })
+  const plugin = mountPlugin(made.ctx, demoConfig(workspace), { home, now: () => T0 })
+  const own = makeAgent({ cwd: join(workspace, 'sub') })
+  // Before the engine: nothing is wrapped, the status says so.
+  assert.deepEqual((await made.tools.get('relay_status').execute({}, { agent: own })).compaction, { block: true, engine: false, methods: [] })
+  made.ctx.services.compaction = engine
+  made.flushInjects()
+  assert.equal(await engine.compactIfNeeded(own, 'pressure'), null)
+  assert.deepEqual((await made.tools.get('relay_status').execute({}, { agent: own })).compaction, { block: true, engine: true, methods: ['compactIfNeeded', 'compactPressure', 'compactRegion'] })
+
+  // No compaction backend at all (a DSH without compaction-basic): the guard stays idle.
+  const bareHome = tempHome('compaction-bare')
+  const bareWorkspace = join(bareHome, 'ws')
+  mkdirSync(bareWorkspace, { recursive: true })
+  const bare = makeCtx({ pressure: BELOW, modelInfo: ONLINE_MODEL_INFO })
+  mountPlugin(bare.ctx, demoConfig(bareWorkspace), { home: bareHome, now: () => T0 })
+  const bareAgent = makeAgent({ cwd: join(bareWorkspace, 'sub') })
+  assert.deepEqual((await bare.tools.get('relay_status').execute({}, { agent: bareAgent })).compaction, { block: true, engine: false, methods: [] })
+  const relay = await preStep(bare, { agent: bareAgent, messages: [message('go')], next: async () => ({ kind: 'enter', messages: [] }) })
+  assert.equal(relay.kind, 'enter', 'the step is not disturbed')
+})
+
+test('dispose restores the backend, and a remount never stacks a second wrapper on the same engine', async () => {
+  const { made, engine, agent } = setup()
+  const own = agent()
+  assert.equal(await engine.compactIfNeeded(own, 'pressure'), null)
+  assert.equal(Object.prototype.hasOwnProperty.call(engine, 'compactIfNeeded'), true, 'the wrap is an own property over the prototype method')
+
+  await made.runEffects()
+  assert.equal(Object.prototype.hasOwnProperty.call(engine, 'compactIfNeeded'), false, 'the prototype method is back')
+  assert.equal((await engine.compactIfNeeded(own, 'pressure')).compacted, true)
+  assert.equal(engine.calls.length, 1)
+
+  // A second mount over an engine an earlier mount wrapped but did not release
+  // (the symbol record is still there): the stale wrap is restored first.
+  const first = setup()
+  const second = makeCtx({ pressure: BELOW, compaction: first.engine, modelInfo: ONLINE_MODEL_INFO })
+  mountPlugin(second.ctx, demoConfig(first.workspace), { home: tempHome('compaction-remount'), now: () => T0 })
+  const elsewhere = makeAgent({ cwd: join(tempHome('elsewhere-2'), 'sub') })
+  assert.equal((await first.engine.compactIfNeeded(elsewhere, 'pressure')).compacted, true)
+  assert.equal(first.engine.calls.length, 1, 'one call reaches one original: no wrapper is nested inside another')
+  assert.equal(await first.engine.compactIfNeeded(first.agent(), 'pressure'), null)
+  assert.equal(first.engine.calls.length, 1)
+})
+
+test('own-property methods of the backend are restored as their own properties with their descriptor', async () => {
+  const engine = new FakeEngine()
+  const original = engine.compactIfNeeded
+  Object.defineProperty(engine, 'compactIfNeeded', { value: original, writable: true, enumerable: true, configurable: true })
+  const { made, agent } = setup({ engine })
+  assert.equal(await engine.compactIfNeeded(agent(), 'pressure'), null)
+  await made.runEffects()
+  assert.equal(Object.prototype.hasOwnProperty.call(engine, 'compactIfNeeded'), true)
+  assert.equal(engine.compactIfNeeded, original)
+})
+
+test('a frozen engine is not wrapped, says so once, and reports engine: false rather than claiming a wrap', async () => {
+  const engine = Object.freeze(new FakeEngine())
+  const { agent, made } = setup({ engine })
+  // Frozen: defineProperty throws, the guard stays honest.
+  assert.equal((await made.tools.get('relay_status').execute({}, { agent: agent() })).compaction.engine, false)
+  assert.ok(made.calls.warnings.some(message => message.includes('refused the wrap')), 'announced once')
+})
+
+test('a hot toggle of compaction.block is honoured on the very next call', async () => {
+  const { engine, agent, plugin } = setup()
+  const own = agent()
+  assert.equal(await engine.compactIfNeeded(own, 'pressure'), null)
+  await plugin.saveConfig({ compaction: { block: false } })
+  assert.equal((await engine.compactIfNeeded(own, 'pressure')).compacted, true)
+  await plugin.saveConfig({ compaction: { block: true } })
+  assert.equal(await engine.compactIfNeeded(own, 'pressure'), null)
+})
+
+test('a manual /compact (compactNow) is not touched by the guard', async () => {
+  const engine = new FakeEngine()
+  engine.compactNow = async function (agentArg) {
+    this.calls.push(['compactNow', agentArg])
+    return { compacted: true, now: true }
+  }
+  const { agent } = setup({ engine })
+  assert.deepEqual(await engine.compactNow(agent()), { compacted: true, now: true })
+  assert.equal(engine.calls.length, 1)
+})
+
+// ---------------------------------------------------------------------------
+// 4. The budget-aware relay line (K3-flash R1 P1-3)
+// ---------------------------------------------------------------------------
+
+test('with compaction blocked, a hard line above the model message budget is capped: relay_due arrives at the budget, and the finding is reported', async () => {
+  const env = setup({ pressure: 447_000 })
+  const session = env.agent({ id: 'session-fixture-budget' })
+  const decision = await preStep(env.made, {
+    agent: session,
+    messages: [message('continue')],
+    turn: 1,
+    step: 1,
+    next: async () => ({ kind: 'enter', messages: [message('continue')] }),
+  })
+  const notices = decision.messages.filter(item => item.source?.kind === 'session-relay')
+  assert.equal(notices.length, 1, '447k is below the 450k hard line but above the 446,464 budget: the capped line fires')
+  const text = notices[0].content[0].text
+  assert.match(text, /446,464/)
+  assert.match(text, /已按预算 446,464 提前触发/)
+  const [row] = env.plugin.stats.recent({ limit: 10, kind: 'relay_due' })
+  assert.equal(row.budgetTokens, 446_464)
+  assert.equal(row.relayLineTokens, 446_464)
+  assert.equal(row.meta.budgetCapped, true)
+  // relay_status and /state carry the finding.
+  const status = await env.made.tools.get('relay_status').execute({}, { agent: session })
+  assert.deepEqual(status.budget, { budget: 446_464, over: { hard: 450_000, emergency: 480_000 } })
+  assert.equal(status.state, 'RELAY_DUE', 'K3-flash R2 P3: the state agrees with the line relay_due actually fires at')
+  assert.equal(status.relayLineTokens, 446_464, 'the effective line is reported')
+  assert.equal(status.projectedTokens, 447_000, 'the measurement the state was judged on')
+  assert.equal(status.thresholdTokens, 450_000, 'the configured line is still reported as configured')
+  const state = await call(env.plugin.router, 'GET', `${PREFIX}/state`)
+  assert.deepEqual(state.json().budget, { budget: 446_464, over: { hard: 450_000, emergency: 480_000 } })
+  // The finding is per session: another session of the same mount whose lines
+  // fit its budget reports none (K3-flash R2 P3), whatever ran before it.
+  const roomy = env.agent({ id: 'session-fixture-budget-roomy', selected: [{ provider: 'big', model: 'model' }] })
+  env.made.ctx.llm.resolveModelInfo = async () => ({ context: { contextWindow: 4_000_000 }, defaultMaxTokens: 65_536 })
+  assert.equal((await env.made.tools.get('relay_status').execute({}, { agent: roomy })).budget, null)
+  // The default lines fit the budget → no finding and no cap.
+  const fits = setup({ pressure: 440_000, config: { thresholdTokens: 440_000, emergencyThresholdTokens: 445_000, softThresholdTokens: 430_000 } })
+  const fitsDecision = await preStep(fits.made, { agent: fits.agent({ id: 'session-fixture-fits' }), messages: [message('go')], next: async () => ({ kind: 'enter', messages: [] }) })
+  assert.equal(fitsDecision.messages.filter(item => item.source?.kind === 'session-relay').length, 1, 'at the configured 440k line, uncapped')
+  assert.equal((await fits.made.tools.get('relay_status').execute({}, { agent: fits.agent() })).budget, null)
+  // With compaction.block off, the configured line stands as before and no budget is read.
+  const off = setup({ pressure: 447_000, config: { compaction: { block: false } } })
+  const offDecision = await preStep(off.made, { agent: off.agent({ id: 'session-fixture-off' }), messages: [message('go')], next: async () => ({ kind: 'enter', messages: [] }) })
+  assert.equal(offDecision.messages.filter(item => item.source?.kind === 'session-relay').length, 0, 'below 450k: no relay_due when the guard is off')
+})
+
+test('with compaction blocked the session reaches the hard line and gets the relay notice: handoff, not compaction', async () => {
+  const { made, engine, agent, plugin } = setup({ pressure: BELOW })
+  const own = agent({ id: 'session-fixture-handoff' })
+  // Step N: DSH asks at 390k (above its 380,928 line) — turned away.
+  assert.equal(await engine.compactIfNeeded(own, 'pressure'), null)
+  // The context keeps growing to the hard line: the next step carries relay_due.
+  made.ctx.tokenMeter.contextPressure = () => ({ pressureTokens: 452_000, contextWindow: 512_000 })
+  made.ctx.tokenMeter.measure = () => ({ totalTokens: 452_000, surfaceTokens: 0, nodes: [] })
+  const userMsg = message('continue')
+  const decision = await preStep(made, {
+    agent: own,
+    messages: [userMsg],
+    turn: 1,
+    step: 2,
+    next: async () => ({ kind: 'enter', messages: [userMsg] }),
+  })
+  const notices = decision.messages.filter(item => item.source?.kind === 'session-relay')
+  assert.equal(notices.length, 1)
+  assert.match(notices[0].content[0].text, /\[SESSION-RELAY\]/)
+  assert.match(notices[0].content[0].text, /452,000/)
+  assert.equal(plugin.stats.recent({ limit: 100, kind: 'relay_due' }).length, 1)
+  assert.equal(blockedRows(plugin).length, 1)
+})
+
+test('StatsStore: compaction_blocked is a known kind counted per session and in the summary, with scalar meta only', () => {
+  const stats = new StatsStore({ dataDir: join(tempHome('stats-compaction'), 'data'), now: () => T0 })
+  const appended = stats.append({
+    kind: 'compaction_blocked', key: 'compaction_blocked#s1#pressure', sessionId: 's1', workspaceId: 'demo', cwd: '/w',
+    pressureTokens: BELOW, provider: 'p', model: 'm', meta: { trigger: 'pressure', threshold: ONLINE_THRESHOLD, nested: { a: 1 }, long: 'x'.repeat(500) },
+  })
+  assert.equal(appended, true)
+  assert.equal(stats.append({ kind: 'compaction_blocked', key: 'compaction_blocked#s1#pressure', sessionId: 's1' }), false, 'the key dedupes')
+  const [row] = stats.recent({ limit: 10, kind: 'compaction_blocked' })
+  assert.equal(row.meta.trigger, 'pressure')
+  assert.equal(row.meta.threshold, ONLINE_THRESHOLD)
+  assert.equal(row.meta.nested, undefined, 'object meta never reaches the ledger')
+  assert.ok(row.meta.long.length <= 200)
+  assert.equal(stats.allSessions()[0].compactionBlocked, 1)
+  assert.equal(stats.aggregate({ range: 'all' }).totals.compactionBlocked, 1)
+  assert.equal(stats.aggregate({ range: 'all' }).sessions[0].compactionBlocked, 1)
+})
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/** Drive `handler` with a fake request and response (the api.test.mjs shape). */
+async function call(handler, method, path, { body, headers = {} } = {}) {
+  const req = Readable.from(body === undefined ? [] : [Buffer.isBuffer(body) ? body : Buffer.from(body)])
+  req.url = path
+  req.method = method
+  req.headers = { host: '127.0.0.1:54216', ...headers }
+  req.socket = { encrypted: false }
+  const res = {
+    headersSent: false,
+    status: 0,
+    headers: {},
+    text: '',
+    writeHead(status, heads) {
+      this.status = status
+      this.headers = heads
+    },
+    end(text) {
+      this.text = String(text ?? '')
+      this.headersSent = true
+    },
+  }
+  await handler(req, res)
+  return { status: res.status, headers: res.headers, text: res.text, json: () => JSON.parse(res.text) }
+}

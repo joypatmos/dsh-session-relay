@@ -446,7 +446,7 @@ test('buildConfigSchema mirrors the semantic bounds (verified against the real s
   })
   const schema = buildConfigSchema(Schema)
   assert.equal(typeof schema, 'object')
-  assert.equal(calls.filter(call => call === 'volatile()').length, 17, 'every top-level field is volatile')
+  assert.equal(calls.filter(call => call === 'volatile()').length, 18, 'every top-level field is volatile')
   assert.ok(calls.includes('step(1000)') && calls.includes('min(10000)') && calls.includes('max(1048576)'))
   assert.ok(calls.includes('pattern(^[A-Za-z0-9._-]{1,64}$)'))
 })

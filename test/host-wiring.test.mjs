@@ -122,7 +122,7 @@ test('apply hands cordis a mountable plugin: route, tools and listeners on a min
   assert.equal(result, undefined, 'the mounted API is reached through mount(), not through the plugin body')
 
   // One injection, of exactly the web server, owning the prefix route.
-  assert.deepEqual(made.injects.map(record => record.names), [['webServer']])
+  assert.deepEqual(made.injects.map(record => record.names), [['webServer'], ['compaction']])
   const route = routeOf(server)
   assert.equal(typeof route.handler, 'function')
   assert.equal(server.routes.length, 1)
@@ -178,7 +178,7 @@ test('a web server that appears later gets the route; the plugin is usable meanw
   const made = makeCtx({ pressure: 460_000 })
   const { home, workspace } = world('wiring-late')
   withEnv('DSH_HOME', home, () => entry.apply(made.ctx, demoConfig(workspace)))
-  assert.deepEqual(made.injects.map(record => [record.names, record.scope === null]), [[['webServer'], true]], 'the injection waits for the service')
+  assert.deepEqual(made.injects.map(record => [record.names, record.scope === null]), [[['webServer'], true], [['compaction'], true]], 'the injection waits for the service')
   assert.equal(made.effects.length, 1, 'only the plugin own effect exists so far')
   assert.deepEqual([...made.tools.keys()], TOOL_NAMES, 'tools do not depend on the web server')
   assert.equal(relayNotices(await preStep(made, { agent: makeAgent({ cwd: workspace }) })).length, 1)

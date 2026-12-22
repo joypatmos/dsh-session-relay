@@ -1132,8 +1132,10 @@ describe('client.js: locale dictionaries', () => {
     const literal = [...code.matchAll(/\bt\('([^']+)'/g)].map(match => match[1])
     const groups = {
       'range.': ['24h', '7d', '30d', 'all'],
-      'kind.': ['relay_due', 'bootstrap_grant', 'workspace_grant', 'bootstrap_seen', 'failover', 'failover_scheduled', 'failover_resume', 'reviewer_pick', 'handoff_seen', 'decision_nudge', 'route_switch'],
+      'kind.': ['relay_due', 'bootstrap_grant', 'workspace_grant', 'bootstrap_seen', 'failover', 'failover_scheduled', 'failover_resume', 'reviewer_pick', 'handoff_seen', 'decision_nudge', 'route_switch', 'compaction_blocked'],
       'resumeTrigger.': ['idle', 'created', 'mount', 'timer'],
+      'compactionTrigger.': ['pressure', 'context-overflow', 'model-switch', 'region'],
+      'compactionMethod.': ['compactIfNeeded', 'compactPressure', 'compactRegion'],
       'routeSource.': ['auto', 'tool'],
       'routeRefused.': ['locked', 'not-in-chain', 'effort', 'unregistered'],
       'routeTrigger.': ['first-step', 'route-off-chain', 'route-closed', 'route-unknown'],
@@ -2340,7 +2342,7 @@ describe('client.js: full access (read-only host authorization)', () => {
     try {
       let tree = await openTab(own, 'ledger')
       const filter = byProp(tree, 'name', 'ledger.kind')[0]
-      assert.deepEqual(filter.children.map(text), ['全部类型', '接力触发', '提权', '工作区提权', 'bootstrap（日志）', '故障转移', '等待额度恢复', '切换后续跑', '选定复核方', '交接记录', '决策催办', '路由切换'])
+      assert.deepEqual(filter.children.map(text), ['全部类型', '接力触发', '提权', '工作区提权', 'bootstrap（日志）', '故障转移', '等待额度恢复', '切换后续跑', '选定复核方', '交接记录', '决策催办', '路由切换', '拦截压缩'])
       const rows = byType(byClass(tree, 'sr-table')[1], 'tbody')[0].children
       assert.equal(rows.length, 8)
       const row = rows.find(node => flatText(node).includes('工作区提权'))

@@ -71,7 +71,7 @@ window.__ModuleLoader__.load({
     const STRATEGIES = ['first-available', 'priority']
     const LEAD_STRATEGIES = ['inherit', 'lock', 'availability', 'round-robin']
     const MATCH_KINDS = ['path', 'project-id']
-    const EVENT_KINDS = ['relay_due', 'bootstrap_grant', 'workspace_grant', 'bootstrap_seen', 'failover', 'failover_scheduled', 'failover_resume', 'reviewer_pick', 'handoff_seen', 'decision_nudge', 'route_switch']
+    const EVENT_KINDS = ['relay_due', 'bootstrap_grant', 'workspace_grant', 'bootstrap_seen', 'failover', 'failover_scheduled', 'failover_resume', 'reviewer_pick', 'handoff_seen', 'decision_nudge', 'route_switch', 'compaction_blocked']
     const THRESHOLD_KEYS = ['softThresholdTokens', 'thresholdTokens', 'emergencyThresholdTokens']
 
     /** Bounds mirrored from the host (src/config.js `LIMITS`). */
@@ -146,6 +146,7 @@ window.__ModuleLoader__.load({
         ],
       },
       decision: { enabled: true, enforce: true },
+      compaction: { block: true },
       stats: { retentionDays: 180, maxSessions: 2_000, rescanMinutes: 5, autoBackfill: true },
       ui: { refreshMs: 15_000 },
     })
@@ -161,6 +162,7 @@ window.__ModuleLoader__.load({
       lead: ['strategy', 'candidates'],
       worker: ['enabled', 'effort', 'candidates'],
       decision: ['enabled', 'enforce'],
+      compaction: ['block'],
       stats: ['retentionDays', 'maxSessions', 'rescanMinutes', 'autoBackfill'],
       ui: ['refreshMs'],
     })
@@ -881,6 +883,7 @@ window.__ModuleLoader__.load({
       'kind.handoff_seen': '交接记录',
       'kind.decision_nudge': '决策催办',
       'kind.route_switch': '路由切换',
+      'kind.compaction_blocked': '拦截压缩',
       'event.relayDue': '压力 {pressure} ≥ 硬线 {hard}',
       'event.relayDueEmergency': '压力 {pressure} ≥ 紧急线（硬线 {hard}）',
       'event.bootstrapGrant': '已授予完全访问：{handoff} · 复核 {reviewer} · 结论 {verdict}',
@@ -909,6 +912,15 @@ window.__ModuleLoader__.load({
       'event.reviewerPick': '选定复核方 {route}（策略 {strategy}）',
       'event.handoffSeen': '交接文件 {handoff}',
       'event.decisionNudge': '第 {turn} 回合未向用户提出决策，已催办',
+      'event.compactionBlocked': '{trigger}压缩已拦截（{method}），后端阈值 {threshold}，上下文 {pressure} tokens 完整保留，到线后 handoff',
+      'compactionTrigger.pressure': '步间压力',
+      'compactionTrigger.context-overflow': '溢出恢复',
+      'compactionTrigger.model-switch': '模型切换',
+      'compactionTrigger.region': '压缩区间',
+      'compactionMethod.compactIfNeeded': '公开入口',
+      'compactionMethod.compactPressure': '模型切换入口',
+      'compactionMethod.compactRegion': '压缩汇点',
+      'compactionUnverified': '（未实测，fail-closed）',
       'event.session': '会话 {id}',
       'event.originBackfill': '回填',
 
@@ -1095,6 +1107,8 @@ window.__ModuleLoader__.load({
       'settings.decisionHint': '命中工作区的会话每回合首步注入约束：需拍板事项必须调用 ask_user_question 给选项',
       'settings.decisionEnforceTitle': '回合末催办（decision gate）',
       'settings.decisionEnforceHint': '回合末检查终态：未以「已完成，无需决策」收尾时催办一次；关闭后仅注入规则，不催办',
+      'settings.compactionTitle': '禁止上下文压缩（只允许 handoff）',
+      'settings.compactionHint': '命中工作区的会话不再自动压缩：DSH 的步间压力 / 模型切换 / 溢出恢复三条压缩路径全部拦下，完整上下文保留到接力线并写 handoff；手动 /compact 仍可用；每次拦截记入台账',
       'settings.rescanMinutes': '重扫间隔（分钟）',
       'settings.rescanHint': '0 表示只在启动后回填一次',
       'settings.retentionDays': '保留天数',
@@ -1296,6 +1310,7 @@ window.__ModuleLoader__.load({
       'kind.handoff_seen': 'Handoff',
       'kind.decision_nudge': 'Decision nudge',
       'kind.route_switch': 'Route switch',
+      'kind.compaction_blocked': 'Compaction blocked',
       'event.relayDue': 'Pressure {pressure} ≥ hard line {hard}',
       'event.relayDueEmergency': 'Pressure {pressure} ≥ emergency line (hard line {hard})',
       'event.bootstrapGrant': 'Full access granted: {handoff} · reviewer {reviewer} · verdict {verdict}',
@@ -1324,6 +1339,15 @@ window.__ModuleLoader__.load({
       'event.reviewerPick': 'Reviewer picked: {route} (strategy {strategy})',
       'event.handoffSeen': 'Handoff {handoff}',
       'event.decisionNudge': 'Turn {turn} ended without a user decision; nudge sent',
+      'event.compactionBlocked': '{trigger} compaction turned away ({method}) against the backend line {threshold}; the {pressure}-token context stays whole for the handoff',
+      'compactionTrigger.pressure': 'Step-boundary pressure',
+      'compactionTrigger.context-overflow': 'Overflow recovery',
+      'compactionTrigger.model-switch': 'Model-switch',
+      'compactionTrigger.region': 'Compaction region',
+      'compactionMethod.compactIfNeeded': 'public seam',
+      'compactionMethod.compactPressure': 'model-switch seam',
+      'compactionMethod.compactRegion': 'compaction sink',
+      'compactionUnverified': ' (not measured; failed closed)',
       'event.session': 'session {id}',
       'event.originBackfill': 'backfill',
 
@@ -1510,6 +1534,8 @@ window.__ModuleLoader__.load({
       'settings.decisionHint': 'Injects a rule on the first step of each turn in matched workspaces: decisions must use ask_user_question',
       'settings.decisionEnforceTitle': 'Turn-end decision nudge',
       'settings.decisionEnforceHint': 'Checks the turn\'s terminal text: nudges once unless it ends exactly with the completion line; when off, only injects the rule',
+      'settings.compactionTitle': 'Never compact (hand off instead)',
+      'settings.compactionHint': 'Matched sessions are never compacted automatically: step-boundary pressure, model-switch pressure and overflow recovery are all turned away, the full context stays up to the relay lines and the session writes a handoff; a manual /compact still works; every block is a ledger row',
       'settings.rescanMinutes': 'Rescan interval (minutes)',
       'settings.rescanHint': '0 means once after start only',
       'settings.retentionDays': 'Retention (days)',
@@ -2881,7 +2907,11 @@ window.__ModuleLoader__.load({
               columns.map(column => h('td', { key: column.key, className: column.num === true ? 'sr-cell-num' : undefined }, column.render ? column.render(row, index) : null)))))))
     }
 
-    const KIND_TONES = { relay_due: 'warn', bootstrap_grant: 'ok', workspace_grant: 'ok', bootstrap_seen: 'idle', failover: 'err', failover_scheduled: 'warn', failover_resume: 'ok', reviewer_pick: 'brand', handoff_seen: 'idle', decision_nudge: 'warn', route_switch: 'brand' }
+    const KIND_TONES = { relay_due: 'warn', bootstrap_grant: 'ok', workspace_grant: 'ok', bootstrap_seen: 'idle', failover: 'err', failover_scheduled: 'warn', failover_resume: 'ok', reviewer_pick: 'brand', handoff_seen: 'idle', decision_nudge: 'warn', route_switch: 'brand', compaction_blocked: 'warn' }
+    /** The `meta.trigger` values a `compaction_blocked` row carries. */
+    const COMPACTION_TRIGGERS = ['pressure', 'context-overflow', 'model-switch', 'region']
+    /** The `meta.method` values a `compaction_blocked` row carries. */
+    const COMPACTION_METHODS = ['compactIfNeeded', 'compactPressure', 'compactRegion']
     /** The `meta.trigger` values a `failover_resume` row carries, each with its own label. */
     const RESUME_TRIGGERS = ['idle', 'created', 'mount', 'timer']
     /** The `meta.source` / `meta.refused` values a `route_switch` row carries, each with its own label. */
@@ -2951,6 +2981,15 @@ window.__ModuleLoader__.load({
           return t('event.handoffSeen', { handoff: event.handoff ?? t('common.unknown') })
         case 'decision_nudge':
           return t('event.decisionNudge', { turn: typeof event.meta?.turn === 'number' ? n(event.meta.turn) : '—' })
+        case 'compaction_blocked': {
+          const trigger = typeof event.meta?.trigger === 'string' ? event.meta.trigger : ''
+          return t('event.compactionBlocked', {
+            trigger: COMPACTION_TRIGGERS.includes(trigger) ? t(`compactionTrigger.${trigger}`) : (trigger || '—'),
+            method: COMPACTION_METHODS.includes(event.meta?.method) ? t(`compactionMethod.${event.meta.method}`) : (event.meta?.method ?? '—'),
+            threshold: typeof event.meta?.threshold === 'number' ? n(event.meta.threshold) : '—',
+            pressure: typeof event.pressureTokens === 'number' ? n(event.pressureTokens) : '—',
+          }) + (event.meta?.unverified === true ? t('compactionUnverified') : '')
+        }
         default:
           return typeof event?.kind === 'string' ? event.kind : ''
       }
@@ -3977,6 +4016,13 @@ window.__ModuleLoader__.load({
             onChange: value => onGroup('decision', 'enforce', value),
             title: t('settings.decisionEnforceTitle'),
             hint: t('settings.decisionEnforceHint'),
+          }),
+          h(SwitchRow, {
+            id: 'sr-compaction-block',
+            checked: draft.compaction.block === true,
+            onChange: value => onGroup('compaction', 'block', value),
+            title: t('settings.compactionTitle'),
+            hint: t('settings.compactionHint'),
           })),
         h('div', { className: 'sr-grid2' },
           h(NumberRow, { name: 'maxFailovers', label: t('settings.maxFailovers'), value: draft.maxFailovers, min: 0, max: LIMITS.maxFailovers, error: issues.fields.maxFailovers, hint: t('settings.maxFailoversHint'), onChange: value => onField('maxFailovers', value), t, locale }),

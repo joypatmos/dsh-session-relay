@@ -18,7 +18,12 @@
  *    context pressure reaches the hard line. A gate denial adds a separate
  *    notice and still records why. A matched workspace also gets one decision
  *    rule per turn, and `agent/turn-stopping` steers one decision nudge when
- *    a turn's terminal text is not the documented completion line.
+ *    a turn's terminal text is not the documented completion line. The
+ *    no-compaction guard wraps the compaction engine (`ctx.compaction`) so a
+ *    matched session is never compacted automatically — DSH's pressure
+ *    threshold can sit below the relay lines (0.7.5 online: 380,928 against a
+ *    430k soft line, and session 9db56b9c compacted at 380k instead of
+ *    handing off) — and every turned-away trigger is a ledger row.
  *    `agent/request-error`
  *    performs the bounded failover along the configured lead chain and, once
  *    the failed turn has closed, re-queues the notice so the next turn
@@ -64,7 +69,7 @@ import { WorkspaceMatcher, createdAtOf, isSubagentHeader, pathWithin } from './s
 export const name = 'session-relay'
 export const inject = ['tools', 'tokenMeter', 'llm']
 /** Keep in sync with package.json (the packaging test asserts it). */
-export const version = '0.7.4'
+export const version = '0.7.5'
 export const REPOSITORY_URL = 'https://github.com/joypatmos/dsh-session-relay'
 export const START_DELAY_MS = 30_000
 /** Wait past a window's stated reset before resuming on it (clock skew, propagation). */
@@ -145,15 +150,15 @@ function pressureOf(ctx, agent) {
   }
 }
 
-function contextWindowOf(ctx, agent) {
-  try {
-    const pressure = ctx.tokenMeter.contextPressure(agent.session)
-    const window = pressure && pressure.contextWindow
-    return typeof window === 'number' && Number.isFinite(window) ? window : null
-  } catch {
-    return null
+  function contextWindowOf(ctx, agent) {
+    try {
+      const pressure = ctx.tokenMeter.contextPressure(agent.session)
+      const window = pressure && pressure.contextWindow
+      return typeof window === 'number' && Number.isFinite(window) ? window : null
+    } catch {
+      return null
+    }
   }
-}
 
 async function routeAvailable(ctx, route) {
   try {
@@ -306,6 +311,10 @@ export function mount(ctx, config, options = {}) {
   const decisionRuleTurns = new Map()
   /** Per-session last turn that received a turn-stopping decision nudge (bounded to 5000). */
   const decisionNudgeTurns = new Map()
+  /** The live compaction wrap, for `/state` and `relay_status`: whether an engine was found and which methods are wrapped. */
+  const compactionWrap = { engine: false, methods: [] }
+  /** The newest finding that the configured lines exceed a routed model's message budget (no-compaction mode), for the GUI and the tools. */
+  let budgetFinding = null
   let current = defaultConfig()
   let webServer = null
   let disposed = false
@@ -609,6 +618,8 @@ export function mount(ctx, config, options = {}) {
       thresholds: { soft: cfg.softThresholdTokens, hard: cfg.thresholdTokens, emergency: cfg.emergencyThresholdTokens },
       warnings: startupWarnings.map(issue => ({ ...issue })),
       fullAccess: fullAccessView(),
+      compaction: compactionView(),
+      budget: budgetFinding,
       workspace: {
         rules: cfg.workspaces.length,
         seen: workspaceSeen(),
@@ -625,6 +636,11 @@ export function mount(ctx, config, options = {}) {
       handoffs: { total: handoffs.rows.length, truncated: handoffs.meta.truncated, scannedAt: handoffs.at },
       schema: { available: schemaAvailable },
     }
+  }
+
+  /** The no-compaction guard as the GUI and the tools see it: the switch, and what is actually wrapped right now. */
+  function compactionView() {
+    return { block: get().compaction.block === true, engine: compactionWrap.engine, methods: [...compactionWrap.methods] }
   }
 
   /** When the next automatic backfill starts; null when none is scheduled. */
@@ -850,6 +866,385 @@ export function mount(ctx, config, options = {}) {
     })
   }
 
+  // --- no-compaction guard -----------------------------------------------
+
+  /**
+   * Per-engine record of this plugin's wrap: the methods it replaced and the
+   * function that puts the originals back. A global symbol, so a
+   * re-instantiated module still recognises its own earlier wrap.
+   */
+  const COMPACTION_WRAP = Symbol.for('dsh-session-relay.compaction.wrap')
+  /** Cordis wraps services in a traceable proxy; this symbol on the proxy reads the instance underneath. */
+  const CORDIS_ORIGINAL = Symbol.for('cordis.original')
+
+  /**
+   * The instance behind a cordis traceable proxy, or the value itself. The
+   * wrap must land on the instance: the proxy's set trap would write through
+   * a shadow receiver (and recurse on an own data property), while the
+   * backend's `this.<method>` lookups resolve on the instance.
+   */
+  function unwrapTraceable(value) {
+    try {
+      const original = value?.[CORDIS_ORIGINAL]
+      return original !== null && typeof original === 'object' ? original : value
+    } catch {
+      return value
+    }
+  }
+  /**
+   * The engine entry points the guard turns a matched session away from:
+   * `compactIfNeeded`, the public seam (`'pressure'` at a step boundary,
+   * `'context-overflow'` after a provider rejection — pruning included), and
+   * `compactPressure`, the backend-private method the model-switch branch of
+   * `agent/pre-step` calls directly (a route failover is such a switch),
+   * wrapped only when the backend has it.
+   *
+   * DSH asks the pressure seam on *every* step and the switch branch on every
+   * switch, and answers `null` itself most of the time. So the wrapper does
+   * not block blindly: it reproduces the backend's own threshold arithmetic
+   * (`wouldBackendCompact`) and only when DSH was about to compact for real
+   * does it answer `null` in its place and write the ledger row (K3-flash R1
+   * P1-1: recording at the entry wrote a row per matched session, not per
+   * turned-away compaction). Below the line the original runs untouched, so
+   * DSH's own `null` flows back exactly as before.
+   */
+  const COMPACTION_GUARDS = Object.freeze(['compactIfNeeded', 'compactPressure'])
+  /**
+   * The compaction sink, `compactRegion(start, end, agent, signal)`: the one
+   * method every real compaction ends in. Our guards return before it on the
+   * paths they own; the sink wrap is the net under a backend that calls it
+   * directly from a path they do not — then the row says `region`.
+   */
+  const COMPACTION_SINK = 'compactRegion'
+  /** compaction-basic's defaults (`config.ts`): the pressure fraction, the headroom, and the formula that caps the threshold. */
+  const BASIC_DEFAULT_THRESHOLD_RATIO = 0.8
+  const BASIC_DEFAULT_HEADROOM_TOKENS = 65_536
+  /** Warn-once flags for the ledger write and the wrap. */
+  let compactionLedgerWarned = false
+  let compactionWrapWarned = false
+  let compactionBackendWarned = false
+  /**
+   * Short-lived cache of `resolveModelInfo` per `provider/model` (K3-flash
+   * R2 P2-6): the guard asks for the same route on every matched step (the
+   * threshold verdict and the budget), while DSH itself asks once per step;
+   * a 60 s answer keeps the extra calls off the adapter. Failures are not
+   * cached; the map is bounded by the distinct routes seen.
+   */
+  const modelInfoCache = new Map()
+  const MODEL_INFO_TTL_MS = 60_000
+  async function resolveModelInfoCached(provider, model) {
+    const key = `${provider}/${model}`
+    const hit = modelInfoCache.get(key)
+    if (hit !== undefined && now() - hit.at < MODEL_INFO_TTL_MS) return hit.info
+    const info = await ctx.llm.resolveModelInfo(provider, model)
+    modelInfoCache.set(key, { at: now(), info })
+    if (modelInfoCache.size > 64) modelInfoCache.delete(modelInfoCache.keys().next().value)
+    return info
+  }
+
+  /**
+   * The matched-workspace block a compaction request is held to, or null
+   * when the guard does not apply: the plugin is off, the block is off, the
+   * session is an excluded subagent, or its cwd matches no rule.
+   */
+  function compactionGuardOf(agent) {
+    const cfg = get()
+    if (!cfg.enabled || cfg.compaction?.block !== true) return null
+    const session = agent?.session
+    if (cfg.excludeSubagents && isSubagentHeader(session?.header)) return null
+    const cwd = session?.header?.cwd
+    const workspace = matcher.match(cwd)
+    if (!workspace.matched) return null
+    const sessionId = session?.id
+    if (typeof sessionId !== 'string' || sessionId === '') return null
+    return { workspace, cwd, sessionId }
+  }
+
+  /**
+   * The compaction-basic policy the backend would apply to `header`'s exact
+   * provider/model: its resolved `config` (public on `BasicCompactionEngine`)
+   * merged with the matching `modelPolicies` override, falling back to the
+   * package defaults when the engine exposes none.
+   */
+  function backendPolicyOf(engine, header) {
+    const config = engine?.config
+    const provider = header?.config?.provider
+    const model = header?.config?.model
+    const override = Array.isArray(config?.modelPolicies)
+      ? config.modelPolicies.find(policy => policy?.provider === provider && policy?.model === model)
+      : undefined
+    const pick = (key, fallback) => {
+      const value = override?.[key] ?? config?.[key]
+      return typeof value === 'number' && Number.isFinite(value) ? value : fallback
+    }
+    return {
+      thresholdRatio: pick('thresholdRatio', BASIC_DEFAULT_THRESHOLD_RATIO),
+      headroomTokens: pick('headroomTokens', BASIC_DEFAULT_HEADROOM_TOKENS),
+    }
+  }
+
+  /**
+   * Whether compaction-basic, asked to compact `agent` under `header` for
+   * step pressure, would actually do it — the same two ingredients as its
+   * `compactPressure` (K3-flash R2 P1-1: the *same* measurement, not a
+   * proxy). The threshold: `floor(min(contextWindow × thresholdRatio,
+   * contextWindow − reservedOutput − headroomTokens))`, the reserved output
+   * being the header's own `maxTokens`, else the adapter's
+   * `defaultMaxTokens`, else nothing (the backend's `reservedCompletionTokens`).
+   * The measurement: `ctx.tokenMeter.measure(session, header).totalTokens`,
+   * exactly what the backend compares — the last successful request's usage
+   * plus the surface delta since, not the last prompt alone. Returns
+   * `{ compact, threshold, measured }`; `threshold` is `null` and the verdict
+   * "compact" when capacity cannot be read (fail closed), and `unverified`
+   * is set when the verdict rests on no measurement.
+   */
+  async function wouldBackendCompact(engine, agent, header) {
+    const target = header?.config
+    const unknown = { compact: true, threshold: null, measured: null, unverified: true }
+    if (target === undefined || typeof target.provider !== 'string' || typeof target.model !== 'string') return { compact: false, threshold: null, measured: null, unverified: false }
+    const policy = backendPolicyOf(engine, header)
+    let contextWindow
+    let defaultMaxTokens
+    try {
+      const info = await resolveModelInfoCached(target.provider, target.model)
+      contextWindow = info?.context?.contextWindow
+      defaultMaxTokens = info?.defaultMaxTokens
+    } catch {
+      return unknown
+    }
+    if (!Number.isInteger(contextWindow) || contextWindow <= 0) return unknown
+    const reserved = Number.isInteger(header.config.maxTokens) && header.config.maxTokens >= 0
+      ? header.config.maxTokens
+      : (Number.isInteger(defaultMaxTokens) && defaultMaxTokens >= 0 ? defaultMaxTokens : 0)
+    const messageBudget = contextWindow - reserved
+    const pressureBudget = messageBudget - policy.headroomTokens
+    if (pressureBudget <= 0) return unknown
+    const thresholdTokens = Math.floor(Math.min(contextWindow * policy.thresholdRatio, pressureBudget))
+    const measured = backendMeasureOf(agent, header)
+    if (measured === null) return { ...unknown, threshold: thresholdTokens }
+    return { compact: measured >= thresholdTokens, threshold: thresholdTokens, measured, unverified: false }
+  }
+
+  /**
+   * The measurement the backend's `compactPressure` compares:
+   * `ctx.tokenMeter.measure(session, header).totalTokens` — the anchored
+   * usage of the last request on this route plus the priced surface delta,
+   * or the full heuristic when the header changed (a model switch). `null`
+   * when the meter cannot measure (no meter, a throw); callers then fail
+   * closed and say so.
+   */
+  function backendMeasureOf(agent, header) {
+    try {
+      const meter = ctx?.tokenMeter
+      if (typeof meter?.measure !== 'function') return null
+      const measurement = meter.measure(agent?.session, header)
+      const total = measurement?.totalTokens
+      return typeof total === 'number' && Number.isFinite(total) ? total : null
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * The message budget of `agent`'s routed model — the adapter's context
+   * window minus the output the request reserves (the header's own
+   * `maxTokens`, else the adapter's `defaultMaxTokens`, else nothing), the
+   * same subtraction compaction-basic bases its threshold on — together with
+   * the projected size of the *next* request (`measure(session, header)`,
+   * K3-flash R2 P1-2). A relay line at or above the budget cannot be acted
+   * on: a provider that charges the reserved output to the window refuses
+   * the request first, and with the no-compaction guard on there is no
+   * overflow recovery behind it. `null` when the model's capacity cannot be
+   * read (the configured lines then stand as they are).
+   */
+  async function messageBudgetOf(agent) {
+    const header = agent?.session?.requestHeader?.()
+    const target = header?.config
+    if (target === undefined || typeof target.provider !== 'string' || typeof target.model !== 'string') return null
+    let info
+    try {
+      info = await resolveModelInfoCached(target.provider, target.model)
+    } catch {
+      return null
+    }
+    const contextWindow = info?.context?.contextWindow
+    if (!Number.isInteger(contextWindow) || contextWindow <= 0) return null
+    const reserved = Number.isInteger(header.config.maxTokens) && header.config.maxTokens >= 0
+      ? header.config.maxTokens
+      : (Number.isInteger(info?.defaultMaxTokens) && info.defaultMaxTokens >= 0 ? info.defaultMaxTokens : 0)
+    const budget = contextWindow - reserved
+    if (budget <= 0) return null
+    return { budget, measured: backendMeasureOf(agent, header) }
+  }
+
+  /**
+   * The relay line in effect for a step: the configured hard line, capped by
+   * the model's message budget when one is known. A line equal to the budget
+   * is capped too — a request of exactly the budget leaves no room for the
+   * notice itself.
+   */
+  function relayLineOf(cfg, budget) {
+    return budget !== null && budget <= cfg.thresholdTokens ? budget : cfg.thresholdTokens
+  }
+
+  /** The budget finding for the GUI and the tools: `null` when the lines fit the budget, else what does not fit and by how much (same `>=` edge as the cap). */
+  function budgetFindingOf(cfg, budget) {
+    if (budget === null) return null
+    const lines = [['hard', cfg.thresholdTokens], ['emergency', cfg.emergencyThresholdTokens]].filter(([, value]) => value >= budget)
+    return lines.length === 0 ? null : { budget, over: Object.fromEntries(lines) }
+  }
+
+  /**
+   * One ledger row per session and trigger: `append` drops a key it has seen,
+   * so a session held above its pressure line for a hundred steps writes one
+   * row, not a hundred — carrying the pressure of the first block, and the
+   * backend's threshold the block was measured against. Ledger trouble never
+   * reaches the caller: a read error must not turn the model-switch path's
+   * `null` into `MODEL_SWITCH_COMPACTION_FAILED` (K3-flash R1 P1-2), so a
+   * failure warns once and the block stands.
+   */
+  function recordCompactionBlocked({ agent, guard, trigger, threshold, measured, unverified, method = 'compactRegion' }) {
+    const key = `compaction_blocked#${guard.sessionId}#${trigger}`
+    try {
+      if (stats.has(key)) return
+      stats.append({
+        kind: 'compaction_blocked',
+        key,
+        origin: 'live',
+        sessionId: guard.sessionId,
+        cwd: guard.cwd,
+        workspaceId: guard.workspace.workspaceId,
+        pressureTokens: pressureOf(ctx, agent) ?? undefined,
+        ...modelOf(agent),
+        meta: {
+          trigger,
+          method,
+          ...(threshold === null || threshold === undefined ? {} : { threshold }),
+          ...(measured === null || measured === undefined ? {} : { measured }),
+          ...(unverified === true ? { unverified: true } : {}),
+        },
+      })
+    } catch (error) {
+      if (compactionLedgerWarned) return
+      compactionLedgerWarned = true
+      safeWarn(ctx, 'session-relay: compaction_blocked ledger write failed', error)
+    }
+  }
+
+  /**
+   * Wrap the engine so a matched session is never compacted automatically.
+   * The entry wrappers decide with the backend's own threshold *and* its own
+   * measurement (so a verdict of "not yet" is trustworthy), answer `null` in
+   * its place when it would compact, and record the row there. The
+   * `compactRegion` sink stays as the net under a path the entry wrappers do
+   * not own; with a faithful reproduction it is not reached on the three
+   * known paths (K3-flash R2 P1-1: it must never be what catches the
+   * threshold-crossing step, or the backend's retry loop would throw).
+   */
+  function wrapCompaction(engine) {
+    if (engine === null || typeof engine !== 'object') return null
+    // Cordis hands out a traceable proxy; the wrap must land on the instance
+    // itself, where the backend's `this.<method>` lookups resolve.
+    const target = unwrapTraceable(engine)
+    const previous = target[COMPACTION_WRAP]
+    if (previous !== undefined && typeof previous.restore === 'function') previous.restore()
+    const record = { methods: [], restore: null }
+    const restores = []
+    const replace = (name, makeWrapper) => {
+      const original = target[name]
+      if (typeof original !== 'function') return false
+      const own = Object.prototype.hasOwnProperty.call(target, name)
+      const descriptor = own ? Object.getOwnPropertyDescriptor(target, name) : null
+      try {
+        Object.defineProperty(target, name, {
+          value: makeWrapper(original),
+          writable: true,
+          enumerable: descriptor?.enumerable ?? true,
+          configurable: true,
+        })
+      } catch (error) {
+        // A frozen engine keeps its methods: say so once instead of claiming a wrap.
+        if (!compactionWrapWarned) {
+          compactionWrapWarned = true
+          safeWarn(ctx, `session-relay: compaction engine refused the wrap of ${name}`, error)
+        }
+        return false
+      }
+      record.methods.push(name)
+      restores.push(() => {
+        try {
+          if (descriptor) Object.defineProperty(target, name, descriptor)
+          else delete target[name]
+        } catch { /* an engine that froze itself meanwhile keeps the wrapper */ }
+      })
+      return true
+    }
+    for (const name of COMPACTION_GUARDS) {
+      replace(name, original => async function (...args) {
+        const agent = args[0]
+        const guard = compactionGuardOf(agent)
+        if (guard === null) return original.apply(this, args)
+        const header = name === 'compactIfNeeded' ? agent?.session?.requestHeader?.() : args[1]
+        const asked = name === 'compactIfNeeded' ? String(args[1] ?? 'pressure') : 'model-switch'
+        if (asked === 'context-overflow') {
+          // The provider has just refused the request for size: the one
+          // trigger that is a compaction by proof, whatever the pressure says.
+          recordCompactionBlocked({ agent, guard, trigger: asked, method: name })
+          return null
+        }
+        // Step pressure and model-switch pressure: block only what DSH was
+        // about to do. Unknown capacity or an unmeasurable session blocks too
+        // (fail closed: the user's rule is "never compact"); the row says so
+        // (`unverified`, no `threshold`/`measured`).
+        const verdict = await wouldBackendCompact(target, agent, header)
+        if (verdict.compact === false) return original.apply(this, args)
+        recordCompactionBlocked({ agent, guard, trigger: asked, method: name, ...verdict })
+        return null
+      })
+    }
+    // The sink: a path our entry wrappers do not own. Block and record it as `region`.
+    replace(COMPACTION_SINK, original => function (...args) {
+      const agent = args[2]
+      const guard = compactionGuardOf(agent)
+      if (guard === null) return original.apply(this, args)
+      recordCompactionBlocked({ agent, guard, trigger: 'region', method: COMPACTION_SINK, unverified: true })
+      return null
+    })
+    if (record.methods.length === 0) return null
+    record.restore = () => {
+      for (const undo of restores.splice(0).reverse()) {
+        try {
+          undo()
+        } catch { /* an engine that froze itself keeps the wrapper */ }
+      }
+      if (target[COMPACTION_WRAP] === record) delete target[COMPACTION_WRAP]
+    }
+    target[COMPACTION_WRAP] = record
+    if (!compactionBackendWarned && !record.methods.includes('compactPressure')) {
+      compactionBackendWarned = true
+      safeWarn(ctx, 'session-relay: compaction backend exposes no compactPressure; the model-switch path is covered through the public seam only')
+    }
+    return record
+  }
+
+  // The engine may load before or after this plugin: the callback runs once
+  // it is there, and again (restored, then re-wrapped) when it is reloaded.
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['compaction'], (cCtx) => {
+      const record = wrapCompaction(cCtx.compaction)
+      compactionWrap.engine = record !== null
+      compactionWrap.methods = record?.methods ?? []
+      if (record === null) return
+      cCtx.effect(() => () => {
+        record.restore()
+        if (compactionWrap.methods === record.methods) {
+          compactionWrap.engine = false
+          compactionWrap.methods = []
+        }
+      })
+    })
+  }
+
   // --- agent hooks ---------------------------------------------------------
 
   /**
@@ -1068,7 +1463,23 @@ export function mount(ctx, config, options = {}) {
         // did not happen, and the next step tries again.
       }
 
-      if (cfg.injectOnThreshold && !alreadyInjected(agent) && pressure !== null && pressure >= cfg.thresholdTokens) {
+      // With compaction blocked there is no overflow recovery behind the hard
+      // line, so the line is capped by the model's message budget: a session
+      // must be told to hand off before the provider refuses it for size
+      // (K3-flash R1 P1-3). Below the budget the configured line stands.
+      const budget = cfg.compaction.block === true ? await messageBudgetOf(agent) : null
+      const budgetTokens = budget?.budget ?? null
+      const relayLine = relayLineOf(cfg, budgetTokens)
+      const finding = budgetFindingOf(cfg, budgetTokens)
+      if (finding !== null) budgetFinding = finding
+      else if (cfg.compaction.block === true) budgetFinding = null
+      // What the next request will carry: the backend's own projection for
+      // this header (usage so far plus the priced surface), falling back to
+      // the last prompt's pressure when the meter cannot measure. The
+      // cap exists for the request itself, so it is judged on this, not on
+      // the lagging prompt figure (K3-flash R2 P1-2).
+      const projected = budget !== null && budget.measured !== null ? budget.measured : pressure
+      if (cfg.injectOnThreshold && !alreadyInjected(agent) && projected !== null && projected >= relayLine) {
         let chain = []
         try {
           const pick = await reviewerDirectory.pick(cfg.reviewers)
@@ -1079,14 +1490,16 @@ export function mount(ctx, config, options = {}) {
         }
         const workerConfig = workerOf(cfg)
         const workerLine = workerConfig.enabled ? (workerConfig.candidates[0] ?? null) : null
+        const capped = relayLine <= cfg.thresholdTokens && budgetTokens !== null && relayLine === budgetTokens
         const message = buildRelayDueMessage({
           pressure,
           thresholds: { soft: cfg.softThresholdTokens, hard: cfg.thresholdTokens, emergency: cfg.emergencyThresholdTokens },
           policyPath: cfg.policy.policyPath,
           reviewerLines: chain,
           worker: workerLine === null ? null : { ...workerLine, effort: workerConfig.effort },
-          emergency: pressure >= cfg.emergencyThresholdTokens,
+          emergency: projected >= cfg.emergencyThresholdTokens,
           relayTool: existsSync(join(workspace.root, 'tools', 'session_relay.py')),
+          budget: capped ? { budget: budgetTokens, line: relayLine } : null,
         })
         stats.append({
           kind: 'relay_due',
@@ -1095,11 +1508,13 @@ export function mount(ctx, config, options = {}) {
           sessionId,
           cwd,
           workspaceId: workspace.workspaceId,
-          pressureTokens: pressure,
+          pressureTokens: projected,
           thresholdTokens: cfg.thresholdTokens,
+          ...(capped ? { budgetTokens: budgetTokens, relayLineTokens: relayLine } : {}),
           soft: cfg.softThresholdTokens,
           emergency: cfg.emergencyThresholdTokens,
           ...modelOf(agent),
+          ...(capped ? { meta: { budgetCapped: true } } : {}),
         })
         folded.push(message)
       }
@@ -1825,6 +2240,7 @@ export function mount(ctx, config, options = {}) {
         'Read this session\'s relay state: context pressure against the live soft/hard/emergency thresholds, the workspace rule that matched, '
         + 'whether the relay notice was already injected, the effective permission preset, the lead route chain, the reviewer catalog '
         + '(catalog registration only — quota and credentials are NOT verified), the decision-gate settings, and a statistics summary. Use it at turn start and after large steps; '
+        + 'With `compaction.block` true for a matched workspace, DSH never compacts this session automatically: the full context stays up to the relay lines, so a session past the hard line must hand off, never compact; '
         + 'exit-state mapping is in the policy document named by `policy`. When `decision.enabled` is true for a matched workspace, choices that require user sign-off must go through `ask_user_question` (and `decision.enforce` attempts at most one turn-end nudge per turn when the terminal text is not exactly the documented completion line).',
       parameters: EMPTY_PARAMETERS,
       output: { schema: OPEN_OUTPUT, render: okRender },
@@ -1841,11 +2257,21 @@ export function mount(ctx, config, options = {}) {
           const presets = typeof ctx.get === 'function' ? ctx.get('permissionPresets') : null
           if (presets && typeof presets.current === 'function') preset = presets.current(session)
         } catch { /* keep unknown */ }
-        const state = pressure === null
+        // The line in effect for this session: the hard line, capped by the
+        // model's message budget when the no-compaction guard is on and the
+        // lines exceed it (K3-flash R2 P3: the state must agree with the
+        // line `relay_due` actually fires at). Budget and finding are
+        // computed for *this* session, not remembered from another.
+        const budget = cfg.compaction.block === true ? await messageBudgetOf(agent) : null
+        const budgetTokens = budget?.budget ?? null
+        const relayLine = relayLineOf(cfg, budgetTokens)
+        const finding = budgetFindingOf(cfg, budgetTokens)
+        const projected = budget !== null && budget.measured !== null ? budget.measured : pressure
+        const state = projected === null
           ? 'UNKNOWN'
-          : pressure >= cfg.thresholdTokens
+          : projected >= relayLine
             ? 'RELAY_DUE'
-            : pressure >= cfg.softThresholdTokens
+            : projected >= cfg.softThresholdTokens
               ? 'SOFT'
               : 'NORMAL'
         const currentRoute = currentRouteOf(agent)
@@ -1868,6 +2294,8 @@ export function mount(ctx, config, options = {}) {
           pressureTokens: pressure,
           contextWindow: window,
           thresholdTokens: cfg.thresholdTokens,
+          relayLineTokens: relayLine,
+          projectedTokens: projected,
           softThresholdTokens: cfg.softThresholdTokens,
           emergencyThresholdTokens: cfg.emergencyThresholdTokens,
           ratio: pressure !== null && window ? Number((pressure / window).toFixed(3)) : null,
@@ -1889,6 +2317,8 @@ export function mount(ctx, config, options = {}) {
           autoFailover: cfg.autoFailover,
           maxFailovers: cfg.maxFailovers,
           decision: { enabled: cfg.decision.enabled, enforce: cfg.decision.enforce },
+          compaction: compactionView(),
+          budget: finding,
           routes: chain.map(route => ({ ...route })),
           persistence: persistence().mode,
           configSource: persistence().mode === 'native' ? 'profile patch (config editor)' : 'file fallback',

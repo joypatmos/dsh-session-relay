@@ -426,12 +426,17 @@ function number(value) {
  * `reviewerLines` is the effective reviewer chain rendered by the host; it
  * states catalog visibility only — never quota or credential validity.
  * `worker` is the optional command-chain worker (the model the lead hands the
- * main implementation to).
+ * main implementation to). `budget` is set when the hard line was capped by
+ * the routed model's message budget (no-compaction mode): `{ budget, line }`.
  */
-export function buildRelayDueMessage({ pressure, thresholds, policyPath, reviewerLines, worker = null, emergency = false, relayTool = false, id }) {
+export function buildRelayDueMessage({ pressure, thresholds, policyPath, reviewerLines, worker = null, emergency = false, relayTool = false, budget = null, id }) {
   const soft = number(thresholds?.soft)
   const hard = number(thresholds?.hard)
   const urgent = number(thresholds?.emergency)
+  const budgetLine = budget === null || budget === undefined
+    ? ''
+    : `（本模型的消息预算为 ${number(budget.budget)} tokens：窗口减去输出预留；硬线 ${hard} 超出预算，已按预算 ${number(budget.line)} 提前触发。`
+      + '上下文压缩已被禁止、溢出恢复不可用，继续工作会在预算处得到溢出错误——本步只做交接。）\n'
   const head = emergency
     ? `${RELAY_DUE_MARKER}[紧急] 上下文已达 ${number(pressure)} tokens，已越过紧急线 ${urgent}（硬线 ${hard} / 软线 ${soft}）。立即停止一切新步骤，本步只做交接，按 ${policyPath} 执行接力：\n`
     : `${RELAY_DUE_MARKER} 上下文已达 ${number(pressure)} tokens（阈值 ${hard}；软线 ${soft} / 紧急线 ${urgent}）。立即停止扩大工作，按 ${policyPath} 执行接力：\n`
@@ -443,6 +448,7 @@ export function buildRelayDueMessage({ pressure, thresholds, policyPath, reviewe
     : '3) 自检通过后交复核方（只读；READY/P0=0 才可封包）；\n'
   const reviewers = (Array.isArray(reviewerLines) ? reviewerLines : []).map(line => `  ${line}`).join('\n')
   const text = head
+    + budgetLine
     + '1) 停止新增写入/付费调用/新批次，把当前步骤收到安全点；\n'
     + draft
     + validate
@@ -459,7 +465,7 @@ export function buildRelayDueMessage({ pressure, thresholds, policyPath, reviewe
         + '先调 relay_worker(action=pick) 选定本次账号，再用该 provider/model 创建实施子代理；'
         + 'lead 只做拆解、指挥、验收、收口，不包办主力实现。')
     + '\n不要继续原任务，不要用压缩上下文代替接力。'
-    + `\n${formatMeta({ kind: 'relay_due', pressure, hard: thresholds?.hard, soft: thresholds?.soft, emergency: thresholds?.emergency, urgent: emergency ? 1 : undefined })}`
+    + `\n${formatMeta({ kind: 'relay_due', pressure, hard: thresholds?.hard, soft: thresholds?.soft, emergency: thresholds?.emergency, urgent: emergency ? 1 : undefined, ...(budget === null || budget === undefined ? {} : { budget: budget.budget, line: budget.line }) })}`
   return notice(id, text, emergency ? 'Context emergency line reached — relay now' : 'Context threshold reached — relay due')
 }
 

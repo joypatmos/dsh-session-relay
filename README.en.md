@@ -46,6 +46,7 @@ configurable, with a sidebar panel that keeps the statistics and ledgers.
 | Workspace rules | Two ways to match: an absolute path prefix, or the project marker in `project.yaml`. 0–20 rules, matched in order, effective as soon as they are saved; a path can be authorized for "Full access" in a read-only host file |
 | Decision gate | Enabled by default for matched workspaces: injects a per-turn rule (independent `source.kind`) requiring `ask_user_question` with 2–4 options for decisions, and attempts at most one nudge on `agent/turn-stopping` (recording `decision_nudge` on success) when the turn's terminal text is not the normalized completion line `已完成，无需决策` |
 | Three lines | Soft / hard / emergency, all adjustable (default 430k / 450k / 480k), validated on both the client and the host |
+| Never compact | Sessions in matched workspaces are no longer compacted automatically by DSH (step-boundary pressure, model-switch pressure and overflow recovery are all turned away); the full context stays up to the relay lines and the session writes a handoff; every block is a `compaction_blocked` row; a manual `/compact` still works |
 | Reviewer candidates | Enable, reorder and add your own provider/model entries; strategy "first available (probed)" or "fixed priority" |
 | Lead command chain | Four strategies (inherit / lock / availability / round-robin); the candidate order is also the failover order, each route carries its own reasoning effort, and a matched non-subagent session is auto-selected at most once (no retry after a failure) |
 | Worker model | Enabled by default: `relay_due` gains a division-of-labour line suggesting a catalog-visible account; `relay_worker` is a read-only probe and never creates a subagent |
@@ -153,6 +154,64 @@ Rules: `soft < hard < emergency`, each a multiple of 1000. When you drag a slide
 lines move out of the way; typed numbers are checked by the inline hints and validated again by the host on save.
 The "context window" field on the page is only used for the ratio display and the "hard line above 90% of the window"
 warning; it is not saved.
+
+### Never compact (the no-compaction guard)
+
+DSH's own `dsh-compaction-basic` checks the pressure at every step boundary and, once its own threshold is reached,
+condenses the history into a summary. That threshold is `min(contextWindow × thresholdRatio, contextWindow −
+reserved output − headroomTokens)`, default `thresholdRatio 0.8` / `headroomTokens 65536`: with the glm-5.4 adapter's
+`contextWindow: 512000` / `maxTokens: 65536` it is **380,928** — 49k *below* this plugin's 430k soft line. So a session
+was compacted at ~381k, its pressure fell back to ~136k, the 450k hard line was never reached and `relay_due` was never
+injected (the online `session-9db56b9c…` on 2026-12-22). "Never replace the relay with context compaction" was a rule
+for the lead only; nothing enforced it at the machine level.
+
+`compaction.block` (on by default) adds that layer: for a non-subagent session in a matched workspace every automatic
+compaction path of DSH is turned away — step-boundary pressure (`compactIfNeeded('pressure')`), overflow recovery after
+a provider rejection (`'context-overflow'`, including the tool-result pruning inside it), and `compactPressure`, which the
+model-switch branch of `agent/pre-step` calls directly (a route failover A → B is such a switch). To DSH a turned-away
+call reads as "no compaction needed": the step and the switch proceed, the session keeps its whole context, reaches the
+relay line, gets `relay_due` and the lead writes the handoff. Sessions in other workspaces, excluded subagents, and every
+session while `compaction.block` is `false` or the plugin is disabled behave exactly as before.
+
+**The guard blocks only the compaction DSH was actually about to do**: DSH asks the pressure seam on *every* step and
+`compactPressure` on every switch, and decides "is the pressure there?" *inside* the original. The wrapper reproduces the
+backend's own threshold arithmetic (`engine.config`'s `thresholdRatio` / `headroomTokens`, with the per-route
+`modelPolicies` override, defaults 0.8 / 65536; `resolveModelInfo`'s window and `defaultMaxTokens`; the header's
+`maxTokens` → `floor(min(window × ratio, window − reserved output − headroom))`) and compares **the same quantity** the
+backend does — `tokenMeter.measure(session, header).totalTokens` (the last request's usage plus the priced surface added
+since, not the lagging prompt figure): below the backend's line the original runs and DSH's own `null` flows back, with no
+ledger row; only at or above it does the guard answer `null` and record (with `meta.threshold` / `meta.measured`).
+Overflow is a compaction by proof (the provider just refused the request) and is blocked and recorded whatever the
+pressure says. When the model's capacity cannot be read the guard fails closed (blocks and records, `meta.threshold`
+absent).
+
+**The relay line is capped by the model's message budget**: with compaction blocked there is no overflow recovery behind
+the hard line, and the default 450k hard line and 480k emergency line sit above glm-5.4's message budget of 446,464
+(512k − 65,536 reserved output). A provider that rejects "prompt + max_tokens > window" (the premise DSH's own threshold
+is built on) would refuse the session at ~446k, before `relay_due` is injected at 450k. With `compaction.block` on, the
+guard reads the budget the same way and `relay_due` fires at `min(hard line, budget)`, judged on the same projected
+`measure` (the cap is for the request itself, so the lagging prompt figure will not do); the notice then says it was
+triggered early by the budget and that overflow recovery is unavailable, so this step only hands off.
+`relay_status.budget` / `/state.budget` report which lines exceed the budget. To keep the ledger's `thresholdTokens` equal
+to the line that actually fires, consider moving the three lines below the budget (380k / 400k / 430k, say) or lowering
+that model's `maxTokens` to 32768.
+
+- The plugin takes the compaction engine through `ctx.inject(['compaction'], …)` (the same optional-service pattern as
+  `webServer`), unwraps cordis's traceable proxy via `cordis.original` so the wrap lands on the instance, and wraps the
+  two entry points above plus `compactRegion`, the sink every real compaction ends in (the net under a backend
+  path that calls it directly; recorded as `region` — the three known paths never reach it, because the verdict is made at the entry). An engine that loads before or after the plugin is caught, a reloaded
+  engine is restored and re-wrapped, and a remount never stacks a second wrapper; a frozen engine refuses the wrap, warns
+  once and reports `engine: false` honestly. `relay_status.compaction` and `/state`'s `compaction` report
+  `{ block, engine, methods }`: the switch, whether an engine was found, and which entry points are wrapped (a backend
+  without `compactPressure` is wrapped on its public seam and the sink only, and warns once).
+- One `compaction_blocked` row per session × trigger (carrying the pressure, the backend threshold and the route at the
+  first block); a hundred steps above the line still write one row. A ledger read or write failure warns once and never
+  reaches DSH (the model-switch path turns any throw into `MODEL_SWITCH_COMPACTION_FAILED`). The panel's ledger filters by
+  "Compaction blocked".
+- **A manual `/compact` is not blocked**: it is the user's own command and stays as the escape hatch (the model has no
+  compaction tool).
+- A session that was already compacted does not get its shadowed context back; the guard applies to compaction requests
+  made after the plugin is reloaded.
 
 ### Reviewer candidates
 
@@ -337,6 +396,10 @@ For every session that enters a step, provided it is not an excluded subagent an
    emergency line the notice uses the urgent wording. Route failover, gate, and decision notices are never counted as
    an injected `relay_due`, so they never swallow a later relay notice.
 
+A session in a matched workspace is also protected by the [never-compaction guard](#never-compact-the-no-compaction-guard):
+DSH's automatic compaction is turned away at the engine's entry points, which is what lets step 4's hard line be reached
+at all.
+
 The relay notice is a `role: user` message. It states the measured pressure and the three lines, the path of the policy
 document, the effective reviewer chain, the hint to call `relay_reviewers(action=pick)` first, and the rule that the
 old session turns read-only once the handoff is done. When the workspace holds a `tools/session_relay.py`, the notice
@@ -492,7 +555,7 @@ candidate, recording `meta.fromModelKnown` / `meta.exactRoute` in the ledger.
 
 | Tool | Parameters | Purpose |
 | --- | --- | --- |
-| `relay_status` | none | Reads the relay state of this session: pressure and the three lines, `state` (`NORMAL` / `SOFT` / `RELAY_DUE` / `UNKNOWN`), whether the notice was injected, whether it is a bootstrap session, the permission preset, whether the current route is on the whitelist, the matched workspace, the reviewer catalog, a statistics summary, the persistence mode and the backfill status |
+| `relay_status` | none | Reads the relay state of this session: pressure and the three lines, `state` (`NORMAL` / `SOFT` / `RELAY_DUE` / `UNKNOWN`), whether the notice was injected, whether it is a bootstrap session, the permission preset, whether the current route is on the whitelist, the matched workspace, the reviewer catalog, a statistics summary, the persistence mode and the backfill status; with the no-compaction guard on it also reports `compaction: { block, engine, methods }`, the effective relay line `relayLineTokens` (the hard line capped by the model's message budget), `projectedTokens` (the backend's own `measure`, the size of the next request) and `budget` (the finding that the hard / emergency line exceeds the budget; `null` when none) |
 | `relay_route` | `{provider, model, reasoningEffort?}` | Selects the lead route for the next model step. Accepts the configured lead chain only (the defaults are A / B / C above; `lock` allows only the first enabled candidate); `reasoningEffort` is omitted or equal to the route's effort; the provider must be registered; every applied switch and every refused call is one `route_switch` row (a call without an owning agent, a re-affirmation of the current route, a disabled plugin, an off-workspace cwd or an excluded subagent record nothing) |
 | `relay_stats` | `{action: summary\|sessions\|ledger, range?, limit?}` | The aggregate (default `summary` + `all`), the session list or the latest events; `limit` is 1–500 |
 | `relay_reviewers` | `{action: list\|pick}` | Lists the candidates with `catalogAvailable`; `pick` selects one by the strategy, records `reviewer_pick` on success and returns the hint for creating the read-only review subagent |
@@ -549,6 +612,7 @@ Every field has a built-in default; day to day you change them on the Settings t
     "approvalSuffix": ".approval.json"
   },
   "decision": { "enabled": true, "enforce": true },
+  "compaction": { "block": true },
   "stats": { "retentionDays": 180, "maxSessions": 2000, "rescanMinutes": 5, "autoBackfill": true },
   "ui": { "refreshMs": 15000 }
 }
@@ -593,6 +657,7 @@ Every field has a built-in default; day to day you change them on the Settings t
 | `policy.approvalSuffix` | `.approval.json` | 1–32 characters, starting with `.` | File suffix of the approval record |
 | `decision.enabled` | `true` | boolean | Whether the workspace decision gate is enabled (`false` skips both injection and nudging) |
 | `decision.enforce` | `true` | boolean | Whether to nudge on `agent/turn-stopping` when the terminal text is not the exact completion line (`false` injects the rule only) |
+| `compaction.block` | `true` | boolean | Sessions in matched workspaces are never compacted automatically by DSH (step-boundary pressure / model switch / overflow recovery) — hand off only; a manual `/compact` is untouched |
 | `stats.retentionDays` | `180` | 7–3650 | Days to keep events; pruned at load |
 | `stats.maxSessions` | `2000` | 100–10000 | Session index limit; beyond it the least recently active sessions are evicted |
 | `stats.rescanMinutes` | `5` | 0–1440 | Automatic backfill interval in minutes. `0` means once after start only |
@@ -656,7 +721,7 @@ Every response is JSON with `Cache-Control: no-store`.
 | --- | --- | --- | --- |
 | `GET` | `/health` | Liveness | Returns `{ok, version, active, uptimeMs}` |
 | `GET` | `/version` | Name, version and repository | — |
-| `GET` | `/state` | First-screen data of the panel | Configuration, persistence mode, lines, KPIs, the latest 20 sessions, the latest 30 events, the reviewer catalog, `workspace.seen`, backfill and ledger status |
+| `GET` | `/state` | First-screen data of the panel | Configuration, persistence mode, lines, KPIs, the latest 20 sessions, the latest 30 events, the reviewer catalog, `workspace.seen`, backfill and ledger status, `compaction` (the guard) and `budget` (the budget finding of the latest matched step, `null` when none) |
 | `GET` | `/stats` | Aggregate statistics | `range=24h\|7d\|30d\|all` (default `7d`), `limitSessions` (1–200) |
 | `GET` | `/ledger` | Event ledger, newest first | `limit` (0–500, default 100), `kind` (comma-separated), `sessionId` |
 | `GET` | `/handoffs` | Handoff document ledger, ≤ 200 rows | — |
@@ -740,6 +805,8 @@ All under `$DSH_HOME/session-relay/` (directory `0700`, files `0600`):
 | `reviewer_pick` | One successful `relay_reviewers pick` |
 | `handoff_seen` | **Live only**: the bootstrap approval gate denied the auto-grant (`meta.gate=deny`, `meta.code`, the `meta.reasons` count). Not counted in the handoff KPIs |
 | `decision_nudge` | **Live only**: one successful turn-end decision nudge on `agent/turn-stopping` (`key: decision_nudge#<sessionId>#<turn>`, `meta.turn` holds the turn number) |
+| `compaction_blocked` | **Live only**, deduplicated by key: the no-compaction guard turned away a compaction DSH was actually about to make (`key: compaction_blocked#<sessionId>#<trigger>`, one row per session × trigger; `meta.trigger` is `pressure` / `context-overflow` / `model-switch` / `region`, `meta.threshold` the backend line the block was measured against (absent for overflow and unknown capacity); it carries the pressure and the route at the first block). Requests below the backend's line pass through untouched and record nothing. Counted as `compactionBlocked` in the session row and `totals` |
+| `relay_due` (budget-capped) | When the firing line was `min(hard line, model message budget)`, carries `budgetTokens` / `relayLineTokens` and `meta.budgetCapped: true` (see [Never compact](#never-compact-the-no-compaction-guard)) |
 
 ### Definitions
 
@@ -754,6 +821,9 @@ All under `$DSH_HOME/session-relay/` (directory `0700`, files `0600`):
 - **Route switches `routeSwitches`**: the number of applied `route_switch` events (first-step strategy selections plus `relay_route`
   switches), counted separately from failovers (`failover`); `totals.routeSwitches` and the session row's `routeSwitches` use the same
   definition, and refused calls do not count.
+- **Compactions blocked `compactionBlocked`**: the number of `compaction_blocked` rows (at most one per session × trigger),
+  the same definition in `totals` and the session row; an older `sessions.json` without the field starts at 0, and `totals` always
+  come from the ledger rows.
 - **Handoffs**: **from the handoff document scan alone**, placed in the range by approval time (by file modification
   time when there is no approval record). `bootstrap_*` events are not counted, which avoids double counting.
 - **By reviewer**: `picks` come from `reviewer_pick` events; `handoffs` come from the `reviewer` field of the approval
@@ -834,6 +904,20 @@ plugin never makes a model inference call.
 - "Probe" of a reviewer or a lead/worker route is catalog visibility only; quota, credentials and the reasoning tier are unverified.
 - The lead chain and its per-route efforts live under Settings → Lead command chain (the defaults are the same A / B / C); `lead.strategy` defaults to `inherit`, so the plugin never changes the session model on its own.
 - The soft line is only displayed in the state of `relay_status`.
+- **The no-compaction guard exposes a configuration fact that compaction used to hide**: with the glm-5.4 adapter's
+  `contextWindow: 512000` / `maxTokens: 65536`, input plus the reserved output must fit in 512k, so the message budget is
+  446,464 — the default 450k hard line and 480k emergency line sit above it. If the provider rejects "prompt + max_tokens >
+  window", the session would be refused at ~446k before `relay_due` is injected at 450k. The plugin therefore caps the
+  relay line at the budget (`relay_due` fires at `min(hard line, budget)`, 446,464 here); `relay_status.budget` /
+  `/state.budget` report which lines exceed the budget. To keep the ledger's `thresholdTokens` equal to the line that
+  actually fires, consider moving the three lines below the budget (380k / 400k / 430k, say) or lowering that model's
+  `maxTokens` to 32768 (a 479k budget); a manual `/compact` remains the escape hatch.
+- The no-compaction guard reuses the plugin's existing "subagent" test (`isSubagentHeader`: `parentSession` or
+  `origin: 'subagent'`), which also covers `side` / `rewind` sessions and historical forks that keep `parentSession`:
+  with `excludeSubagents: true` (the default) those sessions are not blocked and are still compacted by DSH; turn
+  `excludeSubagents` off to include them.
+- With two copies of the plugin mounted on the same engine (not the normal setup), the one unloaded first removes the
+  other's wrap; a single mount is unaffected.
 - The failover applies to verified bootstrap sessions only; with several models under one provider it locates the actual failing model and falls back only when that is unknowable (recorded in the ledger). After a switch the next turn opens by itself and spends the new route's quota; a turn the user stopped is not resumed.
 - **`worker.enabled` defaults to on**: after upgrading, `relay_due` gains a division-of-labour line; change the candidates or turn the role off when `智谱-glm-a` / `智谱-glm-b` are absent.
 - Full access only honours **exact paths** in the host authorization file and only for `path` rules; the file must be

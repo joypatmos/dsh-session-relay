@@ -43,7 +43,7 @@ import { join } from 'node:path'
 import { ensureDataDir, writeFileAtomic } from './config.js'
 import { resolveReviewer } from './reviewers.js'
 
-export const EVENT_KINDS = Object.freeze(['relay_due', 'bootstrap_grant', 'workspace_grant', 'bootstrap_seen', 'failover', 'failover_scheduled', 'failover_resume', 'reviewer_pick', 'handoff_seen', 'decision_nudge', 'route_switch'])
+export const EVENT_KINDS = Object.freeze(['relay_due', 'bootstrap_grant', 'workspace_grant', 'bootstrap_seen', 'failover', 'failover_scheduled', 'failover_resume', 'reviewer_pick', 'handoff_seen', 'decision_nudge', 'route_switch', 'compaction_blocked'])
 export const LEDGER_VERSION = 1
 export const ROTATE_BYTES = 8 * 1024 * 1024
 export const ROTATE_KEEP = 2
@@ -300,7 +300,7 @@ export function normalizeEvent(event, now) {
   for (const field of ['key', 'origin', 'sessionId', 'cwd', 'workspaceId', 'model', 'provider']) {
     if (typeof event[field] === 'string' && event[field].length > 0) record[field] = event[field].slice(0, 4_096)
   }
-  for (const field of ['pressureTokens', 'thresholdTokens', 'soft', 'emergency']) {
+  for (const field of ['pressureTokens', 'thresholdTokens', 'soft', 'emergency', 'budgetTokens', 'relayLineTokens']) {
     if (typeof event[field] === 'number' && Number.isFinite(event[field])) record[field] = event[field]
   }
   if (kind === 'failover' || kind === 'route_switch') {
@@ -345,6 +345,8 @@ function newSession(id) {
     relayDue: 0,
     failovers: 0,
     routeSwitches: 0,
+    /** Automatic compactions the no-compaction guard turned away for this session (one ledger row per trigger). */
+    compactionBlocked: 0,
     bootstrap: null,
     days: {},
   }
@@ -372,6 +374,7 @@ function serializeSession(session) {
   out.relayDue = session.relayDue
   out.failovers = session.failovers
   out.routeSwitches = session.routeSwitches
+  out.compactionBlocked = session.compactionBlocked
   out.days = { ...session.days }
   return out
 }
@@ -598,6 +601,7 @@ export class StatsStore {
     if (event.kind === 'relay_due') session.relayDue += 1
     else if (event.kind === 'failover') session.failovers += 1
     else if (event.kind === 'route_switch' && typeof event.meta?.refused !== 'string') session.routeSwitches += 1
+    else if (event.kind === 'compaction_blocked') session.compactionBlocked = (session.compactionBlocked ?? 0) + 1
     else if (event.kind === 'bootstrap_grant') session.bootstrap = 'granted'
     else if (event.kind === 'bootstrap_seen' && session.bootstrap === null) session.bootstrap = 'seen'
     if (!quiet) this.scheduleFlush()
@@ -875,6 +879,7 @@ export class StatsStore {
       handoffs: handoffRows.length,
       failovers: events.filter(event => event.kind === 'failover').length,
       routeSwitches: events.filter(event => event.kind === 'route_switch' && typeof event.meta?.refused !== 'string').length,
+      compactionBlocked: events.filter(event => event.kind === 'compaction_blocked').length,
       reviewerPicks: events.filter(event => event.kind === 'reviewer_pick').length,
       avgActiveMs: monitored > 0 ? Math.round(totalActiveMs / monitored) : 0,
       totalActiveMs,
@@ -897,6 +902,7 @@ export class StatsStore {
         relayDue: session.relayDue,
         failovers: session.failovers,
         routeSwitches: session.routeSwitches,
+        compactionBlocked: session.compactionBlocked ?? 0,
         bootstrap: session.bootstrap !== null,
         bootstrapKind: session.bootstrap,
       }))

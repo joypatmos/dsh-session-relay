@@ -130,6 +130,7 @@ export function defaultConfig() {
       approvalSuffix: DEFAULT_APPROVAL_SUFFIX,
     },
     decision: { enabled: true, enforce: true },
+    compaction: { block: true },
     stats: { retentionDays: 180, maxSessions: 2_000, rescanMinutes: 5, autoBackfill: true },
     ui: { refreshMs: 15_000 },
   }
@@ -522,6 +523,26 @@ function validateDecision(value, error, warn) {
   return { enabled, enforce }
 }
 
+/**
+ * The no-compaction guard for matched workspaces: DSH's automatic compaction
+ * (step-boundary pressure, model-switch pressure and context-overflow
+ * recovery) is suppressed so a session keeps its whole context up to the
+ * relay lines and hands off instead. A manual `/compact` stays the user's own.
+ */
+function validateCompaction(value, error, warn) {
+  const defaults = defaultConfig().compaction
+  if (value === undefined) return clone(defaults)
+  if (!isPlainObject(value)) {
+    error('compaction', 'invalid_type', 'compaction must be an object')
+    return undefined
+  }
+  const src = mergeConfig(defaults, value, { warn })
+  const block = typeof src.block === 'boolean' ? src.block : undefined
+  if (block === undefined) error('compaction.block', 'not_boolean', 'compaction.block must be a boolean')
+  if (block === undefined) return undefined
+  return { block }
+}
+
 function validateStats(value, error, warn) {
   const defaults = defaultConfig().stats
   if (value === undefined) return clone(defaults)
@@ -621,6 +642,8 @@ export function validateConfig(input) {
   if (policy !== undefined) out.policy = policy
   const decision = validateDecision(src.decision, error, warn)
   if (decision !== undefined) out.decision = decision
+  const compaction = validateCompaction(src.compaction, error, warn)
+  if (compaction !== undefined) out.compaction = compaction
   const stats = validateStats(src.stats, error, warn)
   if (stats !== undefined) out.stats = stats
   const ui = validateUi(src.ui, error, warn)
@@ -751,6 +774,9 @@ export function buildConfigSchema(Schema) {
     enabled: Schema.boolean().default(true),
     enforce: Schema.boolean().default(true),
   })
+  const Compaction = Schema.object({
+    block: Schema.boolean().default(true).description('Suppress automatic context compaction for matched workspaces so the session hands off instead.'),
+  })
   const Stats = Schema.object({
     retentionDays: Schema.number().step(1).min(LIMITS.minRetentionDays).max(LIMITS.maxRetentionDays).default(180),
     maxSessions: Schema.number().step(1).min(LIMITS.minMaxSessions).max(LIMITS.maxMaxSessions).default(2_000),
@@ -776,6 +802,7 @@ export function buildConfigSchema(Schema) {
     worker: Worker.volatile(),
     policy: Policy.volatile(),
     decision: Decision.volatile(),
+    compaction: Compaction.volatile(),
     stats: Stats.volatile(),
     ui: Ui.volatile(),
   })
@@ -913,4 +940,3 @@ export class FileConfigStore {
     return this.save(config, current?.version ?? CONFIG_VERSION)
   }
 }
-
