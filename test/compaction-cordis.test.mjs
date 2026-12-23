@@ -14,9 +14,13 @@
  * `compactIfNeeded` inside its own `agent/pre-step` hook (incl. remount
  * `lost` → `armed(inject)` pairing), and two production-order cases (engine
  * registered before the relay) for the prepended heal-only hooks on pre-step
- * and overflow `request-error`. Case 9 reproduces DSH web-app's isolated
- * per-preset compaction realm (`ctx.isolate('compaction')`), where host
- * `inject` stays PENDING and the engine is wrapped per instance via `agent.ctx`.
+ * and overflow `request-error`. Case 9 reproduces DSH web-app's REAL preset topology
+ * with vendored `@deepseek-ai/dsh-scope` (`createScope` + `bindScopeParent`): `agent.ctx`
+ * is linked to its preset only via dsh-scope parent keys, so `agent.ctx.get('compaction')`
+ * is undefined, host `inject` stays PENDING, and `agentPresets.serviceFor` resolves and
+ * wraps the preset engine (`realm: 'preset'`). Case 10 covers fallback (b) via `agent.ctx.get`
+ * when `serviceFor` resolves nothing, and case 11 covers `serviceFor` returning a torn-down
+ * provider fiber (state !== 2 → not wrapped, one `failed{realm: 'preset'}` row).
  */
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
@@ -24,6 +28,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { Context, Service } from './vendor/node_modules/@deepseek-ai/cordis/lib/index.js'
+import { createScope, bindScopeParent, scopeOf, scopeParentOf } from './vendor/node_modules/@deepseek-ai/dsh-scope/lib/index.js'
 import * as relay from '../index.js'
 import { demoConfig, makeAgent } from './helpers.mjs'
 
@@ -37,6 +42,30 @@ function rawOf(value) {
 
 const ownsCompactIfNeeded = inst => Object.prototype.hasOwnProperty.call(inst, 'compactIfNeeded')
 const wrappedOn = inst => ownsCompactIfNeeded(inst) && inst[WRAP_KEY] !== undefined
+
+// Faithful JS copies of `withinFiber` and `serviceForMount` from DSH 0.3.0-rc.2's
+// `@deepseek-ai/dsh-agent-preset-registry` (`src/mount.ts`): fiber ownership is object
+// identity up the `parent.fiber` chain, and store slots are matched by `impl.name`.
+function withinFiber(fiber, root) {
+  let current = fiber
+  while (true) {
+    if (current === root) return true
+    const parent = current.parent.fiber
+    if (parent === current) return false
+    current = parent
+  }
+}
+
+function serviceForMount(ctx, mount, name) {
+  const store = ctx.reflect.store
+  for (const key of Object.getOwnPropertySymbols(store)) {
+    const impl = store[key]
+    if (impl === undefined) continue
+    if (impl.name !== name) continue
+    if (withinFiber(impl.ctx.fiber, mount.fiber)) return impl.value
+  }
+  return undefined
+}
 
 async function until(predicate, label, timeoutMs = 3_000) {
   const deadline = Date.now() + timeoutMs
@@ -139,6 +168,26 @@ function createEnv(t, { config = {} } = {}) {
     listProviders() { return [] },
     async resolveModelInfo() { return { context: { contextWindow: 512_000 }, defaultMaxTokens: 65_536 } },
   })
+
+  // Host-plane `agentPresets` registry matching DSH's `AgentPresetRegistry` resolution
+  // (`generationFor` + `serviceFor` in `src/index.ts`, `serviceForMount` in `src/mount.ts`).
+  // Tests that never mount a preset scope leave `presetGenerations` empty, so `serviceFor`
+  // returns `undefined` and the guard falls back to `agent.ctx` or host `ctx.get`.
+  const presetGenerations = new Map()
+  const override = { active: false, value: undefined }
+  const presetRegistry = {
+    generationFor(agentCtx) {
+      const key = scopeOf(agentCtx)
+      const parent = key === undefined ? undefined : scopeParentOf(key)
+      return parent === undefined ? undefined : presetGenerations.get(parent)
+    },
+    serviceFor(agent, name) {
+      if (override.active) return override.value
+      const mount = this.generationFor(agent.ctx)?.mount
+      return mount === undefined ? undefined : serviceForMount(ctx, mount, name)
+    },
+  }
+  ctx.provide('agentPresets', presetRegistry)
   ctx.on('internal/plugin', fiber => { fibers.push(fiber) })
 
   t.after(async () => {
@@ -181,11 +230,50 @@ function createEnv(t, { config = {} } = {}) {
   const step = (agent = defaultAgent(), inner = { kind: 'enter', messages: [] }) =>
     ctx.waterfall('agent/pre-step', { agent, turn: 1, step: 1, messages: [], signal: undefined }, async () => inner)
 
+  /**
+   * Mount a preset subtree the way DSH does: `createScope(ctx, key).ctx.extend({})`
+   * with `FakeEngine` provided inside an `isolate('compaction')` realm, and a
+   * `mount` record shaped like `mountPreset`'s (`fiber: presetContext.fiber`).
+   */
+  const mountPresetEngine = async (options = {}) => {
+    const key = {}
+    const scope = createScope(ctx, key)
+    handles.push({ dispose: () => scope.dispose() }) // disposed AFTER engine handle below (LIFO)
+    const presetContext = scope.ctx.extend({})
+    const realm = presetContext.isolate('compaction')
+    const handle = realm.plugin(FakeEngine, options)
+    handles.push(handle)
+    const mount = { presetId: options.presetId ?? 'fixture-preset', fiber: presetContext.fiber, tree: null, key: scopeOf(presetContext) }
+    presetGenerations.set(key, { scope, key, mount, users: 0, retired: false })
+    await until(() => serviceForMount(ctx, mount, 'compaction') !== undefined, 'preset compaction engine active')
+    return { key, scope, mount, realm, presetContext, handle, inst: rawOf(serviceForMount(ctx, mount, 'compaction')) }
+  }
+
+  /**
+   * Create an Agent context the way dsh-agent-loop does: its own scope context
+   * (`createScope(ctx, otherKey).ctx`), linked to the preset generation ONLY by
+   * `bindScopeParent(otherKey, presetKey)` — not by cordis context inheritance.
+   */
+  const createPresetAgent = (presetKey, extra = {}) => {
+    const agentKey = {}
+    const agentScope = createScope(ctx, agentKey)
+    const binding = bindScopeParent(agentKey, presetKey)
+    handles.push({ dispose: () => agentScope.dispose() }) // disposed FIRST on teardown (LIFO)
+    const agent = makeAgent({ cwd: join(workspace, 'sub'), id: 'session-fixture-preset-agent', createdAt: Date.now() - 60_000, ...extra, ctx: agentScope.ctx })
+    return { agent, agentKey, agentScope, binding }
+  }
+
+  const setPresetServiceOverride = (value) => {
+    override.active = true
+    override.value = value
+  }
+
   return {
     ctx, home, workspace, tools, fibers,
     get api() { return api },
     setMeter(value) { meterTokens = value },
-    mountEngine, mountRelay, rawOf: () => rawOf(ctx.get('compaction')),
+    mountEngine, mountRelay, mountPresetEngine, createPresetAgent, setPresetServiceOverride, agentPresets: presetRegistry,
+    rawOf: () => rawOf(ctx.get('compaction')),
     defaultAgent, status, compactionStatus, guardRows, step,
   }
 }
@@ -439,11 +527,71 @@ test('cordis: engine request-error hook registered before relay blocks overflow 
   assert.ok(env.guardRows().some(row => row.meta?.state === 'armed' && row.meta?.trigger === 'request-error'), 'armed{trigger: request-error} row written by the overflow-path heal')
 })
 
-// 9. DSH web-app live composition: `compaction-basic` is disabled on the host plane and each
-//    agent preset mounts its own compaction engine inside an isolated realm (`isolate: { compaction: true }`).
-//    Host `ctx.get('compaction')` is undefined and `ctx.inject(['compaction'])` stays PENDING, so the
-//    guard resolves and wraps per instance via `agent.ctx.get('compaction', false)`.
-test('cordis: isolated per-preset compaction realm invisible to host inject is wrapped per agent via agent.ctx', async (t) => {
+// 9. PRIMARY live topology (DSH 0.3.0-rc.2): presets mount via `createScope(this.owner, key).ctx.extend({})`
+//    and agents link to the preset generation through `bindScopeParent` (dsh-scope), NOT cordis inheritance.
+//    `agent.ctx.get('compaction')` is `undefined`, host `inject` stays PENDING, and the ONLY lookup that finds
+//    the engine is `agentPresets.serviceFor(agent, 'compaction')`.
+test('cordis: DSH preset topology via serviceFor (agent.ctx.get undefined, host inject pending) wraps per preset realm', async (t) => {
+  const env = createEnv(t)
+  const preset1 = await env.mountPresetEngine({ presetId: 'preset-alpha', preStepHook: true })
+  const { agent: agent1 } = env.createPresetAgent(preset1.key, { id: 'session-fixture-preset-alpha-agent' })
+
+  assert.equal(env.ctx.get('compaction'), undefined, 'host plane does not see preset-isolated compaction')
+  assert.equal(agent1.ctx.get('compaction'), undefined, 'real DSH topology: agent.ctx.get(compaction) is undefined (dsh-scope parent, not isolate inheritance)')
+  assert.equal(rawOf(env.agentPresets.serviceFor(agent1, 'compaction')), preset1.inst, 'agentPresets.serviceFor resolves preset 1 engine instance')
+  assert.equal(preset1.inst.ctx.fiber.state, 2, 'preset 1 provider fiber is ACTIVE (state 2)')
+
+  await env.mountRelay()
+  const before = await env.compactionStatus()
+  assert.equal(before.detail.inject, 'pending')
+  assert.equal(before.engine, false)
+  assert.equal(before.engines, 0)
+  assert.equal(before.detail.realm, null)
+  const injectChildren = () => env.fibers.filter(f => f.uid !== null && Object.keys(f.inject ?? {}).includes('compaction'))
+  assert.equal(injectChildren().length, 1)
+  assert.equal(injectChildren()[0].state, 0, 'host compaction inject child fiber is PENDING (state 0)')
+
+  env.setMeter(390_000)
+  const decision1 = await env.step(agent1)
+  assert.equal(decision1?.kind, 'enter')
+  assert.deepEqual(preset1.inst.calls, [], 'realm engine original compactIfNeeded body ran 0 times via serviceFor wrap')
+  assert.equal(wrappedOn(preset1.inst), true, 'wrap landed on preset 1 raw engine instance')
+
+  const after1 = await env.compactionStatus(agent1)
+  assert.equal(after1.engine, true)
+  assert.equal(after1.engines, 1)
+  assert.equal(after1.detail.realm, 'preset')
+  assert.equal(after1.detail.lastError, null)
+  assert.equal(after1.detail.host, 'engine-unavailable')
+  assert.equal(after1.detail.inject, 'pending')
+  assert.equal(injectChildren()[0].state, 0, 'inject child fiber still PENDING after preset wrap')
+  assert.equal(env.api.stats.recent({ limit: 50, kind: 'compaction_blocked' }).length, 1, 'compaction_blocked row recorded')
+  assert.ok(env.guardRows().some(row => row.meta?.state === 'armed' && row.meta?.trigger === 'pre-step' && row.meta?.realm === 'preset'), 'armed{trigger: pre-step, realm: preset} row written')
+  const ruleText1 = decision1.messages.map(item => (item.content ?? []).map(part => part.text ?? '').join('')).join('\n')
+  assert.ok(ruleText1.includes('已被插件拦截'), 'rule text for that agent says 已被插件拦截')
+
+  // Second preset generation + its own agent scope: `serviceFor` resolves each agent's own preset engine.
+  const preset2 = await env.mountPresetEngine({ presetId: 'preset-beta', preStepHook: true })
+  const { agent: agent2 } = env.createPresetAgent(preset2.key, { id: 'session-fixture-preset-beta-agent' })
+  assert.notEqual(preset2.inst, preset1.inst)
+  assert.equal(agent2.ctx.get('compaction'), undefined)
+  assert.equal(rawOf(env.agentPresets.serviceFor(agent2, 'compaction')), preset2.inst, 'serviceFor maps agent 2 to preset 2 (not preset 1)')
+  assert.equal(ownsCompactIfNeeded(preset2.inst), false, 'preset 2 engine not wrapped before its agent steps')
+
+  const decision2 = await env.step(agent2)
+  assert.equal(decision2?.kind, 'enter')
+  assert.equal(ownsCompactIfNeeded(preset2.inst), true, 'preset 2 engine wrapped on its agent first step')
+  assert.deepEqual(preset2.inst.calls, [])
+  const after2 = await env.compactionStatus(agent2)
+  assert.equal(after2.engines, 2)
+  assert.equal(after2.detail.realm, 'preset')
+  assert.equal(after2.detail.lastError, null)
+  assert.ok(env.guardRows().some(row => row.meta?.state === 'armed' && row.meta?.realm === 'preset' && row.sessionId === agent2.session.id), 'second preset agent gets its own armed{realm: preset} row')
+})
+
+// 10. Fallback (b) path: `agentPresets.serviceFor` resolves nothing (agent context is NOT scope-linked to
+//     a preset generation), but `agent.ctx` directly inherits an isolated realm (`realm.extend({})`).
+test('cordis: fallback (b) via agent.ctx.get wraps an isolated realm engine when agentPresets resolves none', async (t) => {
   const env = createEnv(t)
   const realmHandles = []
   t.after(async () => {
@@ -485,6 +633,7 @@ test('cordis: isolated per-preset compaction realm invisible to host inject is w
   const after1 = await env.compactionStatus(agent1)
   assert.equal(after1.engine, true)
   assert.equal(after1.engines, 1, 'one wrapped engine instance')
+  assert.equal(after1.detail.realm, 'agent', 'fallback (b) records detail.realm = agent')
   assert.equal(after1.detail.lastError, null, 'a protected agent-realm session has no lastError despite host plane lacking an engine')
   assert.equal(after1.detail.host, 'engine-unavailable', 'host-plane outcome lives in detail.host (engine-unavailable), not lastError')
   assert.equal(after1.detail.inject, 'pending', 'host-plane inject is still pending: no host-plane engine exists')
@@ -517,6 +666,7 @@ test('cordis: isolated per-preset compaction realm invisible to host inject is w
   const after2 = await env.compactionStatus(agent2)
   assert.equal(after2.engines, 2, 'two wrapped engine instances, one per preset realm')
   assert.equal(after2.engine, true)
+  assert.equal(after2.detail.realm, 'agent')
   assert.equal(after2.detail.lastError, null)
   assert.equal(after2.detail.host, 'engine-unavailable')
   assert.equal(after2.detail.inject, 'pending')
@@ -528,4 +678,41 @@ test('cordis: isolated per-preset compaction realm invisible to host inject is w
   await agentCtx1.waterfall('agent/pre-step', { agent: agent1, turn: 2, step: 1, messages: [], signal: undefined }, async () => ({ kind: 'enter', messages: [] }))
   assert.equal((await env.compactionStatus(agent1)).engines, 2)
   assert.equal(env.guardRows().filter(row => row.meta?.state === 'armed' && row.meta?.realm === 'agent').length, 2, 'exactly two realm armed rows (one per instance)')
+})
+
+// 11. `agentPresets.serviceFor` returns an engine whose providing fiber has been torn down (not ACTIVE,
+//     state !== 2): the guard must NOT wrap that stale instance and records one `failed{realm: 'preset'}` row.
+test('cordis: serviceFor returning a torn-down preset provider is not wrapped and records one failed row (realm preset)', async (t) => {
+  const env = createEnv(t)
+  const preset = await env.mountPresetEngine({ presetId: 'preset-torn', preStepHook: true })
+  const { agent } = env.createPresetAgent(preset.key, { id: 'session-fixture-preset-torn-agent' })
+  await env.mountRelay()
+
+  const staleInst = preset.inst
+  await preset.handle.dispose()
+  assert.notEqual(staleInst.ctx.fiber.state, 2, 'provider fiber is torn down (state !== 2)')
+  // DSH deletes store slots on unload so serviceFor returns undefined; a stale generation can also
+  // still hand back the torn-down implementation. Simulate `serviceFor` returning that stale object.
+  env.setPresetServiceOverride(staleInst)
+
+  await env.step(agent)
+  await env.step(agent)
+
+  assert.equal(wrappedOn(staleInst), false, 'torn-down provider instance was not wrapped')
+  assert.equal(ownsCompactIfNeeded(staleInst), false, 'no wrapper property on torn-down instance')
+  assert.deepEqual(staleInst.calls, [], 'torn-down engine original body never ran')
+
+  const failedRows = env.guardRows().filter(row => row.meta?.state === 'failed')
+  assert.equal(failedRows.length, 1, 'exactly one failed row despite two pre-steps')
+  assert.equal(failedRows[0].meta.realm, 'preset', 'failed row records meta.realm = preset')
+  assert.equal(failedRows[0].sessionId, agent.session.id)
+  assert.equal(typeof failedRows[0].meta.error, 'string')
+  assert.ok(!env.guardRows().some(row => row.meta?.state === 'armed'), 'no armed row written for torn-down provider')
+
+  const view = await env.compactionStatus(agent)
+  assert.equal(view.engine, false)
+  assert.equal(view.engines, 0)
+  assert.equal(view.detail.realm, null, 'detail.realm stays null when nothing armed')
+  assert.equal(view.detail.lastError, 'engine-unavailable')
+  assert.equal(view.detail.host, 'engine-unavailable')
 })

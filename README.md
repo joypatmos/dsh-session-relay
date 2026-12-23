@@ -171,9 +171,11 @@ glm-5.4 的消息预算 446,464（512k − 65,536 输出预留）——若供应
 
 - **引擎按 preset 隔离解析、按实例包装**：DSH Web 组合在宿主平面禁用了宿主级 `compaction-basic`（插件管理器 `include:compaction-basic enabled:false`），
   而把压缩栈挂在每个 agent preset 分组内并用 `isolate: { compaction: true }` 隔离——所以宿主 `ctx.get('compaction')` 为 `undefined`、宿主 `ctx.inject(['compaction'])`
-  永远停在 `pending`。守卫在每次 `agent/pre-step` 与 `agent/request-error` 的 **prepend 自愈钩子**里先经 `agent.ctx.get('compaction', false)` 解析
-  **该 agent 所在 preset realm 的引擎实例**，再用 `ctx.get('compaction', false)` 找宿主平面引擎（供其它在宿主提供引擎的组合使用，宿主钩子 `ctx.inject` /
-  `internal/service` 也保留）。包装按实例记账（`WeakMap` `wrapped` + 实例集合 `liveInstances`/`liveWraps`），每个 preset realm 各包一份自己的实例、互不覆盖；
+  永远停在 `pending`；而且 agent 的 `agent.ctx` 是通过 dsh-scope 父键（`bindScopeParent`）挂到 preset 代的、并非 cordis isolate 继承子上下文，
+  所以 `agent.ctx.get('compaction')` 也拿不到。守卫在每次 `agent/pre-step` 与 `agent/request-error` 的 **prepend 自愈钩子**里按序解析
+  （`resolveAgentEngine`）：(a) 首选 `agentPresets.serviceFor(agent, 'compaction')`（`dsh-agent-preset-registry` 按 `withinFiber` 沿 fiber 父链找 preset 子树内的服务实例；
+  守卫只接受提供方 fiber 处于 ACTIVE（`state === 2` 或非数值）且至少有一个压缩方法的实例），(b) 回退 `agent.ctx.get('compaction', false)`（供 agent 上下文直接继承 realm 的宿主），
+  (c) 再回退宿主 `ctx.get('compaction', false)`（宿主钩子 `ctx.inject` / `internal/service` 也保留）。包装按实例记账（`WeakMap` `wrapped` + 实例集合 `liveInstances`/`liveWraps`），每个 preset realm 各包一份自己的实例、互不覆盖；
   规则第 5 条里的 `compactionEnforced` 按当前 agent 的实例是否已包好传入，不用全局布尔值。包装落在解开 `cordis.original` 的实例本身上，包住两个入口与汇点
   `compactRegion`；冻结实例拒包时告警一次并如实报 `engine: false`。`relay_status.compaction` 与 `/state` 的 `compaction` 报出 `{ block, engine, methods, engines, detail }`：
   `engine` 为 true 表示当前至少包着一个实例，`engines` 为已包装的引擎实例数，`detail.inject` 只反映宿主平面的注入回调（隔离 realm 下可一直为 `pending`）。
@@ -184,13 +186,13 @@ glm-5.4 的消息预算 446,464（512k − 65,536 输出预留）——若供应
   后端的 compaction-basic 先于本插件挂载，它自己的 `pre-step` 与上下文溢出恢复 `request-error` 监听器本来排在前面，只有把 `healCompactionGuard`
   **排在宿主监听器之前**（全程透明：不改 `payload` 或返回值，只调一次 `next()`，异常内部吞掉），才能在丢失后的第一步、在后端调用 `compactIfNeeded`
   之前把引擎重新包好；主监听器开头也保留一次内联 `healCompactionGuard`（已就位时是空操作）。`internal/service` 仍负责引擎重载时的重包。
-  自愈优先经 `agent.ctx.get('compaction', false)`、其次 `ctx.get('compaction', false)` 即时包裹尚未包装的引擎实例（`ensureCompactionWrap` 按实例判重、不注册 cordis effect，统一在 `dispose()` 还原全部 `liveWraps` 并记 `dispose`）。
+  自愈优先经 `agentPresets.serviceFor(agent, 'compaction')`，再回退 `agent.ctx.get('compaction', false)`、宿主 `ctx.get('compaction', false)` 即时包裹尚未包装的引擎实例（`ensureCompactionWrap` 按实例判重、不注册 cordis effect，统一在 `dispose()` 还原全部 `liveWraps` 并记 `dispose`）。
   已就位时还会比对当前服务实例是否仍是包装所在实例（实例被直接替换而没发注销事件时记 `lost`、`reason: 'service-replaced'` 后重包）。
-  丢失与重新就位都写 `compaction_guard` 台账行（`state` 为 `lost` / `armed` / `failed`，`armed` / `failed` 行带 `meta.realm`：`agent` 表示经 agent 上下文包装、`host` 表示宿主平面）；受保护的命中会话自愈失败时按会话 × 原因只写一条
+  丢失与重新就位都写 `compaction_guard` 台账行（`state` 为 `lost` / `armed` / `failed`，`armed` / `failed` 行带 `meta.realm`：`preset` 表示经 `agentPresets.serviceFor` 找到 preset 引擎、`agent` 表示回退 `agent.ctx.get` 包装、`host` 表示宿主平面）；受保护的命中会话自愈失败时按会话 × 原因只写一条
   `failed` 并告警一次，下一步继续重试，重新接上时 `detail.healed` 递增。面板概览显示 `engine: true (engines: N)` 或 `engine: false — <lastError / lostReason / inject>`，
   台账可筛选「拦截守卫」。
   `detail` 字段：`inject`（`pending` / `called` / `threw` / `unavailable`）、`attempts`（尝试包装次数）、`lastAt`（最近尝试时间戳）、
-  `lastError`（仅在守卫未保护该命中会话时由 `reportHealFailed` 写入：未受保护原因，`engine-unavailable` 或方法失败汇总；已受保护时为 `null`）、`host`（宿主平面结果：宿主实例已包装为 `armed`、宿主平面无引擎为 `engine-unavailable`、宿主注入尚未回调且宿主未包装为 `inject-pending`，初始为 `null`）、`level`（`instance` 表示实例级包装，丢失时清空为 `null`）、`failed`（各未包住方法的
+  `lastError`（仅在守卫未保护该命中会话时由 `reportHealFailed` 写入：未受保护原因，`engine-unavailable` 或方法失败汇总；已受保护时为 `null`）、`host`（宿主平面结果：宿主实例已包装为 `armed`、宿主平面无引擎为 `engine-unavailable`、宿主注入尚未回调且宿主未包装为 `inject-pending`，初始为 `null`）、`realm`（当前 agent 的引擎由哪个 realm 武装：`preset` / `agent` / `host`，无已武装引擎时为 `null`）、`level`（`instance` 表示实例级包装，丢失时清空为 `null`）、`failed`（各未包住方法的
   `{ name, message }`）、`healed`（丢失后成功恢复次数）、`lostAt` 与 `lostReason`（最近一次丢失时间与原因）。统计口径新增
   `totals` 的 `compactionGuardLost`（引擎级丢失总数，仅全局计数）与会话行、`totals` 的 `compactionGuardFailed`。
 - 每个会话 × 触发方式只记一条 `compaction_blocked`（带首次拦截时的压力、后端阈值与当前路由），压力线上停留
@@ -480,7 +482,7 @@ Lead 链来自「设置 → Lead 指挥链」（默认即下表三组，顺序�
 
 | 工具 | 参数 | 用途 |
 | --- | --- | --- |
-| `relay_status` | 无 | 读取本会话的接力状态：压力与三阈值、`state`（`NORMAL` / `SOFT` / `RELAY_DUE` / `UNKNOWN`）、是否已注入、是否 bootstrap 会话、权限预设、当前路由是否在白名单内、工作区命中详情、复核方目录、统计摘要、持久化模式与回填状态；禁止压缩开启时另报 `compaction: { block, engine, methods, engines, detail }`（`detail` 含自愈诊断 `inject` / `attempts` / `lastError` / `host` / `failed` / `healed` / `lostAt` / `lostReason` 等）、生效接力线 `relayLineTokens`（硬线按模型消息预算封顶后的值）、判定用量 `projectedTokens`（后端同式的 `measure`，下次请求的预计量）与 `budget`（硬线 / 紧急线超出预算的发现，`null` 为无） |
+| `relay_status` | 无 | 读取本会话的接力状态：压力与三阈值、`state`（`NORMAL` / `SOFT` / `RELAY_DUE` / `UNKNOWN`）、是否已注入、是否 bootstrap 会话、权限预设、当前路由是否在白名单内、工作区命中详情、复核方目录、统计摘要、持久化模式与回填状态；禁止压缩开启时另报 `compaction: { block, engine, methods, engines, detail }`（`detail` 含自愈诊断 `inject` / `attempts` / `lastError` / `host` / `realm` / `failed` / `healed` / `lostAt` / `lostReason` 等）、生效接力线 `relayLineTokens`（硬线按模型消息预算封顶后的值）、判定用量 `projectedTokens`（后端同式的 `measure`，下次请求的预计量）与 `budget`（硬线 / 紧急线超出预算的发现，`null` 为无） |
 | `relay_route` | `{provider, model, reasoningEffort?}` | 为下一步选择主模型路由。只接受配置的 Lead 链（默认上表 A / B / C；`lock` 只放行第一条启用候选）；`reasoningEffort` 省略或等于该路由的档位；provider 需已注册；每次实际切换与每次被拒绝的调用都记一条 `route_switch`（无 owning agent 的调用、重申当前路由、插件禁用 / 未命中工作区 / 被排除的子代理不记） |
 | `relay_stats` | `{action: summary\|sessions\|ledger, range?, limit?}` | 聚合统计（默认 `summary` + `all`）、会话列表或最近事件，`limit` 1–500 |
 | `relay_reviewers` | `{action: list\|pick}` | 列出候选及 `catalogAvailable`；`pick` 按策略选定一个，成功时记 `reviewer_pick` 并返回创建只读复核子代理的提示 |
@@ -729,7 +731,7 @@ curl -s -X POST -H 'content-type: application/json' -H "Origin: <gui-url>" \
 | `handoff_seen` | **仅实时**：bootstrap 审批门禁拒绝自动提权（`meta.gate=deny`、`meta.code`、`meta.reasons` 计数）。不参与交接 KPI |
 | `decision_nudge` | **仅实时**：`agent/turn-stopping` 回合末催办成功一次（key `decision_nudge#<sessionId>#<turn>`，`meta.turn` 为回合号） |
 | `compaction_blocked` | **仅实时**、按键去重：禁止压缩守卫拦下一次 DSH 真正要做的自动压缩（key `compaction_blocked#<sessionId>#<trigger>`，每个会话 × 触发一条；`meta.trigger` 为 `pressure` / `context-overflow` / `model-switch` / `region`，`meta.method` 为被拦的入口（`compactIfNeeded` / `compactPressure` / `compactRegion`），`meta.threshold` 为被拦时对照的后端阈值（溢出与容量未知时缺省），`meta.measured` 为判定所用的 `measure` 值（未实测时缺省），`meta.unverified: true` 标记 fail-closed 的未实测拦截（汇点行恒有）；带首次拦截时的 `pressureTokens` 与当前路由）。压力未到后端阈值的询问原样放行、不记。计入会话行与 `totals` 的 `compactionBlocked` |
-| `compaction_guard` | **仅实时**：禁止压缩守卫自身的生命周期事件。`meta.state` 为 `lost`（包装丢失，`meta.reason`：`inject-cleanup` 子 fiber 清理 / `service-unset` 服务注销 / `dispose` 卸载 / `inject-reload` 注入回调重包失败 / `service-replaced` 实例被替换）、`armed`（重新就位，`meta.trigger`：`inject` 注入回调包装 / `internal/service` 服务通知 / `pre-step` 步间自愈 / `request-error` 溢出恢复自愈，`meta.realm` 为 `agent` 或 `host`）或 `failed`（自愈未就位，`meta.reason` 与 `meta.error` 为原因）。带 `meta.inject` / `meta.attempts` / `meta.level` 等标量诊断；`lost` / `armed` 不去重（键含时间与单调序号），`failed` 按 `compaction_guard#failed#<sessionId 或 global>#<reason>` 去重（每会话每原因至多一条）。守卫命中非子代理会话上下文时附 `sessionId` / `cwd` / `workspaceId` / 路由，否则不附会话字段。`lost`（引擎级，不带会话归属）只计入 `totals.compactionGuardLost`；`failed`（带会话归属）计入会话行与 `totals` 的 `compactionGuardFailed` |
+| `compaction_guard` | **仅实时**：禁止压缩守卫自身的生命周期事件。`meta.state` 为 `lost`（包装丢失，`meta.reason`：`inject-cleanup` 子 fiber 清理 / `service-unset` 服务注销 / `dispose` 卸载 / `inject-reload` 注入回调重包失败 / `service-replaced` 实例被替换）、`armed`（重新就位，`meta.trigger`：`inject` 注入回调包装 / `internal/service` 服务通知 / `pre-step` 步间自愈 / `request-error` 溢出恢复自愈，`meta.realm` 为 `preset` / `agent` / `host`）或 `failed`（自愈未就位，`meta.reason` 与 `meta.error` 为原因）。带 `meta.inject` / `meta.attempts` / `meta.level` 等标量诊断；`lost` / `armed` 不去重（键含时间与单调序号），`failed` 按 `compaction_guard#failed#<sessionId 或 global>#<reason>` 去重（每会话每原因至多一条）。守卫命中非子代理会话上下文时附 `sessionId` / `cwd` / `workspaceId` / 路由，否则不附会话字段。`lost`（引擎级，不带会话归属）只计入 `totals.compactionGuardLost`；`failed`（带会话归属）计入会话行与 `totals` 的 `compactionGuardFailed` |
 | `relay_due`（预算封顶时） | 触发线为 `min(硬线, 模型消息预算 − 余量)` 时多带 `budgetTokens` / `relayLineTokens` 与 `meta.budgetCapped: true`（见[禁止压缩](#禁止压缩no-compaction-guard)） |
 
 ### 口径

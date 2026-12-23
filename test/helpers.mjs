@@ -399,8 +399,9 @@ export function makeCtx(options = {}) {
       if (name === 'configEditor') return editor
       // The live agent registry, when a test mounts with already-live agents.
       if (name === 'agents') return agents
-      // `ctx.get('compaction', false)` (no strict flag semantics needed in the fake).
+      // `ctx.get('compaction', false)` / `ctx.get('agentPresets', false)` (no strict flag semantics needed in the fake).
       if (name === 'compaction') return ctx.services.compaction
+      if (name === 'agentPresets') return ctx.services.agentPresets
       return undefined
     },
     fiber: entry === undefined ? undefined : { entry },

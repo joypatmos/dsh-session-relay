@@ -51,10 +51,10 @@ in this package.
 
 ## 测试内嵌依赖（不随 npm 包发布）/ Test-only vendored packages (not published to npm)
 
-为了在纯 Node（无 DSH 桌面环境）下对真实的 Cordis 生命周期做回归测试，`test/vendor/node_modules/@deepseek-ai/` 内嵌了以下两个包的
-原始文件（`lib/index.js`、`package.json`、`LICENSE` 原样复制，仅测试导入；`package.json` `files` 不含 `test`，因此二者都不进入 npm 发布包）。
-两者均逐字复制自已安装的 DeepSeek Harness 0.3.0-rc.2（其 `node_modules/@deepseek-ai/cordis` 与 `node_modules/@deepseek-ai/cosmokit`，
-为 DSH 分叉的 Cordis），原始上游项目分别为 Cordis 与 Cosmokit 官方仓库：
+为了在纯 Node（无 DSH 桌面环境）下对真实的 Cordis 生命周期与 DSH scope 拓扑做回归测试，`test/vendor/node_modules/@deepseek-ai/` 内嵌了以下三个包的
+原始文件（`lib/index.js`、`package.json`、`LICENSE` 原样复制，仅测试导入；`package.json` `files` 不含 `test`，因此三者都不进入 npm 发布包）。
+三者均逐字复制自已安装的 DeepSeek Harness 0.3.0-rc.2（其 `node_modules/@deepseek-ai/` 下的 `cordis` 与 `cosmokit`（DSH 分叉的 Cordis）
+以及 `dsh-scope`），前两者原始上游项目分别为 Cordis 与 Cosmokit 官方仓库，第三者来自 DeepSeek Harness 仓库：
 
 - **`@deepseek-ai/cordis` 4.2.0**（`test/vendor/node_modules/@deepseek-ai/cordis/`，来自已安装 DeepSeek Harness 0.3.0-rc.2 的 `node_modules/@deepseek-ai/cordis`）
   - 原始上游项目：https://github.com/cordisjs/cordis
@@ -64,9 +64,13 @@ in this package.
   - 原始上游项目：https://github.com/cordisjs/cosmokit
   - 版权：Copyright (c) 2021-present Shigma
   - 许可：MIT License
+- **`@deepseek-ai/dsh-scope` 0.3.0-rc.2**（`test/vendor/node_modules/@deepseek-ai/dsh-scope/`，来自已安装 DeepSeek Harness 0.3.0-rc.2 的 `node_modules/@deepseek-ai/dsh-scope`）
+  - 原始上游项目：https://github.com/deepseek-ai/deepseek-harness（`packages/core/scope`）
+  - 版权：Copyright (c) 2026 DeepSeek
+  - 许可：MIT License
 
-两者（`lib/` 布局使 Cordis 对 `@deepseek-ai/cosmokit` 的依赖按标准 node_modules 解析）均按 MIT License 原样再分发，完整许可见各自目录下的
-`LICENSE` 文件，并一并附于此：
+三者（`lib/` 布局使对 `@deepseek-ai/cosmokit` 与 `@deepseek-ai/cordis` 的依赖按标准 node_modules 解析到同一份内嵌副本）均按 MIT License 原样再分发，完整许可见各自目录下的
+`LICENSE` 文件，并一并附于此。前两者（Cordis / Cosmokit）的 MIT License：
 
 ```
 MIT License
@@ -92,7 +96,33 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+`@deepseek-ai/dsh-scope` 的 MIT License：
+
+```
+MIT License
+
+Copyright (c) 2026 DeepSeek
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 Vendored under `test/vendor/` for tests only (never shipped in the npm package), copied verbatim (`lib/index.js`, `package.json`,
-`LICENSE`) from the installed DeepSeek Harness 0.3.0-rc.2 (`node_modules/@deepseek-ai/cordis` 4.2.0 and `node_modules/@deepseek-ai/cosmokit`
-1.10.0, DSH's fork of Cordis). Original upstream projects: https://github.com/cordisjs/cordis and https://github.com/cordisjs/cosmokit.
-Both Copyright (c) 2021-present Shigma, MIT License.
+`LICENSE`) from the installed DeepSeek Harness 0.3.0-rc.2 (`node_modules/@deepseek-ai/cordis` 4.2.0, `node_modules/@deepseek-ai/cosmokit`
+1.10.0 — DSH's fork of Cordis, both Copyright (c) 2021-present Shigma, upstream https://github.com/cordisjs/cordis and https://github.com/cordisjs/cosmokit — and
+`node_modules/@deepseek-ai/dsh-scope` 0.3.0-rc.2, Copyright (c) 2026 DeepSeek, upstream https://github.com/deepseek-ai/deepseek-harness). All MIT License.

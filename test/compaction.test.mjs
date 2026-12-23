@@ -394,7 +394,7 @@ test('relay_status and /state report the guard: the switch, whether an engine wa
     { ...status.compaction, detail: { ...status.compaction.detail, lastAt: null } },
     {
       block: true, engine: true, methods: ['compactIfNeeded', 'compactPressure', 'compactRegion'], engines: 1,
-      detail: { inject: 'called', attempts: 1, lastAt: null, lastError: null, host: 'armed', level: 'instance', failed: [], healed: 0, lostAt: null, lostReason: null },
+      detail: { inject: 'called', attempts: 1, lastAt: null, lastError: null, host: 'armed', realm: null, level: 'instance', failed: [], healed: 0, lostAt: null, lostReason: null },
     },
   )
   assert.equal(typeof status.compaction.detail.lastAt, 'number')
