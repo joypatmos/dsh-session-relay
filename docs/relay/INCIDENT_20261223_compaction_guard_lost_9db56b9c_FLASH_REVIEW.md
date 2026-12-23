@@ -42,5 +42,37 @@
 
 ## 第 3 轮 — P3 收尾
 
-三条 P3 由 k3.2-flash 修正（`healCompactionGuard(agent, trigger)`：`agent/request-error` 钩子记 `trigger: 'request-error'`，用例 8 断言，文档补 trigger 列表；测试头注释改为八个用例；CHANGELOG 去重文案）。lead 逐行核对并重跑全量门禁：`npm test` 486/486、`npm run check` OK。最终指纹 `795935112190318d1f58d630842d62cd9b93c264b9a5a6bb9ca6e480a81d37c5`（相对 READY 轮只有标签 / 注释 / 文案改动，不再触发第四轮复核）。
+三条 P3 由 k3.2-flash 修正（`healCompactionGuard(agent, trigger)`：`agent/request-error` 钩子记 `trigger: 'request-error'`，用例 8 断言，文档补 trigger 列表；测试头注释改为八个用例；CHANGELOG 去重文案）。lead 逐行核对并重跑全量门禁：`npm test` 486/486、`npm run check` OK。指纹 `795935112190318d1f58d630842d62cd9b93c264b9a5a6bb9ca6e480a81d37c5`（相对 READY 轮只有标签 / 注释 / 文案改动，不再触发第四轮复核）。本地提交 `569a477`。
+
+## 重挂载后的根因修正与第 4–5 轮（12-24 07:17 起）
+
+用户批准重挂载（`include:session-relay` 禁用→启用）后，新代码的诊断字段第一次把线上真相说出来：`relay_status.compaction.detail = { inject:'pending', attempts:0, lastError:'engine-unavailable' }`，
+台账 `compaction_guard#failed#…#engine-unavailable (inject: pending)`；插件管理器 `include:compaction-basic enabled:false`。
+**结构性根因**：DSH 0.3.0-rc.2 的 web-app composition 禁用宿主平面 `compaction-basic`，把压缩栈挂在每个 agent preset 的 `isolate: {compaction: true}` 域里；
+relay 在宿主平面看不见该服务（inject fiber 永远 PENDING、`ctx.get` 为空）。真实 cordis 隔离域复现与线上逐字一致；
+`agent.ctx.get('compaction')` 能解析域内引擎（cordis `reflect.get` 经 traceable tracker 用访问点 ctx 的隔离键）。
+
+- **第 4 轮（k3.2-flash）**：按实例包装——`healCompactionGuard` 先经 `agent.ctx.get('compaction')` 解析该 agent 所在域的引擎，再退到宿主平面；
+  `wrapped` WeakMap + `liveInstances`，`engines` 计数，`armed{trigger, meta.realm:'agent'|'host'}`，决策规则的 `compactionEnforcedFor(agent)` 按 agent 实例计算；
+  新增真实 cordis 隔离域用例（域内引擎 + DSH 式钩子先装、relay 宿主平面、inject PENDING、390k 被拦、第二个域各装一份 `engines === 2`）。487/487、check OK。
+  lead 独立探针（隔离域结构）确认 pre-step 后 `engine:true, engines:1, healed:1`，域内引擎出现 own 包装。
+- **第 5 轮（lead 探针发现 P3）**：agent 域装上后 `healHostCompaction` 落空把 `lastError` 写成 `engine-unavailable`，面板同时显示 engine:true 与错误。
+  修正：`detail.lastError` 只在 `reportHealFailed`（受守卫保护却未受保护的会话）赋值，宿主平面结果拆到 `detail.host`（`inject-pending | armed | engine-unavailable | null`）；
+  面板 `engine: true (engines: N)`。487/487、check OK。指纹 `4ca318df760524c88031095665b1b3cb518c729f33e73480b5c2174c20051156`。
+
+## 第 3 轮复核（终审，绑定 4ca318df…）— READY（P0=0，P1=0，P2=2，P3=3）
+
+`diff_sha256: 4ca318df760524c88031095665b1b3cb518c729f33e73480b5c2174c20051156`（与 lead 一致；复核方未改任何文件）。
+
+按实例簿记（`isInstanceWrapped` 四表核对、`forgetInstance` 拒绝不匹配记录、inject 清理核对记录身份、dispose 全量还原）、解析路径（try/catch、无 ctx 的假 agent 退到宿主平面、已装上时每步一次 `agent.ctx.get` 即返回、无台账行）、`lastError`/`detail.host` 语义、prepend 顺序与透明性、`internal/service` 钩子只影响宿主平面（vendored cordis `ReflectService.notify` 按隔离域过滤）、隔离域用例的真实性（域内挂引擎、宿主不可见、inject fiber state 0、390k 原方法未运行、第二个域首次步才装）——均核验通过。
+
+| 级别 | 发现 | 处置 |
+| --- | --- | --- |
+| P2-1 | 生产布局下（域内引擎存在但不可包装、宿主平面为空）`healHostCompaction` 把共享的 `lastWrapFailure` 覆盖成 `engine-unavailable`，`failed` 行与告警丢失真实的逐方法失败原因 | **采纳，交 handoff 新会话第 1 件事**：按 agent 尝试单独捕获原因（`ensureCompactionWrap` 返回 `{ ok, reason }`），宿主探针不得改写；补「域内引擎被冻结 + 宿主为空」用例 |
+| P2-2 | preset 域换引擎后旧实例永不遗忘（仍在 `liveInstances`/`liveWraps`，直到 dispose）：持有旧引擎对象、`engines` 无界增长、新实例包装失败时 `engine` 仍为 true | **采纳，交 handoff**：按 agent（WeakMap）记住上次实例，变化时 `markLost('service-replaced', realm:'agent')` 并遗忘旧实例；补域替换用例 |
+| P3-3 | 每个新域首次装上都 `healed++`，与文档「丢失后的恢复」定义不符 | 采纳，交 handoff |
+| P3-4 | `armed` 行可能携带上一步的 `meta.error` | 采纳，交 handoff（记 `armed` 前先清 `lastError`，或 `armed` 行不带 `error`） |
+| P3-5 | 文档仍称已装上时每步核对实例并 `service-replaced`（实际仅宿主平面）；事故报告 §5 让读者看 `detail.lastError`，而隔离域布局下应看 `detail.host` | 采纳，交 handoff |
+
+复核方自测：`npm test` 487/487；`npm run check` 全 PASS、hygiene 143 文件 0 发现。
 

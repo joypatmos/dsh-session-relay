@@ -393,8 +393,8 @@ test('relay_status and /state report the guard: the switch, whether an engine wa
   assert.deepEqual(
     { ...status.compaction, detail: { ...status.compaction.detail, lastAt: null } },
     {
-      block: true, engine: true, methods: ['compactIfNeeded', 'compactPressure', 'compactRegion'],
-      detail: { inject: 'called', attempts: 1, lastAt: null, lastError: null, level: 'instance', failed: [], healed: 0, lostAt: null, lostReason: null },
+      block: true, engine: true, methods: ['compactIfNeeded', 'compactPressure', 'compactRegion'], engines: 1,
+      detail: { inject: 'called', attempts: 1, lastAt: null, lastError: null, host: 'armed', level: 'instance', failed: [], healed: 0, lostAt: null, lostReason: null },
     },
   )
   assert.equal(typeof status.compaction.detail.lastAt, 'number')
@@ -458,7 +458,7 @@ test('an engine that loads after the plugin is wrapped when it appears; no engin
   const bareAgent = makeAgent({ cwd: join(bareWorkspace, 'sub') })
   assert.deepEqual(
     Object.fromEntries(Object.entries((await bare.tools.get('relay_status').execute({}, { agent: bareAgent })).compaction).filter(([key]) => key !== 'detail')),
-    { block: true, engine: false, methods: [] },
+    { block: true, engine: false, methods: [], engines: 0 },
   )
   const relay = await preStep(bare, { agent: bareAgent, messages: [message('go')], next: async () => ({ kind: 'enter', messages: [] }) })
   assert.equal(relay.kind, 'enter', 'the step is not disturbed')

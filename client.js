@@ -3142,7 +3142,9 @@ window.__ModuleLoader__.load({
           ? h('div', { className: 'sr-strip' }, h('div', { className: 'sr-strip-text' },
             h(Tag, { tone: compactionEngine ? 'ok' : 'err' }, t('overview.compactionGuard')),
             ' ',
-            `engine: ${compactionEngine ? 'true' : 'false'}${compactionEngine || !compactionWhy ? '' : ` — ${compactionWhy}`}`))
+            compactionEngine
+              ? `engine: true (engines: ${typeof compaction.engines === 'number' ? compaction.engines : 1})`
+              : `engine: false${!compactionWhy ? '' : ` — ${compactionWhy}`}`))
           : null,
         h('div', { className: 'sr-kpis' },
           h(KpiCard, { label: t('kpi.monitored'), value: formatInt(kpi.monitoredSessions, locale), hint: t('kpi.monitoredHint', { active: formatInt(kpi.activeSessions, locale) }) }),

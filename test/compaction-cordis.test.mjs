@@ -8,14 +8,15 @@
  * is a Cordis fiber behaviour, invisible to a hand-rolled `inject` fake:
  * `ctx.inject(['compaction'], cb)` runs in a child fiber, and a throw or an
  * unload of that fiber leaves the guard unarmed without re-running `cb`, while
- * the rest of the plugin (its own fiber) stays healthy. These eight cases pin
- * real provider order, late service arrival, service unload/reload, direct
- * disposal of the `inject` child fiber, a frozen engine instance, an engine
- * that runs `compactIfNeeded` inside its own `agent/pre-step` hook (incl.
- * remount `lost` → `armed(inject)` pairing), and two production-order cases
- * (engine registered before the relay) proving the prepended heal-only hooks
- * re-arm before compaction-basic's `agent/pre-step` pressure compaction and
- * its `agent/request-error` context-overflow recovery compaction.
+ * the rest of the plugin (its own fiber) stays healthy. Cases 1–8 pin real
+ * provider order, late service arrival, service unload/reload, direct disposal
+ * of the `inject` child fiber, a frozen engine instance, an engine that runs
+ * `compactIfNeeded` inside its own `agent/pre-step` hook (incl. remount
+ * `lost` → `armed(inject)` pairing), and two production-order cases (engine
+ * registered before the relay) for the prepended heal-only hooks on pre-step
+ * and overflow `request-error`. Case 9 reproduces DSH web-app's isolated
+ * per-preset compaction realm (`ctx.isolate('compaction')`), where host
+ * `inject` stays PENDING and the engine is wrapped per instance via `agent.ctx`.
  */
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
@@ -196,6 +197,7 @@ test('cordis: engine loaded before relay is wrapped on the raw instance', async 
   await env.mountRelay()
   const c = await until(async () => { const view = await env.compactionStatus(); return view.engine ? view : null }, 'guard armed')
   assert.equal(c.engine, true)
+  assert.equal(c.detail.host, 'armed')
   assert.deepEqual(c.methods, METHODS)
   assert.equal(c.detail.inject, 'called')
   assert.equal(c.detail.level, 'instance')
@@ -435,4 +437,95 @@ test('cordis: engine request-error hook registered before relay blocks overflow 
   assert.equal(after.engine, true, 'guard re-armed during request-error')
   assert.ok(after.detail.healed >= 1)
   assert.ok(env.guardRows().some(row => row.meta?.state === 'armed' && row.meta?.trigger === 'request-error'), 'armed{trigger: request-error} row written by the overflow-path heal')
+})
+
+// 9. DSH web-app live composition: `compaction-basic` is disabled on the host plane and each
+//    agent preset mounts its own compaction engine inside an isolated realm (`isolate: { compaction: true }`).
+//    Host `ctx.get('compaction')` is undefined and `ctx.inject(['compaction'])` stays PENDING, so the
+//    guard resolves and wraps per instance via `agent.ctx.get('compaction', false)`.
+test('cordis: isolated per-preset compaction realm invisible to host inject is wrapped per agent via agent.ctx', async (t) => {
+  const env = createEnv(t)
+  const realmHandles = []
+  t.after(async () => {
+    for (const handle of realmHandles.reverse()) {
+      try { await handle.dispose() } catch { /* best effort */ }
+    }
+  })
+
+  // Preset 1 realm, mounted FIRST, DSH-like always-`next()` pre-step hook on its own engine ctx.
+  const realm1 = env.ctx.isolate('compaction')
+  const handle1 = realm1.plugin(FakeEngine, { preStepHook: true })
+  realmHandles.push(handle1)
+  const agentCtx1 = realm1.extend({})
+  await until(() => agentCtx1.get('compaction', false) !== undefined, 'realm 1 compaction active')
+  const raw1 = rawOf(agentCtx1.get('compaction', false))
+
+  assert.equal(env.ctx.get('compaction'), undefined, 'host plane does not see the realm-isolated compaction service')
+
+  // Relay mounts at the host plane: its `compaction` inject child fiber must stay PENDING.
+  await env.mountRelay()
+  const before = await env.compactionStatus()
+  assert.equal(before.detail.inject, 'pending')
+  assert.equal(before.detail.host, 'inject-pending')
+  assert.equal(before.engine, false)
+  assert.equal(before.engines, 0)
+  const injectChildren = () => env.fibers.filter(f => f.uid !== null && Object.keys(f.inject ?? {}).includes('compaction'))
+  assert.equal(injectChildren().length, 1, 'one compaction inject child fiber on host')
+  assert.equal(injectChildren()[0].state, 0, 'compaction inject child fiber stays PENDING (state 0)')
+
+  const agent1 = makeAgent({ cwd: join(env.workspace, 'sub'), id: 'session-realm-preset-one', createdAt: Date.now() - 60_000 })
+  agent1.ctx = agentCtx1
+  env.setMeter(390_000) // above 380,928 backend threshold, below 430k soft line
+
+  const decision1 = await agentCtx1.waterfall('agent/pre-step', { agent: agent1, turn: 1, step: 1, messages: [], signal: undefined }, async () => ({ kind: 'enter', messages: [] }))
+  assert.equal(decision1?.kind, 'enter', 'the realm pre-step chain completes with next()')
+  assert.deepEqual(raw1.calls, [], 'realm engine original compactIfNeeded body ran 0 times: wrapped before its own pre-step hook')
+  assert.equal(wrappedOn(raw1), true, 'wrap landed on the raw realm engine instance')
+
+  const after1 = await env.compactionStatus(agent1)
+  assert.equal(after1.engine, true)
+  assert.equal(after1.engines, 1, 'one wrapped engine instance')
+  assert.equal(after1.detail.lastError, null, 'a protected agent-realm session has no lastError despite host plane lacking an engine')
+  assert.equal(after1.detail.host, 'engine-unavailable', 'host-plane outcome lives in detail.host (engine-unavailable), not lastError')
+  assert.equal(after1.detail.inject, 'pending', 'host-plane inject is still pending: no host-plane engine exists')
+  assert.equal(injectChildren()[0].state, 0, 'inject child fiber still PENDING after wrapping via agent ctx')
+
+  const blocked1 = env.api.stats.recent({ limit: 50, kind: 'compaction_blocked' })
+  assert.equal(blocked1.length, 1)
+  assert.equal(blocked1[0].meta.trigger, 'pressure')
+  assert.ok(env.guardRows().some(row => row.meta?.state === 'armed' && row.meta?.trigger === 'pre-step' && row.meta?.realm === 'agent'), 'armed{trigger: pre-step, realm: agent} row written')
+  const ruleText1 = decision1.messages.map(item => (item.content ?? []).map(part => part.text ?? '').join('')).join('\n')
+  assert.ok(ruleText1.includes('已被插件拦截'), 'decision rule for this agent says 已被插件拦截')
+
+  // Preset 2 realm (another preset): its own engine instance is unwrapped until its agent steps.
+  const realm2 = env.ctx.isolate('compaction')
+  const handle2 = realm2.plugin(FakeEngine, { preStepHook: true })
+  realmHandles.push(handle2)
+  const agentCtx2 = realm2.extend({})
+  await until(() => agentCtx2.get('compaction', false) !== undefined, 'realm 2 compaction active')
+  const raw2 = rawOf(agentCtx2.get('compaction', false))
+  assert.notEqual(raw2, raw1, 'each preset realm has its own engine instance')
+  assert.equal(ownsCompactIfNeeded(raw2), false, 'second realm engine not wrapped yet')
+  assert.equal((await env.compactionStatus(agent1)).engines, 1)
+
+  const agent2 = makeAgent({ cwd: join(env.workspace, 'sub'), id: 'session-realm-preset-two', createdAt: Date.now() - 60_000, ctx: agentCtx2 })
+  const decision2 = await agentCtx2.waterfall('agent/pre-step', { agent: agent2, turn: 1, step: 1, messages: [], signal: undefined }, async () => ({ kind: 'enter', messages: [] }))
+  assert.equal(decision2?.kind, 'enter')
+  assert.equal(ownsCompactIfNeeded(raw2), true, 'second realm engine wrapped on its agent\'s first step')
+  assert.deepEqual(raw2.calls, [], 'second realm engine original body also ran 0 times')
+
+  const after2 = await env.compactionStatus(agent2)
+  assert.equal(after2.engines, 2, 'two wrapped engine instances, one per preset realm')
+  assert.equal(after2.engine, true)
+  assert.equal(after2.detail.lastError, null)
+  assert.equal(after2.detail.host, 'engine-unavailable')
+  assert.equal(after2.detail.inject, 'pending')
+  assert.equal(env.api.stats.recent({ limit: 50, kind: 'compaction_blocked' }).length, 2, 'one block row for each preset session')
+  const ruleText2 = decision2.messages.map(item => (item.content ?? []).map(part => part.text ?? '').join('')).join('\n')
+  assert.ok(ruleText2.includes('已被插件拦截'), 'second realm agent rule also says 已被插件拦截')
+
+  // A subsequent step of an already-wrapped agent realm is a no-op (no duplicate armed row, engines unchanged).
+  await agentCtx1.waterfall('agent/pre-step', { agent: agent1, turn: 2, step: 1, messages: [], signal: undefined }, async () => ({ kind: 'enter', messages: [] }))
+  assert.equal((await env.compactionStatus(agent1)).engines, 2)
+  assert.equal(env.guardRows().filter(row => row.meta?.state === 'armed' && row.meta?.realm === 'agent').length, 2, 'exactly two realm armed rows (one per instance)')
 })

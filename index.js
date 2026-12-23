@@ -311,16 +311,17 @@ export function mount(ctx, config, options = {}) {
   const decisionRuleTurns = new Map()
   /** Per-session last turn that received a turn-stopping decision nudge (bounded to 5000). */
   const decisionNudgeTurns = new Map()
-  /** The live compaction wrap, for `/state` and `relay_status`: whether an engine was found and which methods are wrapped. */
+  /** Live compaction wrap summary for `/state` and `relay_status`: how many instances are wrapped, last methods, diagnostics. */
   const compactionWrap = {
     engine: false,
+    engines: 0,
     methods: [],
-    record: null,
     detail: {
       inject: typeof ctx.inject === 'function' ? 'pending' : 'unavailable',
       attempts: 0,
       lastAt: null,
       lastError: null,
+      host: null,
       level: null,
       failed: [],
       healed: 0,
@@ -659,6 +660,7 @@ export function mount(ctx, config, options = {}) {
       block: get().compaction.block === true,
       engine: compactionWrap.engine,
       methods: [...compactionWrap.methods],
+      engines: liveInstances.size,
       detail: { ...compactionWrap.detail, failed: [...compactionWrap.detail.failed] },
     }
   }
@@ -960,6 +962,19 @@ export function mount(ctx, config, options = {}) {
   const reentrant = new WeakSet()
   /** The live wrap records of this mount, so `dispose()` can restore every engine it wrapped (K3.2 P2-5). */
   const liveWraps = new Set()
+  /**
+   * Per-instance wrap bookkeeping (one engine instance per preset realm in
+   * DSH web-app, plus an optional host-plane one): unwrapped instance → live
+   * record, and the set of wrapped instances. `liveWraps` mirrors the records.
+   */
+  const wrapped = new WeakMap()
+  const liveInstances = new Set()
+  /** The wrapped host-plane instance, if this composition exposes `compaction` on the host plane. */
+  let hostTarget = null
+  /** The most recently armed record, for `compactionWrap.methods`. */
+  let lastLiveRecord = null
+  /** Failure reason from the last wrap/probe attempt (local only; `detail.lastError` is written solely by `reportHealFailed`). */
+  let lastWrapFailure = 'engine-unavailable'
   /**
    * Short-lived cache of `resolveModelInfo` per `provider/model` (K3-flash
    * R2 P2-6): the guard asks for the same route on every matched step (the
@@ -1384,7 +1399,7 @@ export function mount(ctx, config, options = {}) {
    * goes away, `failed` when a self-heal could not arm for a matched session.
    * Never throws into a host hook.
    */
-  function recordCompactionGuard({ state, reason, trigger, agent } = {}) {
+  function recordCompactionGuard({ state, reason, trigger, agent, realm } = {}) {
     try {
       const detail = compactionWrap.detail
       const guard = agent ? compactionGuardOf(agent) : null
@@ -1405,6 +1420,7 @@ export function mount(ctx, config, options = {}) {
           state,
           ...(reason !== undefined && reason !== null ? { reason } : {}),
           ...(trigger !== undefined && trigger !== null ? { trigger } : {}),
+          ...(realm !== undefined && realm !== null ? { realm } : {}),
           inject: detail.inject,
           attempts: detail.attempts,
           ...(detail.level !== null ? { level: detail.level } : {}),
@@ -1419,105 +1435,251 @@ export function mount(ctx, config, options = {}) {
     }
   }
 
-  /** Record that an armed guard is gone and clear its flags (callers run restore() first, or in finally). */
-  function markLost(reason) {
-    if (!compactionWrap.engine) return
+  /** True when `inst` (an unwrapped instance) currently carries our live wrapper record. */
+  function isInstanceWrapped(inst) {
+    try {
+      if (inst === null || typeof inst !== 'object') return false
+      const record = wrapped.get(inst)
+      return record !== undefined && liveWraps.has(record) && liveInstances.has(inst) && inst[COMPACTION_WRAP] === record
+    } catch {
+      return false
+    }
+  }
+
+  /** Recompute `engine` / `engines` / `methods` from the set of still-wrapped instances. */
+  function syncWrapState(preferred = lastLiveRecord) {
+    if (preferred !== null && liveWraps.has(preferred) && liveInstances.has(preferred.target)) {
+      lastLiveRecord = preferred
+    } else {
+      let last = null
+      for (const record of liveWraps) if (liveInstances.has(record.target)) last = record
+      lastLiveRecord = last
+    }
+    compactionWrap.engine = liveInstances.size > 0
+    compactionWrap.engines = liveInstances.size
+    compactionWrap.methods = lastLiveRecord ? lastLiveRecord.methods : []
+  }
+
+  /** Drop bookkeeping for an unwrapped/lost instance without touching other wrapped instances. */
+  function forgetInstance(inst, expectedRecord = undefined) {
+    const record = wrapped.get(inst)
+    if (expectedRecord !== undefined && record !== expectedRecord) return
+    wrapped.delete(inst)
+    liveInstances.delete(inst)
+    if (record !== undefined) liveWraps.delete(record)
+    if (expectedRecord !== undefined) liveWraps.delete(expectedRecord)
+    if (hostTarget === inst) hostTarget = null
+    syncWrapState()
+  }
+
+  /** Remove a live instance from the per-instance tables and record `lost` (host-plane lifecycle). */
+  function markLost(reason, inst = hostTarget) {
+    if (inst === null || inst === undefined || !liveInstances.has(inst)) {
+      syncWrapState()
+      compactionWrap.detail.host = isHostWrapped() ? 'armed' : 'engine-unavailable'
+      return
+    }
+    const record = wrapped.get(inst)
+    forgetInstance(inst, record)
+    if (record && typeof record.restore === 'function') {
+      try { record.restore() } catch { /* best effort */ }
+    }
     compactionWrap.detail.lostAt = now()
     compactionWrap.detail.lostReason = reason
-    compactionWrap.detail.level = null
-    compactionWrap.engine = false
-    compactionWrap.methods = []
-    compactionWrap.record = null
-    recordCompactionGuard({ state: 'lost', reason })
+    compactionWrap.detail.level = liveInstances.size > 0 ? 'instance' : null
+    compactionWrap.detail.host = isHostWrapped() ? 'armed' : 'engine-unavailable'
+    recordCompactionGuard({ state: 'lost', reason, realm: 'host' })
   }
 
   /**
-   * Wrap the host compaction engine right now, without depending on the
-   * `ctx.inject` child fiber (cordis 4.2.0 never retries a child fiber whose
-   * callback threw once). Reads the instance through `ctx.get('compaction', false)`
-   * or wraps the `engine` passed in. Never throws; registers no cordis effect
-   * (dispose() restores every record in `liveWraps`).
+   * Ensure ONE engine instance (passed in, or the host-plane `compaction`) is
+   * wrapped. Per-instance: an already-wrapped live instance is a no-op `true`,
+   * other already-wrapped instances are never disturbed. Never throws, never
+   * writes `detail.lastError` (records the attempt's failure in `lastWrapFailure`
+   * only), and adds no cordis effect (`dispose()` restores all of `liveWraps`).
    */
   function ensureCompactionWrap(engine) {
     if (disposed) return false
-    if (compactionWrap.engine) return true
     const detail = compactionWrap.detail
-    let target = engine
-    if (target === undefined) {
-      try {
-        target = typeof ctx.get === 'function' ? ctx.get('compaction', false) : undefined
-      } catch {
-        target = undefined
-      }
-    }
-    if (target === null || typeof target !== 'object') {
-      detail.lastError = 'engine-unavailable'
-      return false
-    }
-    let record
     try {
-      record = wrapCompaction(target)
+      let source = engine
+      if (source === undefined) {
+        try {
+          source = typeof ctx.get === 'function' ? ctx.get('compaction', false) : undefined
+        } catch {
+          source = undefined
+        }
+      }
+      if (source === null || typeof source !== 'object') {
+        lastWrapFailure = 'engine-unavailable'
+        detail.level = liveInstances.size > 0 ? detail.level : null
+        syncWrapState()
+        return false
+      }
+      const inst = unwrapTraceable(source)
+      if (isInstanceWrapped(inst)) {
+        const existing = wrapped.get(inst)
+        syncWrapState(existing)
+        detail.level = 'instance'
+        return true
+      }
+      let record
+      try {
+        record = wrapCompaction(source)
+      } catch (error) {
+        lastWrapFailure = String(error?.message ?? error)
+        safeWarn(ctx, 'session-relay: compaction wrap failed', error)
+        forgetInstance(inst)
+        detail.level = liveInstances.size > 0 ? 'instance' : null
+        return false
+      }
+      if (record === null) {
+        forgetInstance(inst)
+        lastWrapFailure = detail.failed.length ? detail.failed.map(f => `${f.name}: ${f.message}`).join('; ') : 'no-method-replaced'
+        detail.level = liveInstances.size > 0 ? 'instance' : null
+        return false
+      }
+      wrapped.set(record.target, record)
+      liveInstances.add(record.target)
+      liveWraps.add(record)
+      syncWrapState(record)
+      detail.level = 'instance'
+      // Back from a loss (host or agent): count a heal when not already counted.
+      if (detail.lostAt !== null) detail.healed++
+      return true
     } catch (error) {
-      detail.lastError = String(error?.message ?? error)
-      safeWarn(ctx, 'session-relay: compaction wrap failed', error)
+      lastWrapFailure = String(error?.message ?? error)
+      syncWrapState()
       return false
     }
-    if (record === null) {
-      detail.lastError = detail.failed.length ? detail.failed.map(f => `${f.name}: ${f.message}`).join('; ') : 'no-method-replaced'
-      return false
-    }
-    compactionWrap.engine = true
-    compactionWrap.methods = record.methods
-    compactionWrap.record = record
-    detail.level = 'instance'
-    detail.lastError = null
-    liveWraps.add(record)
-    // `engine` was false on entry (checked above): a previous loss is now healed.
-    if (detail.lostAt !== null) detail.healed++
-    return true
+  }
+
+  /** Host-plane `compaction` wrapped right now (`hostTarget`). */
+  function isHostWrapped() {
+    return hostTarget !== null && isInstanceWrapped(hostTarget)
   }
 
   /**
-   * Self-heal on a model step: when the block is on for matched workspaces and
-   * the guard is not armed, try to wrap right now (before `next()` reaches the
-   * host's own pre-step compaction). A matched session the guard promised to
-   * protect gets one `failed` row per session × reason (warned once per reason
-   * per mount) while it stays unarmed.
+   * Host-plane path (b): wrap `ctx.get('compaction', false)` when this composition
+   * provides it (and it differs from the agent's realm instance). Updates
+   * `detail.host` (`armed` / `engine-unavailable`) without touching `lastError`,
+   * which belongs solely to whether the protected agent itself is guarded.
+   */
+  function healHostCompaction(trigger, agent, excludeInst) {
+    let hostSource
+    try {
+      hostSource = typeof ctx.get === 'function' ? ctx.get('compaction', false) : undefined
+    } catch {
+      hostSource = undefined
+    }
+    if (hostSource === null || typeof hostSource !== 'object') {
+      lastWrapFailure = 'engine-unavailable'
+      compactionWrap.detail.host = isHostWrapped() ? 'armed' : 'engine-unavailable'
+      return isHostWrapped()
+    }
+    const hostInst = unwrapTraceable(hostSource)
+    if (excludeInst !== undefined && hostInst === excludeInst) {
+      if (isInstanceWrapped(hostInst)) {
+        hostTarget = hostInst
+        compactionWrap.detail.host = 'armed'
+        return true
+      }
+      return false
+    }
+    if (hostTarget !== null && hostTarget !== hostInst && liveInstances.has(hostTarget)) {
+      markLost('service-replaced', hostTarget)
+    }
+    const wasWrapped = isInstanceWrapped(hostInst)
+    if (ensureCompactionWrap(hostSource)) {
+      hostTarget = hostInst
+      compactionWrap.detail.host = 'armed'
+      if (!wasWrapped) recordCompactionGuard({ state: 'armed', trigger, agent, realm: 'host' })
+      return true
+    }
+    compactionWrap.detail.host = isHostWrapped() ? 'armed' : 'engine-unavailable'
+    return false
+  }
+
+  /** The ONLY place `detail.lastError` is given a non-null value: this agent is NOT protected and why. */
+  function reportHealFailed(agent, realm) {
+    if (compactionGuardOf(agent) === null) return
+    const reason = lastWrapFailure ?? 'engine-unavailable'
+    compactionWrap.detail.lastError = reason
+    recordCompactionGuard({ state: 'failed', reason, agent, realm })
+    if (!compactionGuardWarnedReasons.has(reason)) {
+      compactionGuardWarnedReasons.add(reason)
+      safeWarn(ctx, `session-relay: compaction guard could not arm (${reason}); retrying on next step`)
+    }
+  }
+
+  /**
+   * Self-heal on a model step or overflow recovery, before the host listener
+   * reaches `next()`. Resolves the engine FIRST through the agent's own context
+   * (`agent.ctx.get('compaction', false)` — DSH web-app isolates `compaction`
+   * per preset realm and disables the host-plane copy), then the host plane.
+   * One `armed` row per newly wrapped instance with `meta.realm` (`agent` /
+   * `host`); a matched session gets one `failed` row per reason while unarmed.
    */
   function healCompactionGuard(agent, trigger = 'pre-step') {
     try {
       if (disposed || get().compaction?.block !== true) return
-      if (compactionWrap.engine) {
-        // Stale-target guard: `compaction` may have been swapped underneath us
-        // (e.g. `ctx.reflect.set`) without a service-unset event, leaving our
-        // wrapper on an instance nobody calls any more.
-        if (typeof ctx.get !== 'function') return
-        let liveEngine
-        try {
-          liveEngine = ctx.get('compaction', false)
-        } catch {
+      let agentSource
+      try {
+        const agentCtx = agent !== null && typeof agent === 'object' ? agent.ctx : undefined
+        agentSource = agentCtx && typeof agentCtx.get === 'function' ? agentCtx.get('compaction', false) : undefined
+      } catch {
+        agentSource = undefined
+      }
+      const hasAgentSource = agentSource !== null && typeof agentSource === 'object'
+      if (hasAgentSource) {
+        const agentInst = unwrapTraceable(agentSource)
+        if (isInstanceWrapped(agentInst)) {
+          compactionWrap.detail.lastError = null // this agent IS protected: no host probe, no row
           return
         }
-        if (liveEngine === null || typeof liveEngine !== 'object') return
-        const liveTarget = unwrapTraceable(liveEngine)
-        const currentRecord = compactionWrap.record ?? [...liveWraps].find(record => record.methods === compactionWrap.methods) ?? null
-        if (currentRecord === null || currentRecord.target === liveTarget) return
-        markLost('service-replaced')
-      }
-      if (ensureCompactionWrap()) {
-        recordCompactionGuard({ state: 'armed', trigger, agent })
+        const healedBefore = compactionWrap.detail.healed
+        const wrappedOk = ensureCompactionWrap(agentSource)
+        if (wrappedOk && compactionWrap.detail.healed === healedBefore) compactionWrap.detail.healed++
+        if (wrappedOk) {
+          recordCompactionGuard({ state: 'armed', trigger, agent, realm: 'agent' })
+          compactionWrap.detail.lastError = null
+        }
+        // Still wrap a distinct host-plane instance if this composition has one too
+        // (healHostCompaction updates detail.host and never touches lastError).
+        healHostCompaction(trigger, agent, agentInst)
+        if (wrappedOk && isInstanceWrapped(agentInst)) return
+        reportHealFailed(agent, 'agent')
         return
       }
-      if (compactionGuardOf(agent) === null) return
-      const reason = compactionWrap.detail.lastError ?? 'unknown'
-      recordCompactionGuard({ state: 'failed', reason, agent })
-      if (!compactionGuardWarnedReasons.has(reason)) {
-        compactionGuardWarnedReasons.add(reason)
-        safeWarn(ctx, `session-relay: compaction guard could not arm (${reason}); retrying on next step`)
+      if (healHostCompaction(trigger, agent, undefined)) {
+        compactionWrap.detail.lastError = null
+        return
       }
+      reportHealFailed(agent, 'host')
     } catch (error) {
       safeWarn(ctx, 'session-relay: compaction guard heal failed', error)
     }
+  }
+
+  /**
+   * Whether THIS agent's compaction calls hit a wrapped engine: its own
+   * resolved instance is wrapped (fallback to the host-plane instance when
+   * the agent context resolves no `compaction`).
+   */
+  function compactionEnforcedFor(agent) {
+    try {
+      const agentCtx = agent !== null && typeof agent === 'object' ? agent.ctx : undefined
+      let source
+      if (agentCtx && typeof agentCtx.get === 'function') {
+        try {
+          source = agentCtx.get('compaction', false)
+        } catch {
+          source = undefined
+        }
+      }
+      if (source !== null && typeof source === 'object') return isInstanceWrapped(unwrapTraceable(source))
+    } catch { /* fall through to host */ }
+    return isHostWrapped()
   }
 
   // The engine may load before or after this plugin: the callback runs once
@@ -1530,46 +1692,45 @@ export function mount(ctx, config, options = {}) {
         if (disposed) return
         compactionWrap.detail.inject = 'called'
         try {
-          const wasArmed = compactionWrap.engine
-          const record = wrapCompaction(cCtx.compaction)
-          if (record === null) {
-            compactionWrap.detail.lastError = compactionWrap.detail.failed.length
-              ? compactionWrap.detail.failed.map(f => `${f.name}: ${f.message}`).join('; ')
-              : 'no-method-replaced'
-            if (wasArmed) markLost('inject-reload')
-            compactionWrap.engine = false
-            compactionWrap.methods = []
-            compactionWrap.record = null
-            compactionWrap.detail.level = null
+          const inst = unwrapTraceable(cCtx.compaction)
+          const wasWrapped = isInstanceWrapped(inst)
+          if (!ensureCompactionWrap(cCtx.compaction)) {
+            const wasLive = liveInstances.has(inst)
+            if (wasLive || hostTarget === inst) markLost('inject-reload', inst)
+            if (!wasWrapped && liveInstances.size === 0) compactionWrap.detail.level = null
+            syncWrapState()
+            compactionWrap.detail.host = isHostWrapped() ? 'armed' : 'engine-unavailable'
             return
           }
-          compactionWrap.detail.level = 'instance'
+          hostTarget = inst
+          compactionWrap.detail.host = 'armed'
           compactionWrap.detail.lastError = null
-          compactionWrap.engine = true
-          compactionWrap.methods = record.methods
-          compactionWrap.record = record
-          liveWraps.add(record)
-          // Pair with `lost` rows (inject cleanup / dispose) only on a real
-          // transition from unarmed to armed, never when already wrapped.
-          if (!wasArmed) recordCompactionGuard({ state: 'armed', trigger: 'inject' })
+          const record = wrapped.get(inst)
+          // Pair with `lost` rows only on a real unwrapped → wrapped transition.
+          if (!wasWrapped) recordCompactionGuard({ state: 'armed', trigger: 'inject', realm: 'host' })
+          if (!record) return
           cCtx.effect(() => () => {
             try {
               record.restore()
             } finally {
               liveWraps.delete(record)
-              if (compactionWrap.methods === record.methods) markLost('inject-cleanup')
+              if (wrapped.get(inst) === record) markLost('inject-cleanup', inst)
+              else forgetInstance(inst, record)
+              compactionWrap.detail.host = isHostWrapped() ? 'armed' : 'engine-unavailable'
             }
           })
         } catch (error) {
-          if (compactionWrap.engine) markLost('inject-reload')
+          if (hostTarget !== null && liveInstances.has(hostTarget)) markLost('inject-reload', hostTarget)
           compactionWrap.detail.inject = 'threw'
-          compactionWrap.detail.lastError = String(error?.message ?? error)
+          compactionWrap.detail.host = isHostWrapped() ? 'armed' : 'engine-unavailable'
           safeWarn(ctx, 'session-relay: compaction wrap failed', error)
         }
       })
+      // Inject child fiber not called synchronously (e.g. service absent): host-plane inject still pending.
+      if (compactionWrap.detail.inject === 'pending') compactionWrap.detail.host = isHostWrapped() ? 'armed' : 'inject-pending'
     } catch (error) {
       compactionWrap.detail.inject = 'threw'
-      compactionWrap.detail.lastError = String(error?.message ?? error)
+      compactionWrap.detail.host = isHostWrapped() ? 'armed' : 'engine-unavailable'
       safeWarn(ctx, 'session-relay: compaction wrap failed', error)
     }
   }
@@ -1579,10 +1740,18 @@ export function mount(ctx, config, options = {}) {
     try {
       if (name !== 'compaction') return
       if (value === undefined) {
-        markLost('service-unset')
+        markLost('service-unset', hostTarget)
       } else {
-        const wasArmed = compactionWrap.engine
-        if (ensureCompactionWrap(value) && !wasArmed) recordCompactionGuard({ state: 'armed', trigger: 'internal/service' })
+        const inst = unwrapTraceable(value)
+        const wasWrapped = isInstanceWrapped(inst)
+        if (ensureCompactionWrap(value)) {
+          hostTarget = inst
+          compactionWrap.detail.host = 'armed'
+          compactionWrap.detail.lastError = null
+          if (!wasWrapped) recordCompactionGuard({ state: 'armed', trigger: 'internal/service', realm: 'host' })
+        } else {
+          compactionWrap.detail.host = isHostWrapped() ? 'armed' : 'engine-unavailable'
+        }
       }
     } catch (error) {
       safeWarn(ctx, 'session-relay: compaction guard service hook failed', error)
@@ -1890,7 +2059,7 @@ export function mount(ctx, config, options = {}) {
             safeWarn(ctx, 'session-relay: decision surface unavailable; skip rule injection')
           } else {
             rememberTurn(decisionRuleTurns, sessionId, turn)
-            if (!existingRule) folded.push(buildDecisionRuleMessage({ turn, compaction: cfg.compaction, compactionEnforced: compactionWrap.engine }))
+            if (!existingRule) folded.push(buildDecisionRuleMessage({ turn, compaction: cfg.compaction, compactionEnforced: compactionEnforcedFor(agent) }))
           }
         }
       }
@@ -2612,7 +2781,7 @@ export function mount(ctx, config, options = {}) {
         'Read this session\'s relay state: context pressure against the live soft/hard/emergency thresholds, the workspace rule that matched, '
         + 'whether the relay notice was already injected, the effective permission preset, the lead route chain, the reviewer catalog '
         + '(catalog registration only — quota and credentials are NOT verified), the decision-gate settings, and a statistics summary. Use it at turn start and after large steps; '
-        + 'With `compaction.block` true for a matched workspace and `compaction.engine` true (the host compaction engine is wrapped), DSH never compacts this session automatically — the full context stays up to the relay lines, so a session past the hard line must hand off, never compact; whatever `compaction.engine` says, never compact or shorten the context yourself (no summaries, no subagent-remembering, no history trimming); '
+        + 'With `compaction.block` true for a matched workspace, the guard wraps the compaction engine of the agent\'s own preset realm through the agent\'s context (DSH mounts compaction per preset in an isolated realm and disables the host-plane copy); `compaction.engines` counts wrapped instances, `compaction.detail.inject` reflects the host plane (it can stay \'pending\' when compaction lives in isolated realms), and `compaction.engine` is true once at least one instance is wrapped. When this session\'s compaction engine is wrapped, DSH never compacts this session automatically — the full context stays up to the relay lines, so a session past the hard line must hand off, never compact; whatever `compaction.engine` says, never compact or shorten the context yourself (no summaries, no subagent-remembering, no history trimming); '
         + 'exit-state mapping is in the policy document named by `policy`. When `decision.enabled` is true for a matched workspace, choices that require user sign-off must go through `ask_user_question` (and `decision.enforce` attempts at most one turn-end nudge per turn when the terminal text is not exactly the documented completion line).',
       parameters: EMPTY_PARAMETERS,
       output: { schema: OPEN_OUTPUT, render: okRender },
@@ -3042,16 +3211,26 @@ export function mount(ctx, config, options = {}) {
     // Every engine this mount wrapped goes back to its own methods (K3.2
     // P2-5): an embedder that calls `dispose()` directly, without unloading
     // the cordis fiber, must not leave the guard running on the engine.
+    const hadLive = liveInstances.size > 0
     for (const record of liveWraps) {
       try {
         record.restore()
       } catch { /* best effort */ }
     }
     liveWraps.clear()
-    markLost('dispose')
+    for (const inst of liveInstances) wrapped.delete(inst)
+    liveInstances.clear()
+    hostTarget = null
+    lastLiveRecord = null
     compactionWrap.engine = false
+    compactionWrap.engines = 0
     compactionWrap.methods = []
-    compactionWrap.record = null
+    compactionWrap.detail.level = null
+    if (hadLive) {
+      compactionWrap.detail.lostAt = now()
+      compactionWrap.detail.lostReason = 'dispose'
+      recordCompactionGuard({ state: 'lost', reason: 'dispose', realm: 'host' })
+    }
     try {
       stats.flush()
     } catch { /* best effort */ }

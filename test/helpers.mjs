@@ -547,7 +547,7 @@ export function fakeInbox({ nextTurn = [], nextStep = [] } = {}) {
  * logged event of the half-open seq range `[from, to)`, on the surface or not; `surface.nodes` lists the seqs `surface` put there.
  * `idle` is the promise `whenIdle()` answers (a host that exposes it); `inbox` is a fake `Inbox` (see `fakeInbox`), omitted unless given.
  */
-export function makeAgent({ cwd, surface = [], events: extraEvents, seq, steer, selected, header = {}, id = 'session-fixture-1', createdAt, idle, inbox, requestHeader: request = undefined } = {}) {
+export function makeAgent({ cwd, surface = [], events: extraEvents, seq, steer, selected, header = {}, id = 'session-fixture-1', createdAt, idle, inbox, requestHeader: request = undefined, ctx } = {}) {
   const eventMap = new Map()
   const surfaceNodes = []
   let nextSeq = 0
@@ -641,6 +641,7 @@ export function makeAgent({ cwd, surface = [], events: extraEvents, seq, steer, 
     agent.status = 'idle'
   }
   if (inbox !== undefined && inbox !== null) agent.inbox = inbox
+  if (ctx !== undefined) agent.ctx = ctx
   return agent
 }
 

@@ -2612,10 +2612,10 @@ describe('client.js: full access (read-only host authorization)', () => {
       assert.match(lostStrip, /engine: false — inject-cleanup/)
       assert.doesNotMatch(lostStrip, /engine: false — called/)
 
-      own.backend.state.compaction = { block: true, engine: true, methods: ['compactIfNeeded'], detail: { inject: 'called', lastError: null } }
+      own.backend.state.compaction = { block: true, engine: true, methods: ['compactIfNeeded'], engines: 2, detail: { inject: 'called', lastError: null } }
       tree = await refreshState('Refresh')
       const armedStrip = byClass(tree, 'sr-strip').map(text).find(value => value.includes('engine:'))
-      assert.match(armedStrip, /engine: true/)
+      assert.match(armedStrip, /engine: true \(engines: 2\)/)
       assert.doesNotMatch(armedStrip, / — /)
       assert.deepEqual([...new Set(own.host.missingKeys)], [])
     } finally {
