@@ -136,3 +136,158 @@ reviewed_files:
 - P2-7：字段表补齐 `meta.method` / `meta.measured` / `meta.unverified`；规则第 5 条按 `compactionWrap.engine` 分措辞；`relay_status` 描述以 `compaction.engine` 为条件。
 - P2-8：补 6 条用例 + 面板渲染用例（见 CHANGELOG「K3.2 修复的测试」）。
 - 未做：`reserve` 未做成可配置项（复核方建议「可配置」；当前为常量 65,536，与后端 `headroomTokens` 默认同量级，待有需要再开配置）；多挂载顺序敏感未做引用计数（按文档化范围延后，同 R1 P2-5）。
+
+---
+
+# 第二轮（2026-12-23，对 `a291a33` 重审）
+
+复核方原文，lead 仅做两处脱敏：`/tmp` 前的本机绝对路径与已核实段中的主机路径替换为 `<home>`（存档一致性），其余未改一字。lead 的处置见文末「lead 处置（第二轮）」。
+
+## 结论
+verdict: READY（P0: 0 / P1: 0 / P2: 4；上轮两项 P1 均已闭环，余下 4 项全为非阻断 P2 收尾项，不挡 0.7.5 发布）
+
+## 上轮逐项
+
+| 编号 | 状态 | 证据 |
+|---|---|---|
+| P1-1 | CLOSED | `index.js:923` `BUDGET_RESERVE_TOKENS = 65_536`（= `BASIC_DEFAULT_HEADROOM_TOKENS`）；`relayLineOf`（`1132–1136`）`capped > 0 && capped < cfg.thresholdTokens ? capped : cfg.thresholdTokens`；`budgetFindingOf`（`1144–1155`）仅在 `ceiling = budget − reserve > 0` 且某线 `> ceiling` 时返回 `{ budget, reserve, line, over }`（`line` 取 `relayLineOf`）。通知 `src/protocol.js:436–439` 写明余量与生效线；pre-step（`1565–1597`）与 `relay_status`（`2360–2393`）共用 `relayLineOf` 与 `budget`/`measured`。`meta.budgetCapped`（`1588`）= `finding !== null && relayLine < cfg.thresholdTokens`。测试 `K3.2 P1-1`（`test/compaction.test.mjs:514`）覆盖 381k→380,928 触发、380k 不触发、4M→`null`、370k/375k 无发现、硬线 381k 封顶且紧急 400k 同报、守卫关不读预算，全绿。余量对病态超大单步输入的残余风险见新发现 2（残余 P2）。 |
+| P1-2 | CLOSED | `targetHeaderOf`（`index.js:1070–1083`）与后端 `switchedHeader`（`dsh-compaction-basic/src/index.ts:64–73`）逐字段一致：仅换路时 `{ ...previous.config, ...selection }`、`selection.reasoningEffort === undefined` 删 `reasoningEffort`、`previous.adapterDefaults?.maxTokens === true` 删 `maxTokens`、`delete header.adapterDefaults`；同路由直接返回 `previous` 引用本身（零 churn）。`messageBudgetOf`（`1098–1114`）的 `resolveModelInfo`、`reserved`、`measure` 全用 `targetHeader`；pre-step 传 `targetHeaderOf(agent, payload?.modelSelection)`（`:1565`），`relay_status` 用持久化 header（`:2360`）。测试 `K3.2 P1-2`（`test/compaction.test.mjs:577`）1M 持久路由切 glm-5.4 当步即按 380,928 注入。在 `<tmp>` 用 `git show 6151383:index.js` 实测该测试与 P1-1 测试**双双失败**（`expected: 1, actual: 0`），是真实回归测试。 |
+| P2-3 | CLOSED | `WeakSet` `reentrant`（`index.js:935,1256,1271–1277`）：外层 `compactIfNeeded` 判 `compact: false` 放行时按 `agent` 加标记、`try/finally` 必删，内层 `compactPressure` 见标记直达 `original`。测试 `K3.2 P2-3`（`test/compaction.test.mjs:655`）390k 外层拦下（仅 1 条 `pressure` 行）、120k 内层 `compactPressure(false)` 原样到达。后端源码核对无 verdict 泄漏路径（见「已核实」重入论证）。 |
+| P2-4 | CLOSED | 汇点包装已改 `async`（`index.js:1299`），测试同步调用先断言 `typeof sink?.then === 'function'` 再 `await`；入口主体包在 `try/catch`（`1247–1293`）内、`let guard = null` 外提，命中会话异常 `return null`（`:1291`）、未命中走 `original`。测试 `K3.2 P2-4`（`:689`）header 读取抛错与 `measure` 抛错均不 reject、后端 0 调用。该 try/catch 引入的「原方法抛错被重跑」副作用属新缺陷，列入新发现 1（P2，不翻案本条原要求）。 |
+| P2-5 | CLOSED | `liveWraps`（`index.js:937,1331–1334`）、`dispose()` 还原并清空 `liveWraps`、`compactionWrap.engine/methods` 归零（`2768–2775`）、`compactionGuardOf` 首行 `if (disposed) return null`（`963`）。测试 `K3.2 P2-5`（`:708`）通过；本人另实测重复 `dispose()`、与 cordis `runEffects()` 交错执行均幂等且方法引用精确还原，remount 为新闭包（见「已核实」）。 |
+| P2-6 | CLOSED | `README.md:793`、`README.en.md:923–925`、`docs/DETAIL.md:53,101` 均已改为「后挂载先卸载使先挂载失守卫；先挂载先卸载无害」，`CHANGELOG.md:83` 加了指向第 82 行的勘误；与 `wrapCompaction` 先调 `previous.restore()`（`1210`）且 `restores.splice(0)` 耗尽（`1308`）的实际一致（多挂载失守卫未做引用计数属 lead 已声明的范围外延后项）。policy 文档无多挂载表述。 |
+| P2-7 | CLOSED | README zh `:713` / en `:811` 已列 `meta.method`、`meta.measured`、`meta.unverified`（与 `recordCompactionBlocked` `1180–1184` 实际写入一致；容量已知 `measure` 失败时带 `threshold` 见 `1037`，README「阈值（溢出与容量未知时缺省）」对实测失败略宽，属措辞细节不单列）。规则 5（`src/protocol.js:569,578`）按 `compactionEnforced` 分措辞，`index.js:1627` 传 `compactionWrap.engine`；`relay_status` 描述（`2337–2338`）改为 `compaction.block` + `compaction.engine` 双条件并补无条件「never compact or shorten the context yourself」。实测晚接引擎后下一轮翻转正确（缺这两个新文案的测试断言，并入新发现 4）。 |
+| P2-8 | PARTIAL | 已补并核实有效：首步无 header（`:635`）、嵌套后端（`:655`）、汇点 Promise + 守卫异常（`:689`）、`plugin.dispose()`（`:708`）、带 `defineProperty` 陷阱代理（`:718`）、面板中英渲染 2 行含 `—`/`unverified`/无 `missingKeys`（`test/client.test.mjs:2517`）。其中 P1-1/P1-2 对 `6151383` 实测失败；代理用例在 `<tmp>` 将 `unwrapTraceable` 变异为恒等后**如期失败**，非重言式。未完成的是我上轮 P2-8 第 1 小条：预算封顶的 `measure`/`pressure` 拆分用例与等号边界（详见新发现 4），故标 PARTIAL（P2，不阻断）。 |
+
+## 新发现
+
+1. **[P2] 包装器 `try` 内调用原方法、`catch` 中重调，后端自身抛错时 `original.apply` 被执行两次** — `index.js:1250,1274,1279` 的 `return await original.apply(this, args)` 都在外层 `try`（`:1247`）内，`catch`（`:1283–1292`）在 `guard === null` 时再次 `return await original.apply(this, args)`。
+   - **问题与实测**：用内联脚本实测未命中会话 `compactIfNeeded` / `compactPressure` 原方法抛错时，**后端被调用 2 次**而非 1 次；命中会话低于阈值放行时原方法抛错则被吞成 `null`（后端调 1 次）。真实后端 `compactPressure` 在模型切换 `requireBelowThreshold: true` 且无安全区间时必抛（`dsh-compaction-basic/src/index.ts:387`），重试耗尽也会抛（`:397`，此前已执行过 `pruneSession` 与 `compactRegion`）——未命中会话每次这类失败都会把剪枝/压缩重做一遍，且若第二次返回 `null` 会把原异常吞成「无需压缩」。附带小一致性项：汇点包装（`:1301`）的 `compactionGuardOf(agent)` 未包 try/catch（入口已包）。
+   - **为何是 P2 而非 P1**：只发生在守卫不管辖的会话（或未排除子代理/守卫关闭）且原方法本已抛错的异常路径；命中会话「不压缩」与预算封顶线均不受影响，不会导致 `MODEL_SWITCH_COMPACTION_FAILED` 之外的静默错路由（第二次抛错仍会抛给 DSH）。
+   - **修复**：`try` 内只做守卫判定与台账，把结论存局部变量（如 `block` 布尔值，`catch` 中 `guard !== null` 时置 `block = true`）；把 `original.apply(this, args)` 移到 `try/catch` **之外**调用且只调一次（`reentrant` 用独立 `try { return await original.apply(...) } finally { reentrant.delete(agent) }` 包裹，外层不再 catch 它）。汇点可将 `compactionGuardOf` 单独 try/catch 后把 `original.apply` 放在 try 外。补一条「未命中会话原方法抛错只调 1 次且错误原样抛出」测试。
+
+2. **[P2] 65,536 余量对通知与常规单步输入充足，但单步新增输入 >65,536 tokens 时仍可先于触发超预算——判定为残余 P2（非 P1），文档措辞需写明边界** — `index.js:922–923,1128`；`README.md:168–169,787`、`README.en.md:193–195,914`、`docs/DETAIL.md:9,65`。
+   - **估算依据**：实测 `buildRelayDueMessage`（含 budget 段、reviewer/worker 行）1,335 字符（2,481 UTF-8 字节，约 0.95k–2k tokens），规则 5 全文 569 字符（约 0.5k–1k tokens），两者合计约 1.5k–3k tokens，仅为 65,536 余量的 ~3–5%。`measure` 确实不含本步 `claimed` 输入与 `runtime-context`（`dsh-agent-loop/src/agent.ts:299,305` 在 pre-step 内构造，`:446–459` 才 append 到 session surface；`folded` 也在 `index.js:1632` 才并入 decision）。普通文本步甚至有 ~50k tokens 富余。
+   - **仍可超窗的路径**：当 `measure` 为 375k（< 380,928，`relay_due` 未触发）时，下一步一次性从 inbox 提交 >71k tokens 的新输入（约 25 万+ 字节英文/代码粘贴，或大量高分辨率图片），外发请求即 >446,464 预算而 `context-overflow` 已被拦；已触发 `relay_due` 的那步若新增输入 >65,536 tokens 同理。固定封顶线无法对任意大的单步输入兜底（`tokenMeter.measure` 只按 session surface 计价，不直接测未落盘 `payload.messages`），故属**有界病态输入下的残余 P2**，不需要为此再拦发布或加大默认常量。
+   - **修复（文档/注释）**：`index.js:1128` 注释 `"an order of magnitude above a notice plus a step's input"` 改为 `"well above the notice and typical step inputs"`；README zh/en、DETAIL zh/en、政策文档写明「余量覆盖通知（约 1–2k tokens）、规则与常规步输入，不覆盖单步超 65k tokens 的超大输入（如一次粘贴超大日志/多图）；遇此可用更大窗口路由或手动 `/compact` 交接」。
+
+3. **[P2] 文档仍残留旧公式 `min(hard, budget)`、旧 `budget` 形状与已失效的改线数值建议；CHANGELOG 部分旧句未加勘误** —
+   - **旧触发公式**：`README.md:714`、`README.en.md:812`（`relay_due`（预算封顶时）行）仍写 `min(硬线, 模型消息预算)` / `min(hard line, model message budget)`。改为 `min(硬线, 预算 − 余量)` / `min(hard line, budget − reserve)`。
+   - **旧 `budget` 形状**：`docs/DETAIL.md:9` 与 `:65` 末尾仍写 `budget: { budget, over } | null`。改为 `{ budget, reserve, line, over } | null`（与 `README.md:169` 及 `budgetFindingOf` 一致）。
+   - **改线建议数值已失效（较有实际误导性）**：`README.md:170,789`、`README.en.md:199,917`、`docs/DETAIL.md:52,100`、`CHANGELOG.md:80` 仍建议把三条线移到「预算之内（例如 380k / 400k / 430k）」。三条线顺序是**软/硬/紧急**（`src/config.js:79,94–96`，强制 `soft < hard < emergency` 于 `:622–626`）：现在封顶线是 380,928，硬线 400k、紧急线 430k 仍在其上，用户照做后硬线照样被压到 380,928，与软线 380k 只差 **928 tokens**！改为均低于 380,928 的间距组合（如软 320k / 硬 350k / 紧急 370k），或把 `maxTokens` 降到 32,768（预算 479,232 − 65,536 = 413,696，此时 380k/400k 可用但仍需 <413,696 说明）。
+   - **CHANGELOG `[0.7.5]`（未发布段）内旧句缺勘误指向**：`CHANGELOG.md:80` 仍以现在时写「**`relay_due` 实际在 `min(硬线, 预算)` 触发**（本机即 446,464）」（第 83 行只给多挂载加了勘误，漏了本行）；`:17`（R1 条）留有 `min(硬线, 预算)`、`{ budget, over: { hard?, emergency? } }` 与「边界统一为『≥ 预算即封顶』」（现行为 `capped > 0 && capped < threshold`、`value > ceiling`）；`:19` 把规则 5 引文固定为「已被插件拦截」并称「规则不宣称未在执行的拦截」。给这三行各加一句「（已由下文 K3.2 修复更新为…）」或直接改成现行口径即可。
+
+4. **[P2] 测试收尾缺口（对应上轮 P2-8 第 1 小条未做 + 规则 5 新分支无断言）** — `index.js:1576`（及 `relay_status` 同式 `:2364`）、`src/protocol.js:578`、`test/decision.test.mjs:86–88`。
+   - **实测变异存活**：在 `<tmp>` 副本中把 `const projected = budget !== null && budget.measured !== null ? budget.measured : pressure` 变异回退为 `const projected = pressure`（即预算线退回用滞后 prompt 压力），跑 `node --test test/compaction.test.mjs test/decision.test.mjs` 结果 **0 fail（全部通过）**。原因：所有预算封顶测试都让 `pressure === measure`（`:618` 也一起改成 452k）。上轮 P2-8 明确要求的 `pressure: 410_000, measure: 447_000` 压线触发与反向（如 `pressure: 447_000, measure: 379_000`）不因预算线触发两条用例未补；`thresholdTokens === budget − reserve`（如硬线恰为 `380_928` 时不算 capped、不附 budget 段）等号用例也未补（现测 381k 差 72）。
+   - **规则 5 新分支 0 断言**：`grep "未接入压缩引擎\|已被插件拦截" test/` 无任何命中；`test/decision.test.mjs:86–88` 只断言两个变体共有的 `'5) 禁止上下文压缩'` 与 `'不得用摘要…'`，把 `index.js:1627` 的 `compactionEnforced` 改回写死 `false` 测试也全绿。
+   - **修复**：补 1 个 `pressure`/`measure` 双向用例 + 1 个硬线 `380_928` 等号断言 + 1 个规则 5 在 `compactionWrap.engine` false/true 下分别含「未接入压缩引擎」/「已被插件拦截」的断言（约 30 行测试代码）。
+
+## 已核实
+
+- **测试与检查（本人亲跑）**：
+  - `npm test`：**tests 471 / suites 9 / pass 470 / fail 1**（duration ~10.5s / ~5.2s 各跑一次一致）。唯一失败为 `test/packaging.test.mjs:103` `"the repository carries no host path, credential, private key or real session id"`（`not ok 317`），不计。
+  - `npm run check`：`tests` FAIL（同一失败）、`package` **PASS（0 problems）**、`hygiene` FAIL（扫描 146 个文本文件，**8 findings**），8 处全部是 `docs/relay/HANDOFF_20261215_1100_a2e8b608.md`（:9,:47,:51）、其 `_K3_REVIEW.md`（:20,:28）、`HANDOFF_20261215_1218_5adb3e6d.md`（:9,:38）及其 `_K3_REVIEW.md`（:7）中的主机路径；`git status` 确认这 4 个文件全部 Untracked、不在 diff 内。单独跑 `test/compaction.test.mjs` 为 **32/32 pass**；`test/client.test.mjs` + `test/decision.test.mjs` 合计 **94/94 pass**。
+  - `git diff --check 6151383..HEAD` 退出码 0；全程未改任何仓库文件（`git status --porcelain` 非 `??` 项为空），`<tmp>` 验证目录均已删除。
+- **`targetHeaderOf` 对比与边界**：
+  - 与后端 `switchedHeader`（`dsh-compaction-basic/src/index.ts:64–73`）在换路时逐行同式；差异仅在「`previous` 缺失/同路由」时 `switchedHeader` 返回 `undefined` 而后端走 `requestHeader()`，本函数直接返回 `previous`（或 `undefined`），语义等价。本人用 pre-step + `measure` spy 对 7 组用例（同路由、换路无/有 `reasoningEffort`、`adapterDefaults.maxTokens: true`、仅 `reasoningEffort` 默认、`selection` 带额外 `maxTokens` 字段、`previous` 深冻结）与参考 `switchedHeader` 差分比对全部相等，同路由时返回**同一个 `previous` 引用**。
+  - `measure` 并不靠对象引用判身份：`dsh-token-meter/src/index.ts:152–162` 先 `canonicalHeader` 再 `optionalHeaderEquals` → `headerEquals`（`dsh-session-store/src/request-header.ts:23–54`）做**结构相等**比较（`callConfigEquals` + `adapterDefaults` + `tools`），且 `canonicalHeader` 只取 `config`/`adapterDefaults`/`tools` 普通字段，故非 plain 实例浅拷贝也不破坏比较。真实 `requestHeader()` 返回深冻结 plain 对象（`dsh-session-store/src/index.ts:513–522`）。`previous.config` 为 undefined 且有合法 `selection` 时 `{ ...undefined, ...selection }` 正常得到 `config: { provider, model }` 不抛错（此时后端 `switchedHeader` 因 `completeRoute` 为空返回 undefined 走旧 header，插件按本步 `modelSelection` 估预算反而更贴近 `agent.ts:432` 即将用 `decision.selection` 发的请求）。
+  - `reasoningEffort` 出现在 `selection` 中时被 `...selection` 覆盖并保留（与后端一致）；同 provider/model 仅 effort 不同两边都视为未换路由（与后端 line 66 一致）。空字符串 `provider: ''`/`model: ''` 插件未查 `.length`（后端 `completeRoute` 查），但 `resolveModelInfo` 会失败或查不到有效 `contextWindow` 而落入 `budget = null`，不误封顶。
+- **一条生效线一致性**：`relayLineOf`、`budgetFindingOf`、`relay_due` 判定 `projected >= relayLine`（`index.js:1577`）与 `relay_status.state`（`2367`）共用同一 `relayLine` 与同一 `projected` 公式。`relayLineOf` 用 `capped < threshold`、`budgetFindingOf` 用 `value > ceiling`：当 `threshold === ceiling` 时 `relayLine` 数值等于 ceiling 且 `capped` 为 `false`（不提前触发、不报 `budgetCapped`，正确）；当 `capped <= 0`（预算 ≤65,536 的极小窗）两者同时不封顶（`relayLineOf` 回退 `threshold`、`budgetFindingOf` 返回 `null`），无分叉。硬线在 ceiling 下、紧急线在其上时 `finding.line` 仍是实际生效硬线、`over` 只列紧急线，`budgetCapped` 为 false（未因预算提前），自洽。
+- **余量充足度**：见新发现 2（常规 ~1.5k–3k tokens vs 65,536，富余 >20 倍；仅单步 >65k tokens 新输入为残余 P2）。
+- **重入与 try/catch 推理**：
+  - 后端 `compactIfNeeded('pressure')`（`index.ts:327–331`）从 `requestHeader()` 到 `return this.compactPressure(...)` **没有任何 `await`**；`compactPressure` 从入口到 `meter.measure`（`:352–355`）也**没有 `await`**。因此外层判 `measured < threshold` 放行到内层后端重测之间同步无间隙，surface 不可能变化，内层必在 `:372` 返回 `null`，不会进入剪枝（`:376`）或 `compactRegion`。后端重试循环在 `compactPressure` 内部、调的是 `this.compactRegion`（`:392`）而非 `compactPressure`，不会复用/泄漏 `reentrant` 判定；`'context-overflow'` 在外层 line 1259–1263 直接拦截，从不加 `reentrant`。`finally` 保证异常也删标记；标记键为 `agent` 对象本身（后端 `:331` 原样传同一个 `agent`），别的 agent 并发 `await` 交错不会命中该标记。即使假想内层跳过包装直达 `original`，后端自身 `:372` 阈值判断仍在，放行不等于强制压缩——除「非标准后端在 `compactIfNeeded` 内先 `await` 让 surface 暴涨、再连调 `compactPressure`」外不存在跳过应拦截决策的路径，真实后端无此路径。
+  - `compactionGuardOf` 抛错时 `guard` 停在 `null` → catch 走 `original.apply`（fail-open）：**判定 acceptable（可接受，附说明即可，不列缺陷）**。理由：① `compactionGuardOf` 现实中几乎不会抛——`get` 是 `() => current` 纯闭包读（`index.js:371`）、`isSubagentHeader` 是纯字段布尔运算（`src/workspaces.js:53–55`）、`matcher.match` 中 `readManifest` 已自带 try/catch 把 IO 错误吞为 `null`（`workspaces.js:69–79`）、正则已在 `normalizeRules` 预编译；② 若 `compactionGuardOf`（如 `matcher.match`）真发生全局性抛错，此时根本无法区分命中与未命中会话——在该分支改 fail-closed（答 `null`）会把**全宿主未命中会话**的自动压缩也一并封死，危害更大；③ `readManifest` 读 `project.yaml` 失败返回 `null` 时 `project-id` 规则本就判 `NO_MATCH`（返回未命中而非抛错），该会话在 pre-step 守卫眼里同样不是命中会话，口径一致。
+- **dispose / remount 与规则 5 翻转**：`record.restore` 用 `restores.splice(0)` 且仅 `target[COMPACTION_WRAP] === record` 时删 Symbol（`index.js:1308–1313`），天然幂等；`dispose()` 内每个 `record.restore()` 与 `stats.flush()` 各自 try/catch。实测 `p1.dispose()` 连调两次后再跑 `made.runEffects()`，原型方法 `engine.compactIfNeeded === orig`、自有属性为 false。`disposed` 声明在 `mount` 闭包内（`:320`），`disposed = true` 只在 `dispose()`（`:2763`）设置，重挂载走新 `mount()` 得到全新 `disposed=false`/`compactionWrap`/`liveWraps`/`reentrant`——实测 `p1.dispose()` 后 `p2` 在同一引擎上独立包装并正常工作。规则 5 的 `compactionEnforced` 取自注入当下的 `compactionWrap.engine`：实测引擎未加载时 turn 1 文案为「当前宿主未接入压缩引擎」；`services.compaction` 后至并 `flushInjects()` 后 `compactionWrap.engine` 立即变 true，当回合因「每回合一次 + `decisionRuleTurns`」设计不重注（当回合已注入的旧文案仍明确禁止压缩及一切变相压缩），下一 turn（turn 2）自动变为「DSH 的自动压缩已被插件拦截」。`relay_status` 描述是恒真的条件式表述，不受中途挂载/卸载影响。
+- **文档 grep 与版本一致性**：多挂载反序表述在 README/DETAIL/policy 已无残留（仅 `CHANGELOG.md:82` 保留原文并由紧邻 `:83` 勘误更正）；预算旧句残留见新发现 3 清单；policy 文档 `docs/SESSION_RELAY_POLICY_2b9998bd.md:21` 已正确改为「目标模型…减余量…380,928」。版本三处一致：`package.json:3` `"0.7.5"`、`index.js:72` `export const version = '0.7.5'`、`CHANGELOG.md:8` `## [0.7.5]`。`client.js` 未读取 `budget.over` 等旧字段，不受 `budgetFinding` 形状变化影响。
+
+## 发布清单
+
+- 把 `README.md:284` 与 `README.en.md:336` 安装示例的 `@0.7.4` 改为 `@0.7.5`（上轮已列、本次仍在）。
+- 把 `CHANGELOG.md:8` 的 `## [0.7.5] - 2026-12-22` 改为实际发布日期（当前日期已是 2026-12-23）。
+- 在干净检出（或先把 4 个 untracked `HANDOFF_20261215_*` 文件及其 `.approval.json` / `_K3_REVIEW.md` 归档移出仓库目录）重跑 `npm test` 与 `npm run check`，确认 471 全过、hygiene 8 findings 归零；它们不进 `npm pack`，纯为本机工作区整洁。
+- 若顺手处理新发现 1–4（均为小改），改后重跑测试并重新生成绑定新 sha256 的回执再走交接审批门禁；若不改代码直接发，本回执 sha256 已绑定当前 HEAD 工作区状态，可直接用于门禁校验。
+- 本地 `HEAD` 领先 `origin/main` **6 个提交**（`5269023`…`a291a33`），按仓库流程 commit 收尾项（如有）、push `main`、创建并推送 `v0.7.5`（或仓库惯用命名）tag、发布 npm / bundle（`plugin_manager install_bundle`）。
+- 安装后在线核对 `/version` 为 `0.7.5`、`relay_status.compaction` 为 `{ block: true, engine: true }`（命中会话）、`relayLineTokens` 为 `380928`，以及 `relay_status.budget` 含 `reserve: 65536`；重启 DSH 后再确认一次引擎包装仍生效。
+
+## 绑定
+
+```text
+c9b3a9b2ac8d69b4211bc22be69f63153c6e5a0e39488095e05e60b13520aa34  index.js
+d5b9312568a277ea5772a883c9c7e169dd9854251d26e4b1ad34c2749048051f  src/config.js
+fede2e47494180c2060a5e7d095c0fff1f1d435ad205570e06cb414b3bdf08e8  src/stats.js
+7bee99aa3e56b284a77b747978f717a8511bf4f30d2e5e192216b2140271cc04  src/protocol.js
+9d9462ad5579fa3b7858d41577d9549bcf1cc7705cac7b7c252a2d5d699d110e  client.js
+ef53b1522cc10715a58f5302e0c7bfd5331b2389efbbbd3a9ad942c0df0e394a  test/compaction.test.mjs
+71fa41d8e663b885b9620fa0e46ce8cf151a37457135a24792c63615917df237  test/decision.test.mjs
+ed853b55028d145787f07a8c09257a33c768b4398d0eeab211cbc03a6147ba9c  test/client.test.mjs
+3c66cd3aa2c8e1a68dd50c76466c843654d69dc80be3deaa98fdee21470792ed  test/helpers.mjs
+69aa7645c5dd7b086b19de37437605ef240f423feac73ce4a9fb84dfe3e76902  package.json
+e4c2e7cd5afe0451ea3912bdf6b999ad72bcb7eb375068e4a2b46d877564b68d  CHANGELOG.md
+25ca89458535d3ccfffd2903900484f4a88bd92b1e966b607d52a3f8433cb26e  README.md
+5761e2272ad59c9e4b6665bce675fa4a9863eb762c080126220753743222fe49  README.en.md
+825e3ef1e853a972bfb94c3e6e0fc56965c5a41653c9cdb2edb888500b70b48a  docs/DETAIL.md
+c03b6ae5d8e3431a9a19543f49496d164c524807e64e0afc0d0cf77d05b78c4b  docs/SESSION_RELAY_POLICY_2b9998bd.md
+143a36e77e5c9e06c6e48f1938a85e334e77601dfd817521cdd76bcba7a48f35  docs/relay/RELEASE_0.7.5_K3_FLASH_REVIEW.md
+```
+
+```yaml
+verdict: READY
+p0: 0
+p1: 0
+p2: 4
+reviewer: kimi-a/k3.2-flash
+round: 2
+previous:
+  P1-1: CLOSED
+  P1-2: CLOSED
+  P2-3: CLOSED
+  P2-4: CLOSED
+  P2-5: CLOSED
+  P2-6: CLOSED
+  P2-7: CLOSED
+  P2-8: PARTIAL
+reviewed_files:
+  - path: index.js
+    sha256: c9b3a9b2ac8d69b4211bc22be69f63153c6e5a0e39488095e05e60b13520aa34
+  - path: src/config.js
+    sha256: d5b9312568a277ea5772a883c9c7e169dd9854251d26e4b1ad34c2749048051f
+  - path: src/stats.js
+    sha256: fede2e47494180c2060a5e7d095c0fff1f1d435ad205570e06cb414b3bdf08e8
+  - path: src/protocol.js
+    sha256: 7bee99aa3e56b284a77b747978f717a8511bf4f30d2e5e192216b2140271cc04
+  - path: client.js
+    sha256: 9d9462ad5579fa3b7858d41577d9549bcf1cc7705cac7b7c252a2d5d699d110e
+  - path: test/compaction.test.mjs
+    sha256: ef53b1522cc10715a58f5302e0c7bfd5331b2389efbbbd3a9ad942c0df0e394a
+  - path: test/decision.test.mjs
+    sha256: 71fa41d8e663b885b9620fa0e46ce8cf151a37457135a24792c63615917df237
+  - path: test/client.test.mjs
+    sha256: ed853b55028d145787f07a8c09257a33c768b4398d0eeab211cbc03a6147ba9c
+  - path: test/helpers.mjs
+    sha256: 3c66cd3aa2c8e1a68dd50c76466c843654d69dc80be3deaa98fdee21470792ed
+  - path: package.json
+    sha256: 69aa7645c5dd7b086b19de37437605ef240f423feac73ce4a9fb84dfe3e76902
+  - path: CHANGELOG.md
+    sha256: e4c2e7cd5afe0451ea3912bdf6b999ad72bcb7eb375068e4a2b46d877564b68d
+  - path: README.md
+    sha256: 25ca89458535d3ccfffd2903900484f4a88bd92b1e966b607d52a3f8433cb26e
+  - path: README.en.md
+    sha256: 5761e2272ad59c9e4b6665bce675fa4a9863eb762c080126220753743222fe49
+  - path: docs/DETAIL.md
+    sha256: 825e3ef1e853a972bfb94c3e6e0fc56965c5a41653c9cdb2edb888500b70b48a
+  - path: docs/SESSION_RELAY_POLICY_2b9998bd.md
+    sha256: c03b6ae5d8e3431a9a19543f49496d164c524807e64e0afc0d0cf77d05b78c4b
+  - path: docs/relay/RELEASE_0.7.5_K3_FLASH_REVIEW.md
+    sha256: 143a36e77e5c9e06c6e48f1938a85e334e77601dfd817521cdd76bcba7a48f35
+```
+
+## lead 处置（第二轮，2026-12-23，非复核方文字）
+
+四项 P2 在收到 READY 当轮全部收掉（复核方建议「若顺手处理…重新生成回执」；四项均为小改，lead 选择收掉再发，并已用全套测试验证）：
+
+- P2-1：包装器改为「先判定、后执行」——守卫 try/catch 只包裁决，`original.apply` 在 try 之外只调一次，错误原样抛给 DSH；汇点的 `compactionGuardOf` 单独 try/catch。补「未命中会话原方法抛错只调 1 次且错误原样抛出」用例。
+- P2-2：`index.js` 注释与 README zh/en、DETAIL zh/en 写明余量覆盖通知与常规单步输入、不覆盖单步 >65k tokens 的超大输入及出路。
+- P2-3：台账行公式改 `min(硬线, 预算 − 余量)`；DETAIL `budget` 形状补 `reserve` / `line`；失效的「380k / 400k / 430k」改为「软 320k / 硬 350k / 紧急 370k」并说明原因；CHANGELOG 三处旧句加勘误。
+- P2-4：补 `pressure` / `measure` 双向用例、配置硬线等于封顶线不算封顶、规则第 5 条两种措辞（含经 pre-step 无压缩服务时的实际注入）。
+
+本节之后代码再次变动（`index.js` 包装器结构、注释；测试；文档），因此上面第二轮的 sha256 绑定的是 `a291a33` 的工作区，而不是收尾后的 HEAD；发布前如需对收尾提交再取一份回执，应重新派发。

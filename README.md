@@ -167,7 +167,7 @@ glm-5.4 的消息预算 446,464（512k − 65,536 输出预留）——若供应
 （DSH 自己的阈值正是按此前提算的），会话在 ~446k 就会被拒绝，而 `relay_due` 要到 450k 才注入。`compaction.block`
 开启时守卫用同式读出**目标模型**（本步 `modelSelection`，无切换则为持久化路由）的预算，`relay_due` 在 `min(硬线, 预算 − 余量)` 触发——余量默认 65,536（与后端自己的 headroom 同量级，glm-5.4 下生效线即 380,928），因为 `measure` 量的是上一步结束时的 surface，不含本步输入与通知本身，不留余量则带 handoff 的那次请求自己就会超窗（复核 K3.2 P1-1 / P1-2）；判定量是 `measure` 的下次请求预计量，通知里多一段「已按预算留出余量提前触发，溢出恢复不可用，
 本步只做交接」；`relay_status.budget` / `/state.budget` 报出 `{ budget, reserve, line, over }`（仅在确有封顶时，否则为 `null`）。要让台账里的 `thresholdTokens`
-与实际触发线一致，建议把三条线下移到预算之内（例如 380k / 400k / 430k）或把该模型的 `maxTokens` 降到 32768。
+与实际触发线一致，建议把三条线整体下移到**封顶线 380,928 之下**（例如软 320k / 硬 350k / 紧急 370k——旧的「380k / 400k / 430k」建议已失效：硬线 400k 仍会被封顶到 380,928，与软线只差 928 tokens），或把该模型的 `maxTokens` 降到 32768（预算 479,232、封顶线 413,696）。余量覆盖通知本身（约 1–2k tokens）、每回合规则与常规单步输入，**不覆盖单步超过 65k tokens 的超大输入**（一次粘贴超大日志 / 多张大图）——那一步仍可能先于 `relay_due` 超窗；遇此走更大窗口的路由，或手动 `/compact` 后交接。
 
 - 实现上，插件通过 `ctx.inject(['compaction'], …)`（与 `webServer` 同一可选服务模式）拿到压缩引擎实例（先经
   `cordis.original` 解开 cordis traceable 代理，包装落在实例上）并包住上述两个入口与所有真实压缩的汇点 `compactRegion`
@@ -711,7 +711,7 @@ curl -s -X POST -H 'content-type: application/json' -H "Origin: <gui-url>" \
 | `handoff_seen` | **仅实时**：bootstrap 审批门禁拒绝自动提权（`meta.gate=deny`、`meta.code`、`meta.reasons` 计数）。不参与交接 KPI |
 | `decision_nudge` | **仅实时**：`agent/turn-stopping` 回合末催办成功一次（key `decision_nudge#<sessionId>#<turn>`，`meta.turn` 为回合号） |
 | `compaction_blocked` | **仅实时**、按键去重：禁止压缩守卫拦下一次 DSH 真正要做的自动压缩（key `compaction_blocked#<sessionId>#<trigger>`，每个会话 × 触发一条；`meta.trigger` 为 `pressure` / `context-overflow` / `model-switch` / `region`，`meta.method` 为被拦的入口（`compactIfNeeded` / `compactPressure` / `compactRegion`），`meta.threshold` 为被拦时对照的后端阈值（溢出与容量未知时缺省），`meta.measured` 为判定所用的 `measure` 值（未实测时缺省），`meta.unverified: true` 标记 fail-closed 的未实测拦截（汇点行恒有）；带首次拦截时的 `pressureTokens` 与当前路由）。压力未到后端阈值的询问原样放行、不记。计入会话行与 `totals` 的 `compactionBlocked` |
-| `relay_due`（预算封顶时） | 触发线为 `min(硬线, 模型消息预算)` 时多带 `budgetTokens` / `relayLineTokens` 与 `meta.budgetCapped: true`（见[禁止压缩](#禁止压缩no-compaction-guard)） |
+| `relay_due`（预算封顶时） | 触发线为 `min(硬线, 模型消息预算 − 余量)` 时多带 `budgetTokens` / `relayLineTokens` 与 `meta.budgetCapped: true`（见[禁止压缩](#禁止压缩no-compaction-guard)） |
 
 ### 口径
 
@@ -786,7 +786,7 @@ sha256 只覆盖前 512 KB（超出时标为「部分哈希」）。同目录的
   输入 + 输出预留必须落在 512k 内，消息预算为 446,464——默认硬线 450k 与紧急线 480k 都在预算之上。插件因此把接力线封顶到
   预算减去余量（`relay_due` 在 `min(硬线, 预算 − 65,536)` 触发，本机即 380,928），既避免会话在 ~446k 被供应商以超窗拒绝而 `relay_due` 尚未注入，也让带通知的那次请求放得下；
   `relay_status.budget` / `/state.budget` 报出超出预算的线。要让台账里的 `thresholdTokens` 与实际触发线一致，建议把三条线
-  下移到预算之内（例如 380k / 400k / 430k）或把该模型的 `maxTokens` 降到 32768（预算 479k）；手动 `/compact` 仍可用作逃生口。
+  下移到封顶线 380,928 之下（例如软 320k / 硬 350k / 紧急 370k；旧的「380k / 400k / 430k」已失效）或把该模型的 `maxTokens` 降到 32768（预算 479k、封顶线 413,696）；余量不覆盖单步超过 65k tokens 的超大输入，遇此走更大窗口路由或手动 `/compact` 交接。手动 `/compact` 仍可用作逃生口。
 - 禁止压缩的范围沿用插件既有的「子代理」判定（`isSubagentHeader`：`parentSession` 或 `origin: 'subagent'`），`side` / `rewind`
   与带 `parentSession` 的历史 fork 也在其中：`excludeSubagents: true`（默认）时这些会话不被拦截，仍由 DSH 自动压缩；要把它们
   一并纳入，关闭 `excludeSubagents`。

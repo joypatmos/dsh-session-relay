@@ -1125,9 +1125,11 @@ export function mount(ctx, config, options = {}) {
    * would send the handoff request over the window before the model ever
    * read the notice, and with overflow recovery blocked there is nothing
    * behind it. The reserve is the headroom the backend keeps outside its
-   * own threshold (`headroomTokens`, 65,536 by default) — an order of
-   * magnitude above a notice plus a step's input. A configured line equal
-   * to the capped line counts as capped.
+   * own threshold (`headroomTokens`, 65,536 by default) — well above the
+   * notice (~1–2k tokens) and a typical step's input. It does not cover a
+   * single step that adds more than ~65k tokens (a huge paste, many large
+   * images): that step can still overflow first, and the docs say so. A
+   * configured line equal to the capped line is the configured line.
    */
   function relayLineOf(cfg, budget, reserve = BUDGET_RESERVE_TOKENS) {
     if (budget === null || budget === undefined) return cfg.thresholdTokens
@@ -1241,45 +1243,41 @@ export function mount(ctx, config, options = {}) {
     }
     for (const name of COMPACTION_GUARDS) {
       replace(name, original => async function (...args) {
-        // The guard itself must never throw into DSH: on the model-switch
-        // path any throw becomes MODEL_SWITCH_COMPACTION_FAILED (K3.2 P2-4).
+        // Decide first, run second (K3.2 round-2 P2-1): the guard's own
+        // try/catch wraps the verdict only, so the original is applied
+        // exactly once, outside it — a backend that throws is not re-run,
+        // and its error reaches DSH as it always did. The guard itself must
+        // never throw into DSH: on the model-switch path any throw becomes
+        // MODEL_SWITCH_COMPACTION_FAILED.
+        let block = null
         let guard = null
+        let agent
+        let header
+        let asked
         try {
-          const agent = args[0]
+          agent = args[0]
           guard = compactionGuardOf(agent)
-          if (guard === null) return await original.apply(this, args)
-          // The backend's `compactIfNeeded('pressure')` calls
-          // `this.compactPressure` itself (K3.2 P2-3): that inner call is
-          // the same decision already made here, so the inner wrapper
-          // passes straight through — one measurement, and never a
-          // `model-switch` row for a step-pressure block.
-          if (name === 'compactPressure' && reentrant.has(agent)) return await original.apply(this, args)
-          const header = name === 'compactIfNeeded' ? agent?.session?.requestHeader?.() : args[1]
-          const asked = name === 'compactIfNeeded' ? String(args[1] ?? 'pressure') : 'model-switch'
-          if (asked === 'context-overflow') {
-            // The provider has just refused the request for size: the one
-            // trigger that is a compaction by proof, whatever the pressure says.
-            recordCompactionBlocked({ agent, guard, trigger: asked, method: name })
-            return null
-          }
-          // Step pressure and model-switch pressure: block only what DSH was
-          // about to do. Unknown capacity or an unmeasurable session blocks too
-          // (fail closed: the user's rule is "never compact"); the row says so
-          // (`unverified`, no `threshold`/`measured`).
-          const verdict = await wouldBackendCompact(target, agent, header)
-          if (verdict.compact === false) {
-            if (name === 'compactIfNeeded' && typeof agent === 'object' && agent !== null) {
-              reentrant.add(agent)
-              try {
-                return await original.apply(this, args)
-              } finally {
-                reentrant.delete(agent)
-              }
+          if (guard !== null) {
+            // The backend's `compactIfNeeded('pressure')` calls
+            // `this.compactPressure` itself (K3.2 P2-3): that inner call is
+            // the same decision already made here, so the inner wrapper
+            // passes straight through — one measurement, and never a
+            // `model-switch` row for a step-pressure block.
+            header = name === 'compactIfNeeded' ? agent?.session?.requestHeader?.() : args[1]
+            asked = name === 'compactIfNeeded' ? String(args[1] ?? 'pressure') : 'model-switch'
+            if (asked === 'context-overflow') {
+              // The provider has just refused the request for size: the one
+              // trigger that is a compaction by proof, whatever the pressure says.
+              block = {}
+            } else if (!(name === 'compactPressure' && reentrant.has(agent))) {
+              // Step pressure and model-switch pressure: block only what DSH
+              // was about to do. Unknown capacity or an unmeasurable session
+              // blocks too (fail closed: the user's rule is "never compact");
+              // the row says so (`unverified`, no `threshold`/`measured`).
+              const decision = await wouldBackendCompact(target, agent, header)
+              if (decision.compact !== false) block = decision
             }
-            return await original.apply(this, args)
           }
-          recordCompactionBlocked({ agent, guard, trigger: asked, method: name, ...verdict })
-          return null
         } catch (error) {
           if (!compactionWrapWarned) {
             compactionWrapWarned = true
@@ -1288,19 +1286,42 @@ export function mount(ctx, config, options = {}) {
           // A matched session fails closed (its rule is "never compact"), and
           // the model-switch path must never see the throw; a session the
           // guard does not own reaches its original as if nothing happened.
-          if (guard !== null) return null
-          return await original.apply(this, args)
+          block = guard !== null ? {} : null
         }
+        if (block !== null) {
+          try {
+            recordCompactionBlocked({ agent, guard, trigger: asked, method: name, ...block })
+          } catch { /* the ledger never reaches the caller */ }
+          return null
+        }
+        if (name === 'compactIfNeeded' && typeof agent === 'object' && agent !== null) {
+          reentrant.add(agent)
+          try {
+            return await original.apply(this, args)
+          } finally {
+            reentrant.delete(agent)
+          }
+        }
+        return await original.apply(this, args)
       })
     }
     // The sink: a path our entry wrappers do not own. Block and record it as
     // `region`. Async, like the seam it wraps (K3.2 P2-4: a caller that
-    // chains `.then()` on it must get a promise).
+    // chains `.then()` on it must get a promise). The guard read is on its
+    // own here too: an unowned session reaches its original whatever the
+    // guard did.
     replace(COMPACTION_SINK, original => async function (...args) {
       const agent = args[2]
-      const guard = compactionGuardOf(agent)
+      let guard = null
+      try {
+        guard = compactionGuardOf(agent)
+      } catch (error) {
+        safeWarn(ctx, `session-relay: compaction guard failed on ${COMPACTION_SINK}; the call is not disturbed`, error)
+      }
       if (guard === null) return original.apply(this, args)
-      recordCompactionBlocked({ agent, guard, trigger: 'region', method: COMPACTION_SINK, unverified: true })
+      try {
+        recordCompactionBlocked({ agent, guard, trigger: 'region', method: COMPACTION_SINK, unverified: true })
+      } catch { /* the ledger never reaches the caller */ }
       return null
     })
     if (record.methods.length === 0) return null

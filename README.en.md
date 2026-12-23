@@ -196,8 +196,7 @@ the last step and does not contain this step's input or the notice itself: witho
 itself overflow (review K3.2 P1-1 / P1-2). The verdict is judged on the projected `measure`; the notice says it was
 triggered early by the budget with a reserve and that overflow recovery is unavailable, so this step only hands off.
 `relay_status.budget` / `/state.budget` report which lines exceed the budget. To keep the ledger's `thresholdTokens` equal
-to the line that actually fires, consider moving the three lines below the budget (380k / 400k / 430k, say) or lowering
-that model's `maxTokens` to 32768.
+to the line that actually fires, move all three lines **below the capped line 380,928** (soft 320k / hard 350k / emergency 370k, say — the earlier "380k / 400k / 430k" advice no longer holds: a 400k hard line is still capped to 380,928, a mere 928 tokens above a 380k soft line), or lower that model's `maxTokens` to 32768 (budget 479,232, capped line 413,696). The reserve covers the notice itself (~1–2k tokens), the per-turn rule and a typical step's input; it does **not** cover a single step that adds more than ~65k tokens (a huge log paste, several large images) — that step can still overflow before `relay_due` fires; use a larger-window route then, or run `/compact` manually and hand off.
 
 - The plugin takes the compaction engine through `ctx.inject(['compaction'], …)` (the same optional-service pattern as
   `webServer`), unwraps cordis's traceable proxy via `cordis.original` so the wrap lands on the instance, and wraps the
@@ -809,7 +808,7 @@ All under `$DSH_HOME/session-relay/` (directory `0700`, files `0600`):
 | `handoff_seen` | **Live only**: the bootstrap approval gate denied the auto-grant (`meta.gate=deny`, `meta.code`, the `meta.reasons` count). Not counted in the handoff KPIs |
 | `decision_nudge` | **Live only**: one successful turn-end decision nudge on `agent/turn-stopping` (`key: decision_nudge#<sessionId>#<turn>`, `meta.turn` holds the turn number) |
 | `compaction_blocked` | **Live only**, deduplicated by key: the no-compaction guard turned away a compaction DSH was actually about to make (`key: compaction_blocked#<sessionId>#<trigger>`, one row per session × trigger; `meta.trigger` is `pressure` / `context-overflow` / `model-switch` / `region`, `meta.method` the entry point blocked (`compactIfNeeded` / `compactPressure` / `compactRegion`), `meta.threshold` the backend line the block was measured against (absent for overflow and unknown capacity), `meta.measured` the `measure` value the verdict rested on (absent when unmeasured), `meta.unverified: true` on a fail-closed block that rested on no measurement (always on sink rows); it carries the pressure and the route at the first block). Requests below the backend's line pass through untouched and record nothing. Counted as `compactionBlocked` in the session row and `totals` |
-| `relay_due` (budget-capped) | When the firing line was `min(hard line, model message budget)`, carries `budgetTokens` / `relayLineTokens` and `meta.budgetCapped: true` (see [Never compact](#never-compact-the-no-compaction-guard)) |
+| `relay_due` (budget-capped) | When the firing line was `min(hard line, model message budget − reserve)`, carries `budgetTokens` / `relayLineTokens` and `meta.budgetCapped: true` (see [Never compact](#never-compact-the-no-compaction-guard)) |
 
 ### Definitions
 
@@ -914,8 +913,7 @@ plugin never makes a model inference call.
   relay line at the budget less a reserve (`relay_due` fires at `min(hard line, budget − 65,536)`, 380,928 here) so
   the request that carries the notice fits too; `relay_status.budget` /
   `/state.budget` report which lines exceed the budget. To keep the ledger's `thresholdTokens` equal to the line that
-  actually fires, consider moving the three lines below the budget (380k / 400k / 430k, say) or lowering that model's
-  `maxTokens` to 32768 (a 479k budget); a manual `/compact` remains the escape hatch.
+  actually fires, move them below the capped line 380,928 (soft 320k / hard 350k / emergency 370k; the earlier "380k / 400k / 430k" no longer holds) or lower that model's `maxTokens` to 32768 (budget 479k, capped line 413,696); the reserve does not cover a single step adding more than ~65k tokens — use a larger-window route or run `/compact` manually and hand off. A manual `/compact` remains the escape hatch.
 - The no-compaction guard reuses the plugin's existing "subagent" test (`isSubagentHeader`: `parentSession` or
   `origin: 'subagent'`), which also covers `side` / `rewind` sessions and historical forks that keep `parentSession`:
   with `excludeSubagents: true` (the default) those sessions are not blocked and are still compacted by DSH; turn

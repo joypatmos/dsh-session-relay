@@ -24,6 +24,7 @@ import { test } from 'node:test'
 
 import { defaultConfig, sanitizeConfig, validateAndMerge, validateConfig } from '../src/config.js'
 import { PREFIX } from '../src/http.js'
+import { buildDecisionRuleMessage } from '../src/protocol.js'
 import { EVENT_KINDS, StatsStore } from '../src/stats.js'
 import { clock, demoConfig, fakeWebServer, makeAgent, makeCtx, message, mountPlugin, preStep, tempHome } from './helpers.mjs'
 
@@ -86,6 +87,7 @@ function setup({ pressure = BELOW, config, engine = new FakeEngine(), modelInfo 
 }
 
 const blockedRows = plugin => plugin.stats.recent({ limit: 100, kind: 'compaction_blocked' })
+const textOf = item => (item.content ?? []).filter(part => part.type === 'text').map(part => part.text).join('')
 const statusOf = env => env.made.tools.get('relay_status').execute({}, { agent: env.agent() })
 
 // ---------------------------------------------------------------------------
@@ -734,6 +736,68 @@ test('K3.2 P2-8: the wrap lands on the instance behind a proxy whose definePrope
   assert.deepEqual(engine.calls, [])
 })
 
+test('K3.2 round-2 P2-1: a backend that throws is run exactly once and its error reaches DSH untouched — for an unowned session and for a matched one let through', async () => {
+  class ThrowingEngine {
+    constructor() { this.calls = [] }
+    async compactIfNeeded(agent, trigger) { this.calls.push(trigger); throw new Error('backend exploded') }
+    async compactPressure(agent, header) { this.calls.push('pressure'); throw new Error('backend exploded') }
+  }
+  // Unowned session (guard off): the original runs once and the error propagates.
+  const off = setup({ engine: new ThrowingEngine(), config: { compaction: { block: false } } })
+  await assert.rejects(() => off.engine.compactIfNeeded(off.agent(), 'pressure'), /backend exploded/)
+  assert.deepEqual(off.engine.calls, ['pressure'], 'one call, not two')
+  // Matched session below the line (120k): let through → one call, error propagates.
+  const low = setup({ pressure: 120_000, engine: new ThrowingEngine() })
+  await assert.rejects(() => low.engine.compactIfNeeded(low.agent(), 'pressure'), /backend exploded/)
+  assert.deepEqual(low.engine.calls, ['pressure'], 'one call, not two')
+  assert.deepEqual(blockedRows(low.plugin), [], 'a let-through is not a block')
+})
+
+test('K3.2 round-2 P2-4: the budget line is judged on measure, not on the lagging pressure — both ways — and a hard line equal to the capped line is not a cap', async () => {
+  // pressure 410k / measure 447k: the lagging prompt figure is below the capped
+  // line 380,928? No — 410k is above; use 370k / 381k instead so only `measure` crosses.
+  const up = setup({ pressure: 370_000, measure: 381_000 })
+  const upDecision = await preStep(up.made, { agent: up.agent({ id: 'session-fixture-split-up' }), messages: [message('go')], next: async () => ({ kind: 'enter', messages: [] }) })
+  assert.equal(upDecision.messages.filter(item => item.source?.kind === 'session-relay').length, 1, 'measure 381k ≥ capped 380,928 fires although the prompt figure is 370k')
+  // pressure 381k / measure 370k (the surface shrank since the last prompt): nothing fires.
+  const down = setup({ pressure: 381_000, measure: 370_000 })
+  const downDecision = await preStep(down.made, { agent: down.agent({ id: 'session-fixture-split-down' }), messages: [message('go')], next: async () => ({ kind: 'enter', messages: [] }) })
+  assert.equal(downDecision.messages.filter(item => item.source?.kind === 'session-relay').length, 0, 'measure 370k < capped 380,928 does not fire although the prompt figure is 381k')
+  // Equality (lines are multiples of 1000, so pin the cap itself): a configured
+  // hard line of exactly budget − reserve is the configured line, not a cap —
+  // no budget paragraph, no budgetCapped, no finding for the hard line.
+  const eq = setup({ pressure: 380_928, config: { thresholdTokens: 380_000, emergencyThresholdTokens: 400_000, softThresholdTokens: 370_000 } })
+  eq.made.ctx.llm.resolveModelInfo = async () => ({ context: { contextWindow: 512_000 }, defaultMaxTokens: 66_072 }) // budget 445,928 → cap 380,392 < 380,000? no: 380,392 > 380,000 → configured line stands
+  const eqSession = eq.agent({ id: 'session-fixture-eq' })
+  await preStep(eq.made, { agent: eqSession, messages: [message('go')], next: async () => ({ kind: 'enter', messages: [] }) })
+  const eqStatus = await eq.made.tools.get('relay_status').execute({}, { agent: eqSession })
+  assert.equal(eqStatus.relayLineTokens, 380_000, 'the configured hard line stands: the cap is above it')
+  assert.deepEqual(eqStatus.budget, { budget: 445_928, reserve: 65_536, line: 380_000, over: { emergency: 400_000 } }, 'only the emergency line is over the ceiling')
+  const [eqRow] = eq.plugin.stats.recent({ limit: 10, kind: 'relay_due' })
+  assert.ok(eqRow, 'relay_due fired at the configured line')
+  assert.equal(eqRow.relayLineTokens, undefined, 'no cap fields on the row: the configured line fired, not the budget')
+  assert.equal(eqRow.meta?.budgetCapped, undefined, 'not marked budgetCapped')
+})
+
+test('K3.2 round-2 P2-4: rule 5 says the block is enforced only while the engine is actually wrapped', async () => {
+  const enforced = textOf(buildDecisionRuleMessage({ turn: 1, compaction: { block: true }, compactionEnforced: true }))
+  assert.match(enforced, /DSH 的自动压缩已被插件拦截/)
+  assert.doesNotMatch(enforced, /未接入压缩引擎/)
+  const notEnforced = textOf(buildDecisionRuleMessage({ turn: 1, compaction: { block: true }, compactionEnforced: false }))
+  assert.match(notEnforced, /插件设置已开启拦截，但当前宿主未接入压缩引擎，模型不得自行触发任何压缩/)
+  assert.doesNotMatch(notEnforced, /已被插件拦截/)
+  // Through the pre-step with no compaction service at all: the honest variant is what the lead reads.
+  const home = tempHome('compaction-rule5')
+  const workspace = join(home, 'ws')
+  mkdirSync(workspace, { recursive: true })
+  const made = makeCtx({ pressure: 100_000 }) // no `compaction` service
+  mountPlugin(made.ctx, demoConfig(workspace), { home, now: () => T0 })
+  const decision = await preStep(made, { agent: makeAgent({ cwd: join(workspace, 'sub'), createdAt: T0 - 60_000 }), messages: [message('go')], turn: 1, step: 1, next: async () => ({ kind: 'enter', messages: [] }) })
+  const rule = decision.messages.find(item => item.source?.kind === 'session-relay-decision')
+  assert.ok(rule, 'the per-turn rule is injected')
+  assert.match(textOf(rule), /当前宿主未接入压缩引擎/)
+  assert.doesNotMatch(textOf(rule), /DSH 的自动压缩已被插件拦截/)
+})
 test('StatsStore: compaction_blocked is a known kind counted per session and in the summary, with scalar meta only', () => {
   const stats = new StatsStore({ dataDir: join(tempHome('stats-compaction'), 'data'), now: () => T0 })
   const appended = stats.append({
