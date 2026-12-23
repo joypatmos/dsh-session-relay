@@ -91,6 +91,8 @@
 - **行为变化（压缩 / 重新挂载后的 bootstrap 会话）**：此前只有在当前挂载内活授权过、或投递仍在模型可见 surface 上的会话才算「已校验的 bootstrap 会话」；现在投递被 DSH 压缩（compaction / checkpoint）遮蔽、或插件重新挂载 / DSH 重启之后，只要会话日志开头 256 个事件（`BOOTSTRAP_LOG_SCAN_EVENTS`；按当前投递链路取的保守上界，不是宿主保证，记在更后面的投递日志路径不识别）里仍有通过校验的 schedule 投递，就同样被识别——`agent/request-error` 会自动故障转移与额度订时，`relay_status.bootstrapSession` 恢复为 `true`；fork 自 bootstrap 会话的子会话凭继承前缀里的父投递同样被识别（与 surface 路径一致）。证据要求不变（schedule 来源、配置 marker、handoff sha 与审批记录 / 复核回执对得上）；日志识别不授予任何权限。对已经卡住的会话（如 c1ed473b）需重新加载插件 / 重启 DSH，并在**下一次路由失败时**生效；插件不会主动对闲置会话重放。
 - **行为变化（重新挂载后的 Lead 重选）**：此前配置热重载 / 插件重装 / DSH 重启后，已在运行的会话下一步会按策略重选，停在非链首路由上的（含用户手工选的、故障转移切到的）被搬回链首；现在运行中的会话保留当前路由，除非该路由已不在链内或本挂载内已知额度关闭。要让会话回链首，用 `relay_route` 或手工切换。首个 step 的选择与运行中会话的移动都会跳过本挂载内已知关闭的路由（`lock` 也跳过；全部关闭则不选并告警一次）。台账 `route_switch{source: auto}` 新增 `meta.trigger` / `meta.skipped`；回滚到更早版本时这两个 meta 字段被忽略。
 
+- **发布记录（2026-12-23）**：复核 `kimi-a/k3.2-flash` 第二轮 READY（P0 0 / P1 0 / P2 4，四项 P2 当轮收掉）后全量发布：`main` 推至 `c07df93`（8 个提交），tag `v0.7.5`，GitHub Release `v0.7.5`（Notes 取本段）并**补建漏掉的 `v0.7.4` Release**（tag 与 npm 早已存在，只缺 Release 页）；npm `@joypatmos/dsh-session-relay@0.7.5`（26 个运行时文件、308.3 kB、shasum `8d2b7a67c0d56b87f4724da4d1e89756ff8e6b7c`）。发布门禁首次全绿：此前卡住 `prepack` 的 8 条 hygiene 发现全在 4 个**未跟踪**的 12-15 交接草稿里，已移至仓库外归档目录（不删），474 tests / 474 pass / 0 findings。两个发布时的坑，下次注意：① 后建 `v0.7.4` Release 时 GitHub 把「Latest」徽章给了它——补建旧版本后必须 `gh release edit <新版本> --latest` 指回；② `npm publish` 退出 0 后 registry 可能在数分钟内仍报旧 latest（「Your package is being processed」），验证传播要查 registry HTTP API 而不是只看 CLI 缓存。
+
 ## [0.7.4] - 2026-12-17
 
 ### 修复
