@@ -26,7 +26,7 @@ import { defaultConfig, sanitizeConfig, validateAndMerge, validateConfig } from 
 import { PREFIX } from '../src/http.js'
 import { buildDecisionRuleMessage } from '../src/protocol.js'
 import { EVENT_KINDS, StatsStore } from '../src/stats.js'
-import { clock, demoConfig, fakeWebServer, makeAgent, makeCtx, message, mountPlugin, preStep, tempHome } from './helpers.mjs'
+import { clock, demoConfig, dispatchListeners, fakeWebServer, makeAgent, makeCtx, message, mountPlugin, preStep, tempHome } from './helpers.mjs'
 
 const T0 = 1_766_000_000_000
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
@@ -97,6 +97,7 @@ const statusOf = env => env.made.tools.get('relay_status').execute({}, { agent: 
 test('compaction config: on by default, boolean validation, unknown field warning, sanitize repair and merge', () => {
   assert.equal(defaultConfig().compaction.block, true, 'the guard is on out of the box: every relay session must never compact')
   assert.equal(EVENT_KINDS.includes('compaction_blocked'), true)
+  assert.equal(EVENT_KINDS.includes('compaction_guard'), true)
 
   const valid = validateConfig({ compaction: { block: false } })
   assert.equal(valid.ok, true)
@@ -389,11 +390,20 @@ test('relay_status and /state report the guard: the switch, whether an engine wa
   const { made, plugin, agent } = setup({ webServer: fakeWebServer({ origin }) })
   const own = agent({ id: 'session-fixture-status' })
   const status = await made.tools.get('relay_status').execute({}, { agent: own })
-  assert.deepEqual(status.compaction, { block: true, engine: true, methods: ['compactIfNeeded', 'compactPressure', 'compactRegion'] })
+  assert.deepEqual(
+    { ...status.compaction, detail: { ...status.compaction.detail, lastAt: null } },
+    {
+      block: true, engine: true, methods: ['compactIfNeeded', 'compactPressure', 'compactRegion'],
+      detail: { inject: 'called', attempts: 1, lastAt: null, lastError: null, level: 'instance', failed: [], healed: 0, lostAt: null, lostReason: null },
+    },
+  )
+  assert.equal(typeof status.compaction.detail.lastAt, 'number')
 
   const state = await call(plugin.router, 'GET', `${PREFIX}/state`)
   assert.equal(state.status, 200)
-  assert.deepEqual(state.json().compaction, { block: true, engine: true, methods: ['compactIfNeeded', 'compactPressure', 'compactRegion'] })
+  assert.deepEqual(state.json().compaction.methods, status.compaction.methods)
+  assert.equal(state.json().compaction.engine, true)
+  assert.equal(state.json().compaction.detail.level, 'instance')
   assert.deepEqual(state.json().config.compaction, { block: true })
 })
 
@@ -401,7 +411,9 @@ test('a backend without the private model-switch method is wrapped on its public
   const { engine, agent, made } = setup({ engine: new FakeEngine({ withPressure: false }) })
   assert.equal(await engine.compactIfNeeded(agent(), 'pressure'), null)
   assert.deepEqual(engine.calls, [])
-  assert.deepEqual((await statusOf(setup({ engine: new FakeEngine({ withPressure: false }) }))).compaction, { block: true, engine: true, methods: ['compactIfNeeded', 'compactRegion'] })
+  const partial = (await statusOf(setup({ engine: new FakeEngine({ withPressure: false }) }))).compaction
+  assert.deepEqual({ block: partial.block, engine: partial.engine, methods: partial.methods }, { block: true, engine: true, methods: ['compactIfNeeded', 'compactRegion'] })
+  assert.deepEqual(partial.detail.failed, [{ name: 'compactPressure', message: 'not-a-function' }])
   assert.ok(made.calls.warnings.some(message => message.includes('no compactPressure')), 'the missing switch path is announced')
 })
 
@@ -428,11 +440,14 @@ test('an engine that loads after the plugin is wrapped when it appears; no engin
   const plugin = mountPlugin(made.ctx, demoConfig(workspace), { home, now: () => T0 })
   const own = makeAgent({ cwd: join(workspace, 'sub') })
   // Before the engine: nothing is wrapped, the status says so.
-  assert.deepEqual((await made.tools.get('relay_status').execute({}, { agent: own })).compaction, { block: true, engine: false, methods: [] })
+  const idle = (await made.tools.get('relay_status').execute({}, { agent: own })).compaction
+  assert.deepEqual({ block: idle.block, engine: idle.engine, methods: idle.methods }, { block: true, engine: false, methods: [] })
+  assert.equal(idle.detail.inject, 'pending')
   made.ctx.services.compaction = engine
   made.flushInjects()
   assert.equal(await engine.compactIfNeeded(own, 'pressure'), null)
-  assert.deepEqual((await made.tools.get('relay_status').execute({}, { agent: own })).compaction, { block: true, engine: true, methods: ['compactIfNeeded', 'compactPressure', 'compactRegion'] })
+  const armed = (await made.tools.get('relay_status').execute({}, { agent: own })).compaction
+  assert.deepEqual({ block: armed.block, engine: armed.engine, methods: armed.methods }, { block: true, engine: true, methods: ['compactIfNeeded', 'compactPressure', 'compactRegion'] })
 
   // No compaction backend at all (a DSH without compaction-basic): the guard stays idle.
   const bareHome = tempHome('compaction-bare')
@@ -441,7 +456,10 @@ test('an engine that loads after the plugin is wrapped when it appears; no engin
   const bare = makeCtx({ pressure: BELOW, modelInfo: ONLINE_MODEL_INFO })
   mountPlugin(bare.ctx, demoConfig(bareWorkspace), { home: bareHome, now: () => T0 })
   const bareAgent = makeAgent({ cwd: join(bareWorkspace, 'sub') })
-  assert.deepEqual((await bare.tools.get('relay_status').execute({}, { agent: bareAgent })).compaction, { block: true, engine: false, methods: [] })
+  assert.deepEqual(
+    Object.fromEntries(Object.entries((await bare.tools.get('relay_status').execute({}, { agent: bareAgent })).compaction).filter(([key]) => key !== 'detail')),
+    { block: true, engine: false, methods: [] },
+  )
   const relay = await preStep(bare, { agent: bareAgent, messages: [message('go')], next: async () => ({ kind: 'enter', messages: [] }) })
   assert.equal(relay.kind, 'enter', 'the step is not disturbed')
 })
@@ -593,7 +611,7 @@ test('K3.2 P1-2: the budget is the TARGET model\'s — a switch to a smaller-win
   mkdirSync(workspace, { recursive: true })
   const plugin = mountPlugin(made.ctx, demoConfig(workspace), { home, now: () => T0 })
   const own = makeAgent({ cwd: join(workspace, 'sub'), selected: [{ provider: 'big', model: 'model-x' }] })
-  const preStepHandler = made.listeners.get('agent/pre-step')
+  const preStepHandler = (payload, next) => dispatchListeners(made, 'agent/pre-step', payload, next)
   // Without a selection the 1M route governs: no cap (934,464 > 450k), no relay_due at 381k.
   const sameRoute = await preStepHandler({ agent: own, messages: [], turn: 1, step: 1 }, async () => ({ kind: 'enter', messages: [] }))
   assert.equal(sameRoute.messages.filter(item => item.source?.kind === 'session-relay').length, 0)
@@ -783,20 +801,51 @@ test('K3.2 round-2 P2-4: rule 5 says the block is enforced only while the engine
   const enforced = textOf(buildDecisionRuleMessage({ turn: 1, compaction: { block: true }, compactionEnforced: true }))
   assert.match(enforced, /DSH 的自动压缩已被插件拦截/)
   assert.doesNotMatch(enforced, /未接入压缩引擎/)
+  assert.doesNotMatch(enforced, /正在自动重接/)
   const notEnforced = textOf(buildDecisionRuleMessage({ turn: 1, compaction: { block: true }, compactionEnforced: false }))
-  assert.match(notEnforced, /插件设置已开启拦截，但当前宿主未接入压缩引擎，模型不得自行触发任何压缩/)
+  assert.match(notEnforced, /插件设置已开启拦截，拦截器正在自动重接，模型不得自行触发任何压缩/)
   assert.doesNotMatch(notEnforced, /已被插件拦截/)
+  assert.doesNotMatch(notEnforced, /未接入压缩引擎/, 'does not blame the host for a guard failure')
   // Through the pre-step with no compaction service at all: the honest variant is what the lead reads.
   const home = tempHome('compaction-rule5')
   const workspace = join(home, 'ws')
   mkdirSync(workspace, { recursive: true })
   const made = makeCtx({ pressure: 100_000 }) // no `compaction` service
-  mountPlugin(made.ctx, demoConfig(workspace), { home, now: () => T0 })
+  const plugin = mountPlugin(made.ctx, demoConfig(workspace), { home, now: () => T0 })
   const decision = await preStep(made, { agent: makeAgent({ cwd: join(workspace, 'sub'), createdAt: T0 - 60_000 }), messages: [message('go')], turn: 1, step: 1, next: async () => ({ kind: 'enter', messages: [] }) })
   const rule = decision.messages.find(item => item.source?.kind === 'session-relay-decision')
   assert.ok(rule, 'the per-turn rule is injected')
-  assert.match(textOf(rule), /当前宿主未接入压缩引擎/)
+  assert.match(textOf(rule), /拦截器正在自动重接/)
   assert.doesNotMatch(textOf(rule), /DSH 的自动压缩已被插件拦截/)
+  // Pre-step self-heal failed (`engine-unavailable`): one failed row per session and reason, never flooding.
+  const failedRows = plugin.stats.recent({ limit: 20, kind: 'compaction_guard' })
+  assert.equal(failedRows.length, 1)
+  assert.equal(failedRows[0].meta.state, 'failed')
+  assert.equal(failedRows[0].meta.reason, 'engine-unavailable')
+  assert.equal(plugin.stats.aggregate({ range: 'all' }).totals.compactionGuardFailed, 1)
+  await preStep(made, { agent: makeAgent({ id: 'session-fixture-rule5-other', cwd: join(workspace, 'sub') }), messages: [message('go')], turn: 1, step: 1, next: async () => ({ kind: 'enter', messages: [] }) })
+  assert.equal(plugin.stats.recent({ limit: 20, kind: 'compaction_guard' }).length, 2, 'keyed per session and reason')
+})
+
+test('StatsStore: compaction_guard is a known kind with failed counter per session and lost / failed in totals', () => {
+  const stats = new StatsStore({ dataDir: join(tempHome('stats-guard'), 'data'), now: () => T0 })
+  assert.equal(stats.append({ kind: 'compaction_guard', key: 'g1', sessionId: 's1', workspaceId: 'demo', meta: { state: 'lost', reason: 'service-unset', inject: 'called', attempts: 1 } }), true)
+  assert.equal(stats.append({ kind: 'compaction_guard', key: 'g2', sessionId: 's1', workspaceId: 'demo', meta: { state: 'armed', trigger: 'pre-step', inject: 'called', attempts: 2, level: 'instance' } }), true)
+  assert.equal(stats.append({ kind: 'compaction_guard', key: 'g3', sessionId: 's1', workspaceId: 'demo', meta: { state: 'failed', reason: 'frozen', error: 'x', level: null } }), true)
+  assert.equal(stats.append({ kind: 'compaction_guard', key: 'g4', meta: { state: 'lost', reason: 'dispose' } }), true, 'global rows without sessionId are kept')
+  // `lost` rows are engine-level in production: only `totals` exposes compactionGuardLost.
+  assert.equal(stats.session('s1').compactionGuardLost, undefined)
+  assert.equal(stats.session('s1').compactionGuardFailed, 1)
+  const all = stats.aggregate({ range: 'all' })
+  assert.equal(all.totals.compactionGuardLost, 2)
+  assert.equal(all.totals.compactionGuardFailed, 1)
+  assert.equal(all.sessions.find(s => s.id === 's1').compactionGuardLost, undefined)
+  assert.equal(all.sessions.find(s => s.id === 's1').compactionGuardFailed, 1)
+  assert.equal(stats.recent({ kind: 'compaction_guard', limit: 10 }).length, 4)
+  stats.flush()
+  const reloaded = new StatsStore({ dataDir: stats.dir, now: () => T0 })
+  assert.equal(reloaded.session('s1').compactionGuardLost, undefined)
+  assert.equal(reloaded.session('s1').compactionGuardFailed, 1)
 })
 test('StatsStore: compaction_blocked is a known kind counted per session and in the summary, with scalar meta only', () => {
   const stats = new StatsStore({ dataDir: join(tempHome('stats-compaction'), 'data'), now: () => T0 })
@@ -844,3 +893,43 @@ async function call(handler, method, path, { body, headers = {} } = {}) {
   await handler(req, res)
   return { status: res.status, headers: res.headers, text: res.text, json: () => JSON.parse(res.text) }
 }
+
+test('stale-target guard: when ctx.get("compaction") changes without an internal/service event, heal marks service-replaced and wraps the new instance', async () => {
+  const env = setup({ engine: new FakeEngine() })
+  const first = env.engine
+  assert.equal(await first.compactIfNeeded(env.agent(), 'pressure'), null, 'first engine wrapped')
+  const second = new FakeEngine()
+  // Swap the service value directly (e.g. reflect.set) without emitting internal/service.
+  env.made.ctx.services.compaction = second
+  assert.equal(Object.prototype.hasOwnProperty.call(second, 'compactIfNeeded'), false, 'not wrapped yet')
+
+  await preStep(env.made, { agent: env.agent() })
+
+  assert.equal(Object.prototype.hasOwnProperty.call(second, 'compactIfNeeded'), true, 'new instance wrapped on pre-step')
+  assert.equal(await second.compactIfNeeded(env.agent(), 'pressure'), null, 'new instance guard blocks')
+  assert.equal(second.calls.length, 0, 'new instance original body did not run')
+  const rows = env.plugin.stats.recent({ limit: 50, kind: 'compaction_guard' })
+  const lost = rows.find(row => row.meta?.state === 'lost' && row.meta?.reason === 'service-replaced')
+  assert.ok(lost, 'lost{reason: service-replaced} row written')
+  assert.equal(lost.meta.level, undefined, 'markLost cleared detail.level (level omitted from meta)')
+  const view = (await statusOf(env)).compaction
+  assert.equal(view.engine, true)
+  assert.equal(view.detail.level, 'instance')
+  assert.equal(view.detail.lostReason, 'service-replaced')
+})
+
+test('dispose restores a guard that was frozen after wrapping without throwing and still writes the lost row', async () => {
+  const env = setup({ engine: new FakeEngine() })
+  const own = env.agent()
+  assert.equal(await env.engine.compactIfNeeded(own, 'pressure'), null, 'initially wrapped')
+  Object.freeze(env.engine) // own wrapper + symbol record now non-configurable
+  const api = env.plugin
+  // Strict-mode `delete` on the frozen instance must not escape dispose() or strand `engine: true`.
+  api.dispose?.()
+  await env.made.runEffects()
+  const view = await env.made.tools.get('relay_status').execute({}, { agent: own }).then(r => r.compaction)
+  assert.equal(view.engine, false)
+  assert.equal(view.detail.level, null)
+  assert.equal(view.detail.lostReason, 'dispose')
+  assert.ok(env.plugin.stats.recent({ limit: 50, kind: 'compaction_guard' }).some(row => row.meta?.state === 'lost' && row.meta?.reason === 'dispose'))
+})

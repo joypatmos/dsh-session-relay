@@ -71,7 +71,7 @@ window.__ModuleLoader__.load({
     const STRATEGIES = ['first-available', 'priority']
     const LEAD_STRATEGIES = ['inherit', 'lock', 'availability', 'round-robin']
     const MATCH_KINDS = ['path', 'project-id']
-    const EVENT_KINDS = ['relay_due', 'bootstrap_grant', 'workspace_grant', 'bootstrap_seen', 'failover', 'failover_scheduled', 'failover_resume', 'reviewer_pick', 'handoff_seen', 'decision_nudge', 'route_switch', 'compaction_blocked']
+    const EVENT_KINDS = ['relay_due', 'bootstrap_grant', 'workspace_grant', 'bootstrap_seen', 'failover', 'failover_scheduled', 'failover_resume', 'reviewer_pick', 'handoff_seen', 'decision_nudge', 'route_switch', 'compaction_blocked', 'compaction_guard']
     const THRESHOLD_KEYS = ['softThresholdTokens', 'thresholdTokens', 'emergencyThresholdTokens']
 
     /** Bounds mirrored from the host (src/config.js `LIMITS`). */
@@ -844,6 +844,7 @@ window.__ModuleLoader__.load({
       'events.count': '{n} 条',
       'events.empty': '还没有事件',
       'overview.empty': '还没有任何接力数据',
+      'overview.compactionGuard': '禁止压缩守卫',
       'overview.emptyHint': '在设置里确认至少有一条工作区规则命中你的项目目录，并保持「启用」打开；会话进入匹配的目录并达到硬线后，这里会出现统计。也可以点上方「回填历史」导入已有会话日志。',
       'session.activeTitle': '墙钟时长 {wall} · 最近活跃 {last}',
       'session.failoversShort': '切换 {n} 次',
@@ -884,6 +885,7 @@ window.__ModuleLoader__.load({
       'kind.decision_nudge': '决策催办',
       'kind.route_switch': '路由切换',
       'kind.compaction_blocked': '拦截压缩',
+      'kind.compaction_guard': '拦截守卫',
       'event.relayDue': '压力 {pressure} ≥ 硬线 {hard}',
       'event.relayDueEmergency': '压力 {pressure} ≥ 紧急线（硬线 {hard}）',
       'event.bootstrapGrant': '已授予完全访问：{handoff} · 复核 {reviewer} · 结论 {verdict}',
@@ -913,6 +915,9 @@ window.__ModuleLoader__.load({
       'event.handoffSeen': '交接文件 {handoff}',
       'event.decisionNudge': '第 {turn} 回合未向用户提出决策，已催办',
       'event.compactionBlocked': '{trigger}压缩已拦截（{method}），后端阈值 {threshold}，上下文 {pressure} tokens 完整保留，到线后 handoff',
+      'event.compactionGuardLost': '禁止压缩拦截器丢失（{reason}），自愈将自动重接',
+      'event.compactionGuardFailed': '禁止压缩拦截器未能就位（{reason}），下一步自动重试',
+      'event.compactionGuardArmed': '禁止压缩拦截器已就位（{trigger}）',
       'compactionTrigger.pressure': '步间压力',
       'compactionTrigger.context-overflow': '溢出恢复',
       'compactionTrigger.model-switch': '模型切换',
@@ -1271,6 +1276,7 @@ window.__ModuleLoader__.load({
       'events.count': '{n}',
       'events.empty': 'No events yet',
       'overview.empty': 'No relay data yet',
+      'overview.compactionGuard': 'No-compaction guard',
       'overview.emptyHint': 'In Settings, make sure a workspace rule matches your project directory and "Enabled" is on. Once a session in a matching directory reaches the hard line, statistics appear here. "Backfill history" imports existing session logs.',
       'session.activeTitle': 'Wall time {wall} · last active {last}',
       'session.failoversShort': '{n} failovers',
@@ -1311,6 +1317,7 @@ window.__ModuleLoader__.load({
       'kind.decision_nudge': 'Decision nudge',
       'kind.route_switch': 'Route switch',
       'kind.compaction_blocked': 'Compaction blocked',
+      'kind.compaction_guard': 'Compaction guard',
       'event.relayDue': 'Pressure {pressure} ≥ hard line {hard}',
       'event.relayDueEmergency': 'Pressure {pressure} ≥ emergency line (hard line {hard})',
       'event.bootstrapGrant': 'Full access granted: {handoff} · reviewer {reviewer} · verdict {verdict}',
@@ -1340,6 +1347,9 @@ window.__ModuleLoader__.load({
       'event.handoffSeen': 'Handoff {handoff}',
       'event.decisionNudge': 'Turn {turn} ended without a user decision; nudge sent',
       'event.compactionBlocked': '{trigger} compaction turned away ({method}) against the backend line {threshold}; the {pressure}-token context stays whole for the handoff',
+      'event.compactionGuardLost': 'No-compaction interceptor lost ({reason}); self-heal will re-arm it',
+      'event.compactionGuardFailed': 'No-compaction interceptor not armed ({reason}); retrying on the next step',
+      'event.compactionGuardArmed': 'No-compaction interceptor armed ({trigger})',
       'compactionTrigger.pressure': 'Step-boundary pressure',
       'compactionTrigger.context-overflow': 'Overflow recovery',
       'compactionTrigger.model-switch': 'Model-switch',
@@ -2907,7 +2917,7 @@ window.__ModuleLoader__.load({
               columns.map(column => h('td', { key: column.key, className: column.num === true ? 'sr-cell-num' : undefined }, column.render ? column.render(row, index) : null)))))))
     }
 
-    const KIND_TONES = { relay_due: 'warn', bootstrap_grant: 'ok', workspace_grant: 'ok', bootstrap_seen: 'idle', failover: 'err', failover_scheduled: 'warn', failover_resume: 'ok', reviewer_pick: 'brand', handoff_seen: 'idle', decision_nudge: 'warn', route_switch: 'brand', compaction_blocked: 'warn' }
+    const KIND_TONES = { relay_due: 'warn', bootstrap_grant: 'ok', workspace_grant: 'ok', bootstrap_seen: 'idle', failover: 'err', failover_scheduled: 'warn', failover_resume: 'ok', reviewer_pick: 'brand', handoff_seen: 'idle', decision_nudge: 'warn', route_switch: 'brand', compaction_blocked: 'warn', compaction_guard: 'warn' }
     /** The `meta.trigger` values a `compaction_blocked` row carries. */
     const COMPACTION_TRIGGERS = ['pressure', 'context-overflow', 'model-switch', 'region']
     /** The `meta.method` values a `compaction_blocked` row carries. */
@@ -2989,6 +2999,14 @@ window.__ModuleLoader__.load({
             threshold: typeof event.meta?.threshold === 'number' ? n(event.meta.threshold) : '—',
             pressure: typeof event.pressureTokens === 'number' ? n(event.pressureTokens) : '—',
           }) + (event.meta?.unverified === true ? t('compactionUnverified') : '')
+        }
+        case 'compaction_guard': {
+          const state = event.meta?.state
+          const key = state === 'lost' ? 'event.compactionGuardLost' : state === 'failed' ? 'event.compactionGuardFailed' : 'event.compactionGuardArmed'
+          return t(key, {
+            reason: event.meta?.reason ?? event.meta?.error ?? '—',
+            trigger: event.meta?.trigger ?? event.meta?.reason ?? '—',
+          })
         }
         default:
           return typeof event?.kind === 'string' ? event.kind : ''
@@ -3115,8 +3133,17 @@ window.__ModuleLoader__.load({
       const sessions = Array.isArray(state?.recentSessions) ? state.recentSessions : []
       const events = Array.isArray(state?.recentEvents) ? state.recentEvents : []
       const isEmpty = sessions.length === 0 && events.length === 0 && !(kpi.handoffs > 0) && !(kpi.monitoredSessions > 0)
+      const compaction = state?.compaction
+      const compactionEngine = compaction && typeof compaction === 'object' && typeof compaction.engine === 'boolean' ? compaction.engine : null
+      const compactionWhy = compaction?.detail?.lastError ?? compaction?.detail?.lostReason ?? compaction?.detail?.inject
       return h('div', null,
         h(BackfillStrip, { backfill: state?.backfill, pending: backfillPending, notice: backfillNotice, t, locale, onBackfill }),
+        compactionEngine !== null
+          ? h('div', { className: 'sr-strip' }, h('div', { className: 'sr-strip-text' },
+            h(Tag, { tone: compactionEngine ? 'ok' : 'err' }, t('overview.compactionGuard')),
+            ' ',
+            `engine: ${compactionEngine ? 'true' : 'false'}${compactionEngine || !compactionWhy ? '' : ` — ${compactionWhy}`}`))
+          : null,
         h('div', { className: 'sr-kpis' },
           h(KpiCard, { label: t('kpi.monitored'), value: formatInt(kpi.monitoredSessions, locale), hint: t('kpi.monitoredHint', { active: formatInt(kpi.activeSessions, locale) }) }),
           h(KpiCard, { label: t('kpi.relayDue'), value: formatInt(kpi.relayDue, locale), hint: t('kpi.relayDueHint', { peak: formatInt(kpi.peakPressure, locale) }) }),

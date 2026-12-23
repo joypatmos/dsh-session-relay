@@ -41,7 +41,7 @@ const ORIGIN = 'http://127.0.0.1:54216'
 const JSON_HEADERS = { origin: ORIGIN, 'content-type': 'application/json' }
 const SCHEMA = '@deepseek-ai/schemastery'
 const TOOL_NAMES = ['relay_status', 'relay_route', 'relay_lead', 'relay_worker', 'relay_stats', 'relay_reviewers', 'relay_handoff_check']
-const EVENTS = ['agent/pre-step', 'agent/turn-stopping', 'agent/request-error', 'agent/created', 'loader/volatile-update']
+const EVENTS = ['internal/service', 'agent/pre-step', 'agent/turn-stopping', 'agent/request-error', 'agent/created', 'loader/volatile-update']
 const relayNotices = decision => decision.messages.filter(item => item.source?.kind === 'session-relay')
 /** The write side of a cosmokit volatile reference (what `updateVolatile` calls). */
 const WRITE = Symbol.for('cosmokit.volatile.write')
@@ -151,8 +151,15 @@ test('apply hands cordis a mountable plugin: route, tools and listeners on a min
   assert.deepEqual(Object.keys(made.tools.get('relay_route').parameters.properties), ['provider', 'model', 'reasoningEffort'])
   assert.deepEqual(made.tools.get('relay_route').parameters.required, ['provider', 'model'])
 
-  // The five listeners of the guard, the turn-stopping nudge, the failover, the resume sweep and the volatile update.
+  // The compaction-service listener, the (prepended heal-only + main) pre-step guard, the turn-stopping nudge,
+  // the (prepended heal-only + main) failover request-error hooks, the resume sweep and the volatile update.
+  // `listeners` maps each event type to its array of listeners (prepend-aware, like cordis).
   assert.deepEqual([...made.listeners.keys()], EVENTS)
+  for (const type of EVENTS) assert.ok(Array.isArray(made.listeners.get(type)), `${type} stores an array of listeners`)
+  assert.equal(made.listeners.get('agent/pre-step').length, 2, 'prepended heal-only hook plus main pre-step listener')
+  assert.equal(made.listeners.get('agent/request-error').length, 2, 'prepended heal-only hook plus main request-error listener')
+  assert.equal(made.listeners.get('agent/created').length, 1)
+  assert.equal(made.listeners.get('agent/turn-stopping').length, 1)
   assert.equal(relayNotices(await preStep(made, { agent: makeAgent({ cwd: workspace }) })).length, 1, 'the guard is live')
   assert.equal((await made.tools.get('relay_status').execute({}, { agent: makeAgent({ cwd: workspace }) })).inProject, true)
 
@@ -240,7 +247,7 @@ function nativeWorld(t, { reject } = {}) {
   const get = async path => (await dispatch(server, 'GET', `${PREFIX}${path}`)).json()
   const post = (path, body = '{}') => dispatch(server, 'POST', `${PREFIX}${path}`, body)
   /** The Loader's volatile commit: the values are already in, the fiber is told. */
-  const volatileUpdate = () => made.listeners.get('loader/volatile-update')([['thresholdTokens'], ['softThresholdTokens'], ['emergencyThresholdTokens']])
+  const volatileUpdate = () => made.listeners.get('loader/volatile-update')[0]([['thresholdTokens'], ['softThresholdTokens'], ['emergencyThresholdTokens']])
   return { made, server, home, workspace, entryObject, editor, real, config, get, post, volatileUpdate }
 }
 

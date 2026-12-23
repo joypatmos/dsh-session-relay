@@ -567,6 +567,7 @@ function createBackend({ transport = 'browser' } = {}) {
         ok: true, version: VERSION, uptimeMs: HOUR, generatedAt: NOW, enabled: cfg.enabled, persistence: NATIVE, config: clone(cfg),
         thresholds: { soft: cfg.softThresholdTokens, hard: cfg.thresholdTokens, emergency: cfg.emergencyThresholdTokens },
         warnings: [], fullAccess: clone(state.fullAccess), workspace: { rules: cfg.workspaces.length, seen: [] },
+        ...(state.compaction === undefined ? {} : { compaction: clone(state.compaction) }),
         reviewers: { strategy: cfg.reviewers.strategy, effort: cfg.reviewers.effort, candidates: [] },
         kpi: { monitoredSessions: 0, activeSessions: 0, relayDue: 0, handoffs: 0, failovers: 0, reviewerPicks: 0, avgActiveMs: 0, totalActiveMs: 0, peakPressure: 0 },
         recentSessions: [], recentEvents: [],
@@ -592,6 +593,7 @@ function createBackend({ transport = 'browser' } = {}) {
           { cwd: '/workspace/unmatched', workspaceId: null, label: null, matched: false, lastSeen: NOW - DAY, sessions: 1 },
         ],
       },
+      ...(state.compaction === undefined ? {} : { compaction: clone(state.compaction) }),
       reviewers: { strategy: cfg.reviewers.strategy, effort: cfg.reviewers.effort, candidates: clone(reviewerCatalog) },
       kpi: { monitoredSessions: 2, activeSessions: 1, relayDue: 2, handoffs: 1, failovers: 1, reviewerPicks: 1, avgActiveMs: 62.5 * MINUTE, totalActiveMs: 125 * MINUTE, peakPressure: 481_000 },
       recentSessions: clone(sessionRows),
@@ -1132,7 +1134,7 @@ describe('client.js: locale dictionaries', () => {
     const literal = [...code.matchAll(/\bt\('([^']+)'/g)].map(match => match[1])
     const groups = {
       'range.': ['24h', '7d', '30d', 'all'],
-      'kind.': ['relay_due', 'bootstrap_grant', 'workspace_grant', 'bootstrap_seen', 'failover', 'failover_scheduled', 'failover_resume', 'reviewer_pick', 'handoff_seen', 'decision_nudge', 'route_switch', 'compaction_blocked'],
+      'kind.': ['relay_due', 'bootstrap_grant', 'workspace_grant', 'bootstrap_seen', 'failover', 'failover_scheduled', 'failover_resume', 'reviewer_pick', 'handoff_seen', 'decision_nudge', 'route_switch', 'compaction_blocked', 'compaction_guard'],
       'resumeTrigger.': ['idle', 'created', 'mount', 'timer'],
       'compactionTrigger.': ['pressure', 'context-overflow', 'model-switch', 'region'],
       'compactionMethod.': ['compactIfNeeded', 'compactPressure', 'compactRegion'],
@@ -2342,7 +2344,7 @@ describe('client.js: full access (read-only host authorization)', () => {
     try {
       let tree = await openTab(own, 'ledger')
       const filter = byProp(tree, 'name', 'ledger.kind')[0]
-      assert.deepEqual(filter.children.map(text), ['全部类型', '接力触发', '提权', '工作区提权', 'bootstrap（日志）', '故障转移', '等待额度恢复', '切换后续跑', '选定复核方', '交接记录', '决策催办', '路由切换', '拦截压缩'])
+      assert.deepEqual(filter.children.map(text), ['全部类型', '接力触发', '提权', '工作区提权', 'bootstrap（日志）', '故障转移', '等待额度恢复', '切换后续跑', '选定复核方', '交接记录', '决策催办', '路由切换', '拦截压缩', '拦截守卫'])
       const rows = byType(byClass(tree, 'sr-table')[1], 'tbody')[0].children
       assert.equal(rows.length, 8)
       const row = rows.find(node => flatText(node).includes('工作区提权'))
@@ -2548,6 +2550,77 @@ describe('client.js: full access (read-only host authorization)', () => {
       assert.deepEqual([...new Set(own.host.missingKeys)], [])
     } finally {
       events.splice(events.length - 2, 2)
+    }
+    own.renderer.unmount()
+  })
+
+  it('ledger renders compaction_guard lost / failed / armed rows in zh and en, and overview shows the engine failure reason', async () => {
+    const own = createWorld()
+    const base = { v: 1, at: NOW - 15_000, kind: 'compaction_guard', sessionId: SESSION_ALPHA, cwd: '/workspace/demo', workspaceId: 'ws-demo-path', origin: 'live' }
+    events.push(
+      { ...base, id: 'evt-cg-lost', key: 'cg#lost#1', meta: { state: 'lost', reason: 'service-unset', inject: 'called', attempts: 1 } },
+      { ...base, id: 'evt-cg-failed', key: 'cg#failed#1', meta: { state: 'failed', reason: 'compactIfNeeded: object is not extensible', inject: 'called', attempts: 2, error: 'compactIfNeeded: object is not extensible' } },
+      { ...base, id: 'evt-cg-armed', key: 'cg#armed#1', meta: { state: 'armed', trigger: 'pre-step', inject: 'called', attempts: 3, level: 'instance' } },
+    )
+    try {
+      let tree = await openTab(own, 'ledger')
+      change(byProp(tree, 'name', 'ledger.kind')[0], 'compaction_guard')
+      tree = await own.settle()
+      const rows = byType(byClass(tree, 'sr-table')[1], 'tbody')[0].children.map(text)
+      assert.equal(rows.length, 3)
+      assert.ok(rows.some(value => /拦截守卫.*禁止压缩拦截器丢失（service-unset）/.test(value)), rows.join(' | '))
+      assert.ok(rows.some(value => /禁止压缩拦截器未能就位（compactIfNeeded: object is not extensible）/.test(value)))
+      assert.ok(rows.some(value => /禁止压缩拦截器已就位（pre-step）/.test(value)))
+
+      own.host.setLanguage('en')
+      tree = await own.settle()
+      const enRows = byType(byClass(tree, 'sr-table')[1], 'tbody')[0].children.map(text)
+      assert.ok(enRows.some(value => /Compaction guard.*No-compaction interceptor lost \(service-unset\)/.test(value)))
+      assert.ok(enRows.some(value => /No-compaction interceptor not armed \(compactIfNeeded: object is not extensible\)/.test(value)))
+      assert.ok(enRows.some(value => /No-compaction interceptor armed \(pre-step\)/.test(value)))
+      assert.deepEqual([...new Set(own.host.missingKeys)], [])
+
+      const refreshState = async (label) => {
+        const treeNow = own.view()
+        click(byProp(treeNow, 'aria-label', label)[0])
+        return own.settle()
+      }
+      own.backend.state.compaction = {
+        block: true, engine: false, methods: [],
+        detail: { inject: 'called', lastError: 'compactIfNeeded: object is not extensible', attempts: 2 },
+      }
+      own.host.setLanguage('zh')
+      tree = await openTab(own, 'overview')
+      tree = await refreshState('刷新')
+      const zhStrip = byClass(tree, 'sr-strip').map(text).find(value => value.includes('engine:'))
+      assert.ok(zhStrip, 'compaction engine strip rendered')
+      assert.match(zhStrip, /engine: false — compactIfNeeded: object is not extensible/)
+
+      own.host.setLanguage('en')
+      tree = await own.settle()
+      tree = await refreshState('Refresh')
+      const enStrip = byClass(tree, 'sr-strip').map(text).find(value => value.includes('engine:'))
+      assert.match(enStrip, /No-compaction guard.*engine: false — compactIfNeeded: object is not extensible/)
+
+      // After a loss lastError is null and inject stays 'called': show lostReason instead.
+      own.backend.state.compaction = {
+        block: true, engine: false, methods: [],
+        detail: { inject: 'called', lastError: null, lostReason: 'inject-cleanup', lostAt: 1_700_000_000_000 },
+      }
+      tree = await refreshState('Refresh')
+      const lostStrip = byClass(tree, 'sr-strip').map(text).find(value => value.includes('engine:'))
+      assert.match(lostStrip, /engine: false — inject-cleanup/)
+      assert.doesNotMatch(lostStrip, /engine: false — called/)
+
+      own.backend.state.compaction = { block: true, engine: true, methods: ['compactIfNeeded'], detail: { inject: 'called', lastError: null } }
+      tree = await refreshState('Refresh')
+      const armedStrip = byClass(tree, 'sr-strip').map(text).find(value => value.includes('engine:'))
+      assert.match(armedStrip, /engine: true/)
+      assert.doesNotMatch(armedStrip, / — /)
+      assert.deepEqual([...new Set(own.host.missingKeys)], [])
+    } finally {
+      events.splice(events.length - 3, 3)
+      delete own.backend.state.compaction
     }
     own.renderer.unmount()
   })

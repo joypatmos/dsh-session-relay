@@ -156,7 +156,7 @@ test('the read routes return what the panel is built on', async () => {
     assert.equal(body.totals.failovers, 1)
     assert.equal(body.totals.reviewerPicks, 1)
     assert.deepEqual(body.sessions.map(session => session.id), ['session-fixture-2', 'session-fixture-1'], 'events rebuild their session rows, newest first')
-    assert.deepEqual(body.totals, { monitoredSessions: 2, activeSessions: 2, relayDue: 1, handoffs: 0, failovers: 1, routeSwitches: 0, compactionBlocked: 0, reviewerPicks: 1, avgActiveMs: 0, totalActiveMs: 0, peakPressure: 455_000 })
+    assert.deepEqual(body.totals, { monitoredSessions: 2, activeSessions: 2, relayDue: 1, handoffs: 0, failovers: 1, routeSwitches: 0, compactionBlocked: 0, compactionGuardLost: 0, compactionGuardFailed: 0, reviewerPicks: 1, avgActiveMs: 0, totalActiveMs: 0, peakPressure: 455_000 })
   }
   const refused = await env.get('/stats?range=fortnight')
   assert.equal(refused.status, 400)
@@ -567,7 +567,7 @@ test('fullAccess is read-only over HTTP: POST /config drops it, /state points at
   assert.ok(response.json().warnings.some(issue => issue.field === 'workspaces[0].fullAccess' && issue.code === 'unknown_field'), 'the drop is reported')
   await preStep(made, { agent: own, step: 2 })
   assert.equal(made.calls.fullAccess, 0, 'the very session that sent the write is not lifted')
-  assert.deepEqual(plugin.stats.recent({ limit: 100 }), [])
+  assert.deepEqual(plugin.stats.recent({ limit: 100 }).filter(event => event.kind !== 'compaction_guard'), [])
 
   const absent = (await env.get('/state')).json().fullAccess
   assert.deepEqual(absent, { file: 'session-relay/full-access.json', status: 'absent', error: null, pathCount: 0, paths: [], hiddenCount: 0 })
@@ -579,7 +579,7 @@ test('fullAccess is read-only over HTTP: POST /config drops it, /state points at
   assert.deepEqual([ok.pathCount, ok.paths, ok.hiddenCount], [1, [workspace], 0])
   await preStep(made, { agent: own, step: 3 })
   assert.equal(made.calls.fullAccess, 1, 'the authorized path lifts at the next step')
-  assert.deepEqual(plugin.stats.recent({ limit: 100 }).map(event => [event.kind, event.meta]), [['workspace_grant', { ruleId: 'demo' }]])
+  assert.deepEqual(plugin.stats.recent({ limit: 100 }).filter(event => event.kind !== 'compaction_guard').map(event => [event.kind, event.meta]), [['workspace_grant', { ruleId: 'demo' }]])
 
   // The unauthenticated read API reports only paths a configured rule can
   // use, plus counts; a dormant/private path in the file is never echoed.
@@ -633,7 +633,7 @@ test('relay_handoff_check is a read-only pre-flight: registered, scoped to a mat
   const unmatched = await tool.execute({ handoff: 'docs/relay/HANDOFF.md' }, { agent: elsewhere })
   assert.deepEqual([unmatched.ok, unmatched.status], [false, undefined])
   assert.match(unmatched.reason, /no workspace rule matched this cwd/)
-  assert.deepEqual(plugin.stats.recent({ limit: 100 }), [], 'a pre-flight writes no ledger row')
+  assert.deepEqual(plugin.stats.recent({ limit: 100 }).filter(event => event.kind !== 'compaction_guard'), [], 'a pre-flight writes no ledger row')
 
   // A handoff with a bound approval and a fenced READY receipt: grant.
   const file = 'docs/relay/HANDOFF.md'
@@ -653,7 +653,7 @@ test('relay_handoff_check is a read-only pre-flight: registered, scoped to a mat
   assert.deepEqual([granted.proof.reviewer, granted.proof.verdict, granted.proof.relayId, granted.proof.review.file], ['kimi-a/k3.1-pro', 'READY', 'relay-fixture-check-0001', review])
   assert.match(granted.next, /预检通过.*schedule_create\(target=new_once, \+1min\)/)
   assert.equal(made.calls.fullAccess, 0, 'a pre-flight never grants full access')
-  assert.deepEqual(plugin.stats.recent({ limit: 100 }), [], 'a grant writes no ledger row either')
+  assert.deepEqual(plugin.stats.recent({ limit: 100 }).filter(event => event.kind !== 'compaction_guard'), [], 'a grant writes no ledger row either')
 
   // The incident shape: the verdict lines sit outside the yaml fence.
   const bare = `# K3 review (fixture)\n\n- 被审 handoff sha256：\`${sha256(handoff)}\`\n\nverdict: READY\np0: 0\n`

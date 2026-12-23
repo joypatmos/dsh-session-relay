@@ -1,5 +1,8 @@
 # 依赖与构建产物
 node_modules/
+# 仅测试使用的内嵌 Cordis 运行时（test/vendor 下的 node_modules 目录布局用于解析依赖，需随仓库提交）
+!test/vendor/node_modules/
+!test/vendor/node_modules/**
 *.tgz
 
 # 系统与编辑器

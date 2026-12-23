@@ -371,6 +371,7 @@ test('active time is the total length of the segments: gaps of at most five minu
     failovers: 0,
     routeSwitches: 0,
     compactionBlocked: 0,
+    compactionGuardFailed: 0,
     bootstrap: false,
     bootstrapKind: null,
   })
@@ -736,6 +737,8 @@ test('totals: every KPI, and handoffs come from the scan alone — never from bo
     failovers: 1,
     routeSwitches: 0,
     compactionBlocked: 0,
+    compactionGuardLost: 0,
+    compactionGuardFailed: 0,
     reviewerPicks: 2,
     avgActiveMs: 5 * MINUTE,
     totalActiveMs: 10 * MINUTE,
@@ -756,7 +759,7 @@ test('range filters events, sessions and handoffs: 24h, 7d, 30d, all', () => {
   assert.equal(rangeStart('fortnight', NOW), null, 'unknown ranges are refused by the caller')
 
   const day = stats.aggregate({ range: '24h', ...options })
-  assert.deepEqual(day.totals, { monitoredSessions: 1, activeSessions: 1, relayDue: 1, handoffs: 0, failovers: 0, routeSwitches: 0, compactionBlocked: 0, reviewerPicks: 2, avgActiveMs: 8 * MINUTE, totalActiveMs: 8 * MINUTE, peakPressure: 460_000 })
+  assert.deepEqual(day.totals, { monitoredSessions: 1, activeSessions: 1, relayDue: 1, handoffs: 0, failovers: 0, routeSwitches: 0, compactionBlocked: 0, compactionGuardLost: 0, compactionGuardFailed: 0, reviewerPicks: 2, avgActiveMs: 8 * MINUTE, totalActiveMs: 8 * MINUTE, peakPressure: 460_000 })
   assert.deepEqual(day.sessions.map(session => session.id), ['s1'])
   assert.deepEqual(day.sessions.map(session => [session.activeMs, session.activeMsInRange]), [[8 * MINUTE, 8 * MINUTE]], 'a row keeps the lifetime total next to the part inside the range')
   assert.deepEqual(day.byDay.map(row => row.date), [dayKey(NOW - DAY), dayKey(NOW)], 'continuous local days through today')
@@ -765,7 +768,7 @@ test('range filters events, sessions and handoffs: 24h, 7d, 30d, all', () => {
   assert.deepEqual(day.byDay.map(row => [row.handoffs, row.failovers]), [[0, 0], [0, 0]])
 
   const week = stats.aggregate({ range: '7d', ...options })
-  assert.deepEqual(week.totals, { monitoredSessions: 1, activeSessions: 1, relayDue: 2, handoffs: 2, failovers: 1, routeSwitches: 0, compactionBlocked: 0, reviewerPicks: 2, avgActiveMs: 8 * MINUTE, totalActiveMs: 8 * MINUTE, peakPressure: 460_000 })
+  assert.deepEqual(week.totals, { monitoredSessions: 1, activeSessions: 1, relayDue: 2, handoffs: 2, failovers: 1, routeSwitches: 0, compactionBlocked: 0, compactionGuardLost: 0, compactionGuardFailed: 0, reviewerPicks: 2, avgActiveMs: 8 * MINUTE, totalActiveMs: 8 * MINUTE, peakPressure: 460_000 })
   // A rolling window that starts mid-day spans one calendar day more than its length.
   assert.equal(week.byDay.length, 8)
   assert.equal(week.byDay[0].date, dayKey(NOW - 7 * DAY))
@@ -776,7 +779,7 @@ test('range filters events, sessions and handoffs: 24h, 7d, 30d, all', () => {
   assert.equal(week.byDay.find(row => row.date === dayKey(NOW - 25 * HOUR)).failovers, 1)
 
   const month = stats.aggregate({ range: '30d', ...options })
-  assert.deepEqual(month.totals, { monitoredSessions: 2, activeSessions: 1, relayDue: 3, handoffs: 2, failovers: 1, routeSwitches: 0, compactionBlocked: 0, reviewerPicks: 2, avgActiveMs: 5 * MINUTE, totalActiveMs: 10 * MINUTE, peakPressure: 470_000 })
+  assert.deepEqual(month.totals, { monitoredSessions: 2, activeSessions: 1, relayDue: 3, handoffs: 2, failovers: 1, routeSwitches: 0, compactionBlocked: 0, compactionGuardLost: 0, compactionGuardFailed: 0, reviewerPicks: 2, avgActiveMs: 5 * MINUTE, totalActiveMs: 10 * MINUTE, peakPressure: 470_000 })
   assert.equal(month.byDay.length, 31)
   assert.equal(month.byDay[0].date, dayKey(NOW - 30 * DAY))
   assert.deepEqual(month.sessions.map(session => [session.id, session.activeMs, session.activeMsInRange]), [['s1', 8 * MINUTE, 8 * MINUTE], ['s2', 2 * MINUTE, 2 * MINUTE]], 'the whole month holds every segment of both sessions')

@@ -575,7 +575,7 @@ export function buildDecisionRuleMessage({ turn, id, compaction = null, compacti
     + '4) 接力/续作一律自动开新会话：用 schedule_create(target=new_once) 投递 bootstrap 自动开启；不得要求用户手动新建/开启会话，也不得把「手动开新会话」列为 ask_user_question 选项；自动开启失败先重试一次，仍失败才报告并给出可执行的重试参数。'
     + (block ? '\n' : '')
     + (block
-      ? `5) 禁止上下文压缩：本工作区的会话不允许压缩（${compactionEnforced ? 'DSH 的自动压缩已被插件拦截' : '插件设置已开启拦截，但当前宿主未接入压缩引擎，模型不得自行触发任何压缩'}），只允许到接力线后写 handoff 交给新会话；不得用摘要、子代理代记、删减历史等方式变相压缩上下文来延长本会话。`
+      ? `5) 禁止上下文压缩：本工作区的会话不允许压缩（${compactionEnforced ? 'DSH 的自动压缩已被插件拦截' : '插件设置已开启拦截，拦截器正在自动重接，模型不得自行触发任何压缩'}），只允许到接力线后写 handoff 交给新会话；不得用摘要、子代理代记、删减历史等方式变相压缩上下文来延长本会话。`
       : '')
     + `\n${formatMeta({ kind: 'decision_rule', turn })}`
   return {

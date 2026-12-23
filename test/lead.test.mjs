@@ -664,7 +664,7 @@ test('a config hot-reload forgets the once-per-session mark and still leaves a r
   // 11:3x — the user moves the session to B by hand.
   assert.equal((await made.tools.get('relay_route').execute(ON_B, { agent: own })).ok, true)
   // 11:49:46 — the plugin is reloaded: the marks are gone, the next step looks again.
-  await made.listeners.get('loader/volatile-update')()
+  await made.listeners.get('loader/volatile-update')[0]()
   await preStep(made, { agent: own, turn: 2 })
   // `relay_route` is the one selection after the first step's; the remount added none.
   assert.deepEqual(selectionsMade(own), [ON_A, ON_B], 'the running session keeps B: no move back to A')

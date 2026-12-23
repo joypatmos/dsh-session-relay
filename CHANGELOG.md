@@ -5,6 +5,28 @@
 
 ## [Unreleased]
 
+### 修复
+
+- **禁止压缩守卫自愈：不再因 `ctx.inject` 子 fiber 失效而静默断线，也不再在规则第 5 条里把断线归咎于「当前宿主未接入压缩引擎」。**
+  - 根因（cordis 4.2.0）：`ctx.inject(['compaction'], cb)` 在独立子 fiber 中运行，回调一旦抛错该子 fiber 永久停在 `FAILED` 不再重跑；子 fiber 被卸载或依赖断供时包装被 `effect` 清理还原，而插件主 fiber 继续运行——此前主状态里 `compaction.block` 仍为 `true`，命中工作区的会话却已裸奔。
+  - `index.js`：
+    - `ctx.inject` 回调永不向外抛错：`detail.inject` 记为 `'called'`（进入即记；外层调用抛错也兜底记 `'threw'`），回调体 try/catch 包住，异常写 `detail.lastError` 并告警，绝不把异常扔回 cordis 导致子 fiber `FAILED`。`cCtx.effect` 清理时先 `record.restore()`（内部 `delete` 已包 try/catch，冻结引擎也不抛），再在 `finally` 中 `markLost('inject-cleanup')`（记录 `lostAt` / `lostReason`，清 `engine` / `methods` / `level = null`）并落 `compaction_guard{state:'lost'}`；回调开头 `if (disposed) return`；回调重跑且原先已就位、本次包装失败时走 `markLost('inject-reload')` 留 `lost` 行。
+    - 新增 `ctx.on('internal/service', ...)` 监听 `compaction` 服务变化（值非 `undefined` 即 `ensureCompactionWrap(value)` 尝试重包并记 `armed`、`trigger: 'internal/service'`；值为 `undefined` 表示服务注销，调 `markLost('service-unset')`）。监听回调内部同样吞错告警，不通过 cordis `emit` 的聚合异常干扰引擎 fiber 状态迁移。
+    - 新增 `ensureCompactionWrap(engine?)`：不依赖 `ctx.inject` 子 fiber——直接用入参引擎实例或 `ctx.get('compaction', false)`（非 strict，容忍 traceable 代理并在 `wrapCompaction` 内经 `cordis.original` 解包）即时包装；成功置 `compactionWrap.engine = true`、`level: 'instance'`、清 `lastError`，实例从丢失后恢复时 `detail.healed += 1`；失败如实写 `lastError`（无引擎 `'engine-unavailable'`，部分/全部方法未包住则汇总 `detail.failed` 中各方法的 `name: message`）。不注册 cordis effect，包装记录统一进挂载级 `liveWraps`，由 `dispose()` 统一还原，并在卸载时 `markLost('dispose')`。
+    - 以 `ctx.on(name, async (payload, next) => { ... healCompactionGuard(payload?.agent) ... return next() }, true)` 为 `agent/pre-step` 与 `agent/request-error`（宿主溢出恢复也会调 `compactIfNeeded`）各注册一个 **prepend 在宿主所有监听器之前**的只做自愈透明钩子（compaction-basic 先于本插件挂载、监听器排在前面；钩子 try/catch 包住自愈、绝不改 `payload` 或结果、只调一次 `next()`），保证后端监听器调压缩前已重包；主监听器开头保留内联 `healCompactionGuard` 兜底（就位时为空操作），`internal/service` 仍覆盖引擎重载。已就位时每步核对 `ctx.get('compaction', false)` 与包装所在 `record.target`（`record.target` 为解包后的引擎实例），实例被直接换掉时 `markLost('service-replaced')` 后重包。未就位时仅当 `compaction.block` 开启且 `!disposed` 时触发；自愈成功记 `armed`（`trigger: 'pre-step'`），失败且当前 agent 确为守卫承诺保护的非排除命中会话（`compactionGuardOf(agent) !== null`）时记 `failed`（key `compaction_guard#failed#<sessionId>#<reason>`，按会话 × 原因去重，每个会话 × 每种原因只写一行（每个挂载每种原因告警一次）），下一步自动重试。
+    - `wrapCompaction` 每次调用自增 `detail.attempts`、刷新 `detail.lastAt`、清空 `detail.failed`；非函数方法记 `{ name, message: 'not-a-function' }`，`Object.defineProperty` 抛错（如冻结实例）记 `{ name, message: String(error?.message ?? error) }`，`methods` 为空仍返回 `null`（不在冻结实例上写 Symbol 属性）。重复包装先还原旧记录时同步从 `liveWraps` 移除旧记录，避免残留。
+    - `relay_status.compaction` 与 `/state` 的 `compaction` 在 `{ block, engine, methods }` 之外新增 `detail: { inject, attempts, lastAt, lastError, level, failed, healed, lostAt, lostReason }`（数组与对象拷贝返回，外部改不动内部状态）。
+  - `src/protocol.js` 规则第 5 条：守卫开启但未就位时的措辞由「插件设置已开启拦截，但当前宿主未接入压缩引擎，模型不得自行触发任何压缩」改为「插件设置已开启拦截，拦截器正在自动重接，模型不得自行触发任何压缩」（守卫已就位仍写「DSH 的自动压缩已被插件拦截」）。
+  - 面板 `client.js`：概览在 `state.compaction` 存在时显示禁止压缩守卫状态（`engine: true` 或 `engine: false — <lastError ?? lostReason ?? inject>`），台账新增「拦截守卫 / Compaction guard」类型、筛选与 `lost` / `failed` / `armed` 中英详情。
+
+### 新增
+
+- 台账新增 `compaction_guard` 事件类型（`src/stats.js` `EVENT_KINDS`）：记录守卫生命周期行——`meta.state` 为 `lost`（`meta.reason`：`inject-cleanup` / `service-unset` / `dispose` / `inject-reload` / `service-replaced`）、`armed`（`meta.trigger`：`inject` / `internal/service` / `pre-step` / `request-error`）或 `failed`（`meta.reason` / `meta.error` 为未就位原因），并带 `inject` / `attempts` / `level` 等标量诊断 `meta`；`armed` / `lost` 键含时间与单调序号不会被去重，`failed` 按 `compaction_guard#failed#<sessionId|global>#<reason>` 去重；带 agent 且命中守卫时附 `sessionId` / `cwd` / `workspaceId` / 路由，否则不伪造会话归属。`totals` 新增 `compactionGuardLost`（`state === 'lost'`，仅全局，`lost` 为引擎级行不挂会话）计数，会话行与 `totals` 新增 `compactionGuardFailed`（`state === 'failed'`）计数（旧 `sessions.json` 缺字段从 0 起算）。台账写入全程 try/catch 只告警一次、绝不抛出。
+
+### 测试
+
+- 新增 `test/compaction-cordis.test.mjs`：在纯 Node 中运行**真实 Cordis 4.2.0**（`@deepseek-ai/cordis` 及其唯一运行时依赖 `@deepseek-ai/cosmokit` 1.10.0 原始 `lib/index.js` / `package.json` / `LICENSE` 内嵌于 `test/vendor/node_modules/`；两者均为 MIT，仅测试使用、不进入 `package.json` `files` 发布包，`THIRD_PARTY_NOTICES.md` 附声明，`.gitignore` 对 `test/vendor/node_modules/` 显式放行）。八个用例覆盖（其中两个用例采用**生产监听顺序**：先装引擎并注册其 `pre-step` / `request-error` 钩子再挂插件，销毁注入子 fiber 后在 390,000 压力下一步原 `compactIfNeeded` 0 次执行且记 `compaction_blocked` 与 `armed{pre-step}`，以及 `CONTEXT_WINDOW_EXCEEDED` 的 `request-error` 溢出压缩被拦、自愈记 `armed{trigger: 'request-error'}` 且下游 `next()` 恰好一次）：引擎先于插件、插件先于引擎（`internal/service` 就位）、引擎卸载换新实例（`lost` → `armed`、旧实例还原、新实例被包）、仅销毁 `compaction` `inject` 子 fiber 后下一次 `agent/pre-step` 自愈、冻结实例三方法进 `detail.failed` 且两次失败步间只记一条 `failed`、引擎自带 `preStepHook` 在 390,000（阈值 380,928）触发时原方法体一次未跑且记 `compaction_blocked`、低于阈值（120,000）原方法正常放行。既有 `compaction` / `stats` / `api` / `client` / `guard` / `host-wiring` 测试同步更新并补齐 `detail`、`compaction_guard` 计数与概览展示断言。
+
 ## [0.7.5] - 2026-12-23
 
 ### 新增

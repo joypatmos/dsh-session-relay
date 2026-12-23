@@ -43,7 +43,7 @@ import { join } from 'node:path'
 import { ensureDataDir, writeFileAtomic } from './config.js'
 import { resolveReviewer } from './reviewers.js'
 
-export const EVENT_KINDS = Object.freeze(['relay_due', 'bootstrap_grant', 'workspace_grant', 'bootstrap_seen', 'failover', 'failover_scheduled', 'failover_resume', 'reviewer_pick', 'handoff_seen', 'decision_nudge', 'route_switch', 'compaction_blocked'])
+export const EVENT_KINDS = Object.freeze(['relay_due', 'bootstrap_grant', 'workspace_grant', 'bootstrap_seen', 'failover', 'failover_scheduled', 'failover_resume', 'reviewer_pick', 'handoff_seen', 'decision_nudge', 'route_switch', 'compaction_blocked', 'compaction_guard'])
 export const LEDGER_VERSION = 1
 export const ROTATE_BYTES = 8 * 1024 * 1024
 export const ROTATE_KEEP = 2
@@ -347,6 +347,7 @@ function newSession(id) {
     routeSwitches: 0,
     /** Automatic compactions the no-compaction guard turned away for this session (one ledger row per trigger). */
     compactionBlocked: 0,
+    compactionGuardFailed: 0,
     bootstrap: null,
     days: {},
   }
@@ -375,6 +376,7 @@ function serializeSession(session) {
   out.failovers = session.failovers
   out.routeSwitches = session.routeSwitches
   out.compactionBlocked = session.compactionBlocked
+  out.compactionGuardFailed = session.compactionGuardFailed ?? 0
   out.days = { ...session.days }
   return out
 }
@@ -602,6 +604,7 @@ export class StatsStore {
     else if (event.kind === 'failover') session.failovers += 1
     else if (event.kind === 'route_switch' && typeof event.meta?.refused !== 'string') session.routeSwitches += 1
     else if (event.kind === 'compaction_blocked') session.compactionBlocked = (session.compactionBlocked ?? 0) + 1
+    else if (event.kind === 'compaction_guard' && event.meta?.state === 'failed') session.compactionGuardFailed = (session.compactionGuardFailed ?? 0) + 1
     else if (event.kind === 'bootstrap_grant') session.bootstrap = 'granted'
     else if (event.kind === 'bootstrap_seen' && session.bootstrap === null) session.bootstrap = 'seen'
     if (!quiet) this.scheduleFlush()
@@ -880,6 +883,8 @@ export class StatsStore {
       failovers: events.filter(event => event.kind === 'failover').length,
       routeSwitches: events.filter(event => event.kind === 'route_switch' && typeof event.meta?.refused !== 'string').length,
       compactionBlocked: events.filter(event => event.kind === 'compaction_blocked').length,
+      compactionGuardLost: events.filter(event => event.kind === 'compaction_guard' && event.meta?.state === 'lost').length,
+      compactionGuardFailed: events.filter(event => event.kind === 'compaction_guard' && event.meta?.state === 'failed').length,
       reviewerPicks: events.filter(event => event.kind === 'reviewer_pick').length,
       avgActiveMs: monitored > 0 ? Math.round(totalActiveMs / monitored) : 0,
       totalActiveMs,
@@ -903,6 +908,7 @@ export class StatsStore {
         failovers: session.failovers,
         routeSwitches: session.routeSwitches,
         compactionBlocked: session.compactionBlocked ?? 0,
+        compactionGuardFailed: session.compactionGuardFailed ?? 0,
         bootstrap: session.bootstrap !== null,
         bootstrapKind: session.bootstrap,
       }))

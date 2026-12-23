@@ -110,7 +110,7 @@ project:
 
 命中工作区规则的会话默认开启两段式决策交互约束（可在「设置 → 高级」分别调整 `decision.enabled` 与 `decision.enforce`，默认全开）：
 
-1. **每回合首步注入规则（`agent/pre-step`）**：在每个回合首次见到该会话时（含插件在回合中途挂载时首次见到 `step > 1`），向本步追加一条 `[DSH-RELAY-DECISION]` 规则消息，要求凡需要用户拍板的事项必须调用 `ask_user_question` 给出 2–4 个选项，不得只在正文列出选项后结束回合；若确已完成或用户已明确停止，则显式回复「已完成，无需决策」。`compaction.block` 开启时规则还带第 5 条「禁止上下文压缩」：本工作区的会话不允许压缩，只允许到接力线后写 handoff，不得用摘要 / 子代理代记 / 删减历史等方式变相压缩（守卫关闭时该条不出现，规则不宣称未在执行的拦截）。
+1. **每回合首步注入规则（`agent/pre-step`）**：在每个回合首次见到该会话时（含插件在回合中途挂载时首次见到 `step > 1`），向本步追加一条 `[DSH-RELAY-DECISION]` 规则消息，要求凡需要用户拍板的事项必须调用 `ask_user_question` 给出 2–4 个选项，不得只在正文列出选项后结束回合；若确已完成或用户已明确停止，则显式回复「已完成，无需决策」。`compaction.block` 开启时规则还带第 5 条「禁止上下文压缩」：本工作区的会话不允许压缩，只允许到接力线后写 handoff，不得用摘要 / 子代理代记 / 删减历史等方式变相压缩（守卫关闭时该条不出现；开启但当前尚未包住引擎时写「拦截器正在自动重接」，既不宣称「已被插件拦截」也不归咎于宿主未接入引擎）。
 2. **回合末终态催办（`agent/turn-stopping`）**：当 `decision.enforce` 开启、本回合即将结束时，从 `session.seq - 1` 向前扫描至 `turn/start` 或 `0`（安全上限 20,000 条事件），找到本回合最新一条 `assistant/message` 并读取其正文。只有规范化后的正文**恰好**是「已完成，无需决策」才免催；其他文本、含工具调用的消息、没有 assistant 消息的 turn 都通过 `agent.steer` 至多尝试催办一次，成功时在事件台账记一条 `decision_nudge`（key `decision_nudge#<sessionId>#<turn>`）。
 
 关键约束与边界：
@@ -173,8 +173,24 @@ glm-5.4 的消息预算 446,464（512k − 65,536 输出预留）——若供应
   `cordis.original` 解开 cordis traceable 代理，包装落在实例上）并包住上述两个入口与所有真实压缩的汇点 `compactRegion`
   （兜住后端不经入口直接压缩的路径，记为 `region`；阈值判断在入口完成，三条已知路径不会落到汇点）；引擎先于 / 晚于插件加载都能接上，引擎重载时先还原旧包装再包新的，
   重新挂载也不会叠第二层；冻结的引擎拒包时告警一次并如实报 `engine: false`。`relay_status.compaction` 与 `/state` 的
-  `compaction` 报出 `{ block, engine, methods }`：开关、是否接到了引擎、当前包住了哪些入口（后端没有 `compactPressure`
-  时只包公开入口与汇点，并告警一次）。
+  `compaction` 报出 `{ block, engine, methods, detail }`：开关、是否接到了引擎、当前包住了哪些入口（后端没有 `compactPressure`
+  时只包公开入口与汇点，并告警一次）与自愈诊断 `detail`。
+- **守卫自愈（self-heal）**：`ctx.inject` 子 fiber 回调一旦抛错，cordis 会把该子 fiber 永久标为 `FAILED` 而插件主 fiber 照常运行——
+  因此守卫自带不依赖该子 fiber 的重接路径：注入回调本身永不向外抛错（异常只记 `detail.inject: 'threw'`、`lastError` 并告警）；
+  订阅 `internal/service`（`compaction` 服务重载 / 出现即重包并记 `armed`、`trigger: 'internal/service'`，服务注销值 `undefined` 时标丢失原因
+  `service-unset`）；并以 **prepend（`ctx.on(..., true)`）注册在最前面的只做自愈的监听器** 覆盖 `agent/pre-step` 与 `agent/request-error`——因为
+  后端的 compaction-basic 先于本插件挂载，它自己的 `pre-step` 与上下文溢出恢复 `request-error` 监听器本来排在前面，只有把 `healCompactionGuard`
+  **排在宿主监听器之前**（全程透明：不改 `payload` 或返回值，只调一次 `next()`，异常内部吞掉），才能在丢失后的第一步、在后端调用 `compactIfNeeded`
+  之前把引擎重新包好；主监听器开头也保留一次内联 `healCompactionGuard`（已就位时是空操作）。`internal/service` 仍负责引擎重载时的重包。
+  自愈通过 `ctx.get('compaction', false)` 即时包裹当前引擎实例（`ensureCompactionWrap` 不注册 cordis effect，统一在卸载时还原并记 `dispose`），
+  已就位时还会比对当前服务实例是否仍是包装所在实例（实例被直接替换而没发注销事件时记 `lost`、`reason: 'service-replaced'` 后重包）。
+  丢失与重新就位都写 `compaction_guard` 台账行（`state` 为 `lost` / `armed` / `failed`）；受保护的命中会话自愈失败时按会话 × 原因只写一条
+  `failed` 并告警一次，下一步继续重试，重新接上时 `detail.healed` 递增。面板概览显示 `engine: true` 或 `engine: false — <lastError / lostReason / inject>`，
+  台账可筛选「拦截守卫」。
+  `detail` 字段：`inject`（`pending` / `called` / `threw` / `unavailable`）、`attempts`（尝试包装次数）、`lastAt`（最近尝试时间戳）、
+  `lastError`（最近一次失败原因，`engine-unavailable` 或方法失败汇总）、`level`（`instance` 表示实例级包装，丢失时清空为 `null`）、`failed`（各未包住方法的
+  `{ name, message }`）、`healed`（丢失后成功恢复次数）、`lostAt` 与 `lostReason`（最近一次丢失时间与原因）。统计口径新增
+  `totals` 的 `compactionGuardLost`（引擎级丢失总数，仅全局计数）与会话行、`totals` 的 `compactionGuardFailed`。
 - 每个会话 × 触发方式只记一条 `compaction_blocked`（带首次拦截时的压力、后端阈值与当前路由），压力线上停留
   一百步也只写一行；台账读写失败只告警一次，绝不向 DSH 抛出（模型切换路径会把异常升级成 `MODEL_SWITCH_COMPACTION_FAILED`）。
   面板台账可筛选「拦截压缩」。
@@ -462,7 +478,7 @@ Lead 链来自「设置 → Lead 指挥链」（默认即下表三组，顺序�
 
 | 工具 | 参数 | 用途 |
 | --- | --- | --- |
-| `relay_status` | 无 | 读取本会话的接力状态：压力与三阈值、`state`（`NORMAL` / `SOFT` / `RELAY_DUE` / `UNKNOWN`）、是否已注入、是否 bootstrap 会话、权限预设、当前路由是否在白名单内、工作区命中详情、复核方目录、统计摘要、持久化模式与回填状态；禁止压缩开启时另报 `compaction: { block, engine, methods }`、生效接力线 `relayLineTokens`（硬线按模型消息预算封顶后的值）、判定用量 `projectedTokens`（后端同式的 `measure`，下次请求的预计量）与 `budget`（硬线 / 紧急线超出预算的发现，`null` 为无） |
+| `relay_status` | 无 | 读取本会话的接力状态：压力与三阈值、`state`（`NORMAL` / `SOFT` / `RELAY_DUE` / `UNKNOWN`）、是否已注入、是否 bootstrap 会话、权限预设、当前路由是否在白名单内、工作区命中详情、复核方目录、统计摘要、持久化模式与回填状态；禁止压缩开启时另报 `compaction: { block, engine, methods, detail }`（`detail` 含自愈诊断 `inject` / `attempts` / `lastError` / `failed` / `healed` / `lostAt` / `lostReason` 等）、生效接力线 `relayLineTokens`（硬线按模型消息预算封顶后的值）、判定用量 `projectedTokens`（后端同式的 `measure`，下次请求的预计量）与 `budget`（硬线 / 紧急线超出预算的发现，`null` 为无） |
 | `relay_route` | `{provider, model, reasoningEffort?}` | 为下一步选择主模型路由。只接受配置的 Lead 链（默认上表 A / B / C；`lock` 只放行第一条启用候选）；`reasoningEffort` 省略或等于该路由的档位；provider 需已注册；每次实际切换与每次被拒绝的调用都记一条 `route_switch`（无 owning agent 的调用、重申当前路由、插件禁用 / 未命中工作区 / 被排除的子代理不记） |
 | `relay_stats` | `{action: summary\|sessions\|ledger, range?, limit?}` | 聚合统计（默认 `summary` + `all`）、会话列表或最近事件，`limit` 1–500 |
 | `relay_reviewers` | `{action: list\|pick}` | 列出候选及 `catalogAvailable`；`pick` 按策略选定一个，成功时记 `reviewer_pick` 并返回创建只读复核子代理的提示 |
@@ -711,6 +727,7 @@ curl -s -X POST -H 'content-type: application/json' -H "Origin: <gui-url>" \
 | `handoff_seen` | **仅实时**：bootstrap 审批门禁拒绝自动提权（`meta.gate=deny`、`meta.code`、`meta.reasons` 计数）。不参与交接 KPI |
 | `decision_nudge` | **仅实时**：`agent/turn-stopping` 回合末催办成功一次（key `decision_nudge#<sessionId>#<turn>`，`meta.turn` 为回合号） |
 | `compaction_blocked` | **仅实时**、按键去重：禁止压缩守卫拦下一次 DSH 真正要做的自动压缩（key `compaction_blocked#<sessionId>#<trigger>`，每个会话 × 触发一条；`meta.trigger` 为 `pressure` / `context-overflow` / `model-switch` / `region`，`meta.method` 为被拦的入口（`compactIfNeeded` / `compactPressure` / `compactRegion`），`meta.threshold` 为被拦时对照的后端阈值（溢出与容量未知时缺省），`meta.measured` 为判定所用的 `measure` 值（未实测时缺省），`meta.unverified: true` 标记 fail-closed 的未实测拦截（汇点行恒有）；带首次拦截时的 `pressureTokens` 与当前路由）。压力未到后端阈值的询问原样放行、不记。计入会话行与 `totals` 的 `compactionBlocked` |
+| `compaction_guard` | **仅实时**：禁止压缩守卫自身的生命周期事件。`meta.state` 为 `lost`（包装丢失，`meta.reason`：`inject-cleanup` 子 fiber 清理 / `service-unset` 服务注销 / `dispose` 卸载 / `inject-reload` 注入回调重包失败 / `service-replaced` 实例被替换）、`armed`（重新就位，`meta.trigger`：`inject` 注入回调包装 / `internal/service` 服务通知 / `pre-step` 步间自愈 / `request-error` 溢出恢复自愈）或 `failed`（自愈未就位，`meta.reason` 与 `meta.error` 为原因）。带 `meta.inject` / `meta.attempts` / `meta.level` 等标量诊断；`lost` / `armed` 不去重（键含时间与单调序号），`failed` 按 `compaction_guard#failed#<sessionId 或 global>#<reason>` 去重（每会话每原因至多一条）。守卫命中非子代理会话上下文时附 `sessionId` / `cwd` / `workspaceId` / 路由，否则不附会话字段。`lost`（引擎级，不带会话归属）只计入 `totals.compactionGuardLost`；`failed`（带会话归属）计入会话行与 `totals` 的 `compactionGuardFailed` |
 | `relay_due`（预算封顶时） | 触发线为 `min(硬线, 模型消息预算 − 余量)` 时多带 `budgetTokens` / `relayLineTokens` 与 `meta.budgetCapped: true`（见[禁止压缩](#禁止压缩no-compaction-guard)） |
 
 ### 口径
@@ -725,6 +742,9 @@ curl -s -X POST -H 'content-type: application/json' -H "Origin: <gui-url>" \
   分开计；`totals.routeSwitches` 与会话行的 `routeSwitches` 同口径，被拒绝的调用不计。
 - **拦截压缩 `compactionBlocked`**：`compaction_blocked` 行数（每会话 × 触发至多一条），`totals` 与会话行同口径；
   旧版 `sessions.json` 没有该字段时从 0 起算，`totals` 始终按台账行统计。
+- **拦截器丢失 / 未就位**：`totals.compactionGuardLost` 为 `compaction_guard` 中 `meta.state` 为 `lost` 的总条数（仅 `totals` 全局口径，
+  含引擎注销与插件卸载，不设会话行字段）；`compactionGuardFailed` 为 `meta.state` 为 `failed` 的条数（按会话 × 原因去重），会话行与 `totals` 均有，
+  旧 `sessions.json` 缺字段从 0 起算。
 - **累计交接**：**只来自 HANDOFF 文件扫描**，按审批时间归入统计范围（没有审批记录则按文件修改时间）。
   `bootstrap_*` 事件不参与计数，避免重复。
 - **按复核方**：`picks` 来自 `reviewer_pick` 事件；`handoffs` 来自交接文件审批记录里的 `reviewer` 字段。

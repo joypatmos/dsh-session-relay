@@ -297,6 +297,7 @@ export function makeCtx(options = {}) {
     onListModels = null,
   } = options
   const listeners = new Map()
+  const listenerDisposers = []
   const tools = new Map()
   const effects = []
   const injected = []
@@ -317,9 +318,21 @@ export function makeCtx(options = {}) {
         calls.errors.push(String(message))
       },
     },
-    on(event, handler) {
-      listeners.set(event, handler)
-      return () => {}
+    on(event, handler, options) {
+      const list = listeners.get(event) ?? []
+      // Accept (and honor, like cordis 4.2.0) `prepend` shorthand or `{ prepend: true }`.
+      if (options === true || options?.prepend === true) list.unshift(handler)
+      else list.push(handler)
+      listeners.set(event, list)
+      // Like cordis `ctx.on` (a fiber effect): runEffects()/disposal unregisters the
+      // listener. Kept in their own list so `made.effects` still reflects only the
+      // plugin's own `ctx.effect` calls.
+      const off = () => {
+        const index = list.indexOf(handler)
+        if (index !== -1) list.splice(index, 1)
+      }
+      listenerDisposers.push(off)
+      return off
     },
     effect(fn, label) {
       const dispose = fn()
@@ -386,6 +399,8 @@ export function makeCtx(options = {}) {
       if (name === 'configEditor') return editor
       // The live agent registry, when a test mounts with already-live agents.
       if (name === 'agents') return agents
+      // `ctx.get('compaction', false)` (no strict flag semantics needed in the fake).
+      if (name === 'compaction') return ctx.services.compaction
       return undefined
     },
     fiber: entry === undefined ? undefined : { entry },
@@ -421,8 +436,9 @@ export function makeCtx(options = {}) {
     flushInjects() {
       for (const record of injects) if (record.scope === null) runInject(record)
     },
-    /** Run every disposer registered through `ctx.effect`, newest first. */
+    /** Run every disposer registered through `ctx.effect` and `ctx.on`, newest first. */
     async runEffects() {
+      for (const dispose of listenerDisposers.splice(0).reverse()) dispose()
       for (const effect of [...effects].reverse()) await effect.dispose?.()
     },
   }
@@ -642,30 +658,42 @@ export function scheduleMessage(prompt, { batch = false } = {}) {
 
 export const enter = messages => ({ kind: 'enter', messages })
 
-/** Run the plugin's `agent/pre-step` listener the way the loop does. */
-export async function preStep(made, { agent, messages = [], turn = 1, step = 1, next } = {}) {
-  const handler = made.listeners.get('agent/pre-step')
-  assert.ok(handler, 'the plugin registered agent/pre-step')
-  return handler({ agent, messages, turn, step }, next ?? (async () => enter(messages)))
+/**
+ * Run all listeners registered for `event` as a cordis-style waterfall in
+ * their stored order (prepend-aware `on()` puts prepended hooks first). Inner
+ * listeners receive `next` as `() => dispatch()`; when none is left, the
+ * terminal `next` runs (or `undefined` is returned).
+ */
+export function dispatchListeners(made, event, payload, next) {
+  const handlers = (made.listeners.get(event) ?? []).slice()
+  assert.ok(handlers.length > 0, `the plugin registered ${event}`)
+  let index = 0
+  const dispatch = () => {
+    const handler = handlers[index++]
+    if (!handler) return next ? next() : undefined
+    return handler(payload, dispatch)
+  }
+  return dispatch()
+}
+
+/** Run the plugin's `agent/pre-step` waterfall the way the loop does. */
+export async function preStep(made, { agent, messages = [], turn = 1, step = 1, next, ...rest } = {}) {
+  return dispatchListeners(made, 'agent/pre-step', { agent, messages, turn, step, ...rest }, next ?? (async () => enter(messages)))
 }
 
 /** Run the plugin's `agent/turn-stopping` listener the way the loop does. */
 export async function turnStopping(made, { agent, turn = 1, signal } = {}) {
-  const handler = made.listeners.get('agent/turn-stopping')
-  assert.ok(handler, 'the plugin registered agent/turn-stopping')
-  return handler({ agent, turn, signal })
+  return dispatchListeners(made, 'agent/turn-stopping', { agent, turn, signal })
 }
 
 /**
- * Run the plugin's `agent/request-error` listener the way the loop does.
+ * Run the plugin's `agent/request-error` waterfall the way the loop does.
  * The defaults are those of a failure on route A; an explicit `undefined` in
  * `payload` is passed through untouched.
  */
 export async function requestError(made, { next, ...payload } = {}) {
-  const handler = made.listeners.get('agent/request-error')
-  assert.ok(handler, 'the plugin registered agent/request-error')
   const body = { turn: 1, step: 1, provider: 'ollama', failure: { code: 'QUOTA', message: 'quota exhausted' }, ...payload }
-  return handler(body, next ?? (async () => undefined))
+  return dispatchListeners(made, 'agent/request-error', body, next ?? (async () => undefined))
 }
 
 /** The `user/message` session-log event DSH writes for an admitted message. */

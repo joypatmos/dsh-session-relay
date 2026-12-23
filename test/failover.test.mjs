@@ -373,7 +373,7 @@ test('the wait has bounds: no stated reset, a reset beyond the horizon, or the s
     three.model.current = () => GLM_SELECT('智谱-glm-b')
     assert.equal(await off.fail(three, { provider: '智谱-glm-b', failure: glmLimit(30 * MIN) }), DELEGATED, JSON.stringify(config))
     assert.deepEqual(scheduledEvents(off.plugin), [])
-    assert.equal(off.plugin.stats.recent({ limit: 10 }).length, 0, 'not even a switch is recorded')
+    assert.equal(off.plugin.stats.recent({ limit: 10 }).filter(event => event.kind !== 'compaction_guard').length, 0, 'not even a switch is recorded')
   }
 })
 
@@ -1170,6 +1170,7 @@ test('0.7.5 online (session c1ed473b): live grant → compaction → remount →
   assert.deepEqual(own.session.surface.nodes, [])
   assert.ok((await own.session.readEvents(0, 13)).some(event => event.type === 'user/message'), 'and a read of the log head sees it, surface or not')
   // The plugin is reloaded (or DSH restarted): the fresh mount remembers no grant.
+  await made.runEffects()
   const remounted = mountPlugin(made.ctx, demoConfig(root), { home, now: () => T0 })
   // 09:13:47 — 智谱-glm-a answers 429 (and again at 11:50:03, same shape).
   assert.equal(await requestError(made, { agent: own, provider: 'ollama', failure: { code: 'RATE_LIMIT', message: '429 已达到 5 小时的使用上限' } }), undefined, 'the listener owns the recovery')
@@ -1673,7 +1674,7 @@ test('a reopened session whose inbox still parks a failover notice is woken; not
   const inbox = fakeInbox({ nextTurn: [typed, notice] })
   // The switch recorded B as the pending selection before the notice was parked.
   const own = agent({ inbox, selected: [ROUTE_B] })
-  const created = made.listeners.get('agent/created')
+  const created = made.listeners.get('agent/created')?.[0]
   assert.ok(created, 'the plugin registered agent/created')
   await created({ agent: own, source: 'resume' })
   assert.deepEqual(inbox.removals, [notice.id], "only the plugin's own notice is removed")
@@ -1718,18 +1719,18 @@ test('the sweep honours enabled, autoFailover, the workspace and subagent exclus
     const notice = buildFailoverMessage({ from: 'ollama', to: ROUTE_B, code: QUOTA.code })
     const inbox = fakeInbox({ nextTurn: [notice] })
     const own = off.agent({ inbox })
-    await off.made.listeners.get('agent/created')({ agent: own, source: 'resume' })
+    await off.made.listeners.get('agent/created')[0]({ agent: own, source: 'resume' })
     assert.deepEqual(own.followups, [], JSON.stringify(config))
     assert.deepEqual(inbox.nextTurn, [notice], 'the notice is not even removed')
     assert.deepEqual(resumeEvents(off.plugin), [])
   }
   const elsewhere = setup()
   const outsider = elsewhere.agent({ cwd: tempHome('elsewhere'), inbox: fakeInbox({ nextTurn: [buildFailoverMessage({ from: 'ollama', to: ROUTE_B, code: QUOTA.code })] }) })
-  await elsewhere.made.listeners.get('agent/created')({ agent: outsider, source: 'resume' })
+  await elsewhere.made.listeners.get('agent/created')[0]({ agent: outsider, source: 'resume' })
   assert.deepEqual(outsider.followups, [])
   const excluded = setup()
   const child = excluded.agent({ header: { parentSession: 'session-fixture-parent' }, inbox: fakeInbox({ nextTurn: [buildFailoverMessage({ from: 'ollama', to: ROUTE_B, code: QUOTA.code })] }) })
-  await excluded.made.listeners.get('agent/created')({ agent: child, source: 'resume' })
+  await excluded.made.listeners.get('agent/created')[0]({ agent: child, source: 'resume' })
   assert.deepEqual(child.followups, [])
 })
 
@@ -1741,13 +1742,13 @@ test('a sweep whose re-queue fails is logged, puts the notice back and leaves no
   own.followup = () => {
     throw new Error('session is closing')
   }
-  await made.listeners.get('agent/created')({ agent: own, source: 'resume' })
+  await made.listeners.get('agent/created')[0]({ agent: own, source: 'resume' })
   assert.deepEqual(resumeEvents(plugin), [])
   assert.deepEqual(inbox.nextTurn, [notice], 'the notice is restored: the session keeps its continuation')
   assert.ok(made.calls.warnings.some(line => line.includes('pending failover resume failed')), made.calls.warnings.join(' | '))
   // A listener that throws must never fail agent creation: a missing payload is ignored.
-  await made.listeners.get('agent/created')(undefined)
-  await made.listeners.get('agent/created')({})
+  await made.listeners.get('agent/created')[0](undefined)
+  await made.listeners.get('agent/created')[0]({})
 })
 
 test('a mount sweeps the agents that were already live before it', () => {
@@ -1790,7 +1791,7 @@ test('the sweep records the route the session will run on, not the mangled provi
   const notice = legacyNotice()
   const pending = { provider: '智谱-glm-b', model: 'glm-5.4', reasoningEffort: 'high' }
   const own = agent({ inbox: fakeInbox({ nextTurn: [notice] }), selected: [pending] })
-  await made.listeners.get('agent/created')({ agent: own, source: 'resume' })
+  await made.listeners.get('agent/created')[0]({ agent: own, source: 'resume' })
   assert.deepEqual(own.followups, [notice], 'the 0.7.0 notice is recognised and re-queued all the same')
   const [resume] = resumeEvents(plugin)
   assert.equal(resume.key, `failover_resume#${notice.id}`)
@@ -1801,7 +1802,7 @@ test('the sweep records the route the session will run on, not the mangled provi
   const fresh = buildFailoverMessage({ from: 'ollama', to: ROUTE_B, code: QUOTA.code })
   const blind = agent({ inbox: fakeInbox({ nextTurn: [fresh] }) })
   blind.model.current = () => null
-  await made.listeners.get('agent/created')({ agent: blind, source: 'resume' })
+  await made.listeners.get('agent/created')[0]({ agent: blind, source: 'resume' })
   const fallback = resumeEvents(plugin)[0]
   assert.equal(fallback.key, `failover_resume#${fresh.id}`)
   assert.deepEqual([fallback.provider, fallback.model], ['ollama-b', 'deepseek-v4.1-flash:1017'])

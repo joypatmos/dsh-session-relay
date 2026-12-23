@@ -312,7 +312,22 @@ export function mount(ctx, config, options = {}) {
   /** Per-session last turn that received a turn-stopping decision nudge (bounded to 5000). */
   const decisionNudgeTurns = new Map()
   /** The live compaction wrap, for `/state` and `relay_status`: whether an engine was found and which methods are wrapped. */
-  const compactionWrap = { engine: false, methods: [] }
+  const compactionWrap = {
+    engine: false,
+    methods: [],
+    record: null,
+    detail: {
+      inject: typeof ctx.inject === 'function' ? 'pending' : 'unavailable',
+      attempts: 0,
+      lastAt: null,
+      lastError: null,
+      level: null,
+      failed: [],
+      healed: 0,
+      lostAt: null,
+      lostReason: null,
+    },
+  }
   /** The newest finding that the configured lines exceed a routed model's message budget (no-compaction mode), for the GUI and the tools. */
   let budgetFinding = null
   let current = defaultConfig()
@@ -638,9 +653,14 @@ export function mount(ctx, config, options = {}) {
     }
   }
 
-  /** The no-compaction guard as the GUI and the tools see it: the switch, and what is actually wrapped right now. */
+  /** The no-compaction guard as the GUI and the tools see it: the switch, what is wrapped right now, and why not when idle. */
   function compactionView() {
-    return { block: get().compaction.block === true, engine: compactionWrap.engine, methods: [...compactionWrap.methods] }
+    return {
+      block: get().compaction.block === true,
+      engine: compactionWrap.engine,
+      methods: [...compactionWrap.methods],
+      detail: { ...compactionWrap.detail, failed: [...compactionWrap.detail.failed] },
+    }
   }
 
   /** When the next automatic backfill starts; null when none is scheduled. */
@@ -923,8 +943,13 @@ export function mount(ctx, config, options = {}) {
   const BUDGET_RESERVE_TOKENS = BASIC_DEFAULT_HEADROOM_TOKENS
   /** Warn-once flags for the ledger write and the wrap. */
   let compactionLedgerWarned = false
+  let compactionGuardLedgerWarned = false
   let compactionWrapWarned = false
   let compactionBackendWarned = false
+  /** Reasons a self-heal failure already warned about on this mount (warn once per reason). */
+  const compactionGuardWarnedReasons = new Set()
+  /** Monotonic counter keeping `compaction_guard` transition keys distinct even within one millisecond. */
+  let compactionGuardSeq = 0
   /**
    * Agents whose `compactIfNeeded` the guard already decided "not yet" for
    * and let through: the backend then calls `this.compactPressure` itself,
@@ -1204,17 +1229,26 @@ export function mount(ctx, config, options = {}) {
    * threshold-crossing step, or the backend's retry loop would throw).
    */
   function wrapCompaction(engine) {
+    compactionWrap.detail.failed = []
+    compactionWrap.detail.attempts += 1
+    compactionWrap.detail.lastAt = now()
     if (engine === null || typeof engine !== 'object') return null
     // Cordis hands out a traceable proxy; the wrap must land on the instance
     // itself, where the backend's `this.<method>` lookups resolve.
     const target = unwrapTraceable(engine)
     const previous = target[COMPACTION_WRAP]
-    if (previous !== undefined && typeof previous.restore === 'function') previous.restore()
-    const record = { methods: [], restore: null }
+    if (previous !== undefined && typeof previous.restore === 'function') {
+      previous.restore()
+      liveWraps.delete(previous)
+    }
+    const record = { target, methods: [], restore: null }
     const restores = []
     const replace = (name, makeWrapper) => {
       const original = target[name]
-      if (typeof original !== 'function') return false
+      if (typeof original !== 'function') {
+        compactionWrap.detail.failed.push({ name, message: 'not-a-function' })
+        return false
+      }
       const own = Object.prototype.hasOwnProperty.call(target, name)
       const descriptor = own ? Object.getOwnPropertyDescriptor(target, name) : null
       try {
@@ -1225,6 +1259,7 @@ export function mount(ctx, config, options = {}) {
           configurable: true,
         })
       } catch (error) {
+        compactionWrap.detail.failed.push({ name, message: String(error?.message ?? error) })
         // A frozen engine keeps its methods: say so once instead of claiming a wrap.
         if (!compactionWrapWarned) {
           compactionWrapWarned = true
@@ -1331,7 +1366,9 @@ export function mount(ctx, config, options = {}) {
           undo()
         } catch { /* an engine that froze itself keeps the wrapper */ }
       }
-      if (target[COMPACTION_WRAP] === record) delete target[COMPACTION_WRAP]
+      try {
+        if (target[COMPACTION_WRAP] === record) delete target[COMPACTION_WRAP]
+      } catch { /* an engine that froze itself meanwhile keeps the symbol record */ }
     }
     target[COMPACTION_WRAP] = record
     if (!compactionBackendWarned && !record.methods.includes('compactPressure')) {
@@ -1341,27 +1378,234 @@ export function mount(ctx, config, options = {}) {
     return record
   }
 
-  // The engine may load before or after this plugin: the callback runs once
-  // it is there, and again (restored, then re-wrapped) when it is reloaded.
-  if (typeof ctx.inject === 'function') {
-    ctx.inject(['compaction'], (cCtx) => {
-      const record = wrapCompaction(cCtx.compaction)
-      compactionWrap.engine = record !== null
-      compactionWrap.methods = record?.methods ?? []
-      if (record === null) return
-      liveWraps.add(record)
-      cCtx.effect(() => () => {
-        record.restore()
-        liveWraps.delete(record)
-        if (compactionWrap.methods === record.methods) {
-          compactionWrap.engine = false
-          compactionWrap.methods = []
-        }
+  /**
+   * Write one lifecycle row of the guard itself: `armed` when a wrap is put
+   * in place after a loss or by a self-heal hook, `lost` when an armed wrap
+   * goes away, `failed` when a self-heal could not arm for a matched session.
+   * Never throws into a host hook.
+   */
+  function recordCompactionGuard({ state, reason, trigger, agent } = {}) {
+    try {
+      const detail = compactionWrap.detail
+      const guard = agent ? compactionGuardOf(agent) : null
+      const at = now()
+      compactionGuardSeq += 1
+      const key = state === 'failed'
+        ? `compaction_guard#failed#${guard?.sessionId ?? 'global'}#${reason ?? ''}`
+        : `compaction_guard#${guard?.sessionId ?? 'global'}#${state}#${trigger ?? reason ?? 'ok'}#${at}#${compactionGuardSeq}`
+      if (stats.has(key)) return
+      stats.append({
+        kind: 'compaction_guard',
+        key,
+        origin: 'live',
+        ...(guard !== null
+          ? { sessionId: guard.sessionId, cwd: guard.cwd, workspaceId: guard.workspace?.workspaceId, ...modelOf(agent) }
+          : {}),
+        meta: {
+          state,
+          ...(reason !== undefined && reason !== null ? { reason } : {}),
+          ...(trigger !== undefined && trigger !== null ? { trigger } : {}),
+          inject: detail.inject,
+          attempts: detail.attempts,
+          ...(detail.level !== null ? { level: detail.level } : {}),
+          ...(detail.lastError !== null ? { error: detail.lastError } : {}),
+        },
       })
-    })
+    } catch (error) {
+      if (!compactionGuardLedgerWarned) {
+        compactionGuardLedgerWarned = true
+        safeWarn(ctx, 'session-relay: compaction_guard ledger write failed', error)
+      }
+    }
   }
 
+  /** Record that an armed guard is gone and clear its flags (callers run restore() first, or in finally). */
+  function markLost(reason) {
+    if (!compactionWrap.engine) return
+    compactionWrap.detail.lostAt = now()
+    compactionWrap.detail.lostReason = reason
+    compactionWrap.detail.level = null
+    compactionWrap.engine = false
+    compactionWrap.methods = []
+    compactionWrap.record = null
+    recordCompactionGuard({ state: 'lost', reason })
+  }
+
+  /**
+   * Wrap the host compaction engine right now, without depending on the
+   * `ctx.inject` child fiber (cordis 4.2.0 never retries a child fiber whose
+   * callback threw once). Reads the instance through `ctx.get('compaction', false)`
+   * or wraps the `engine` passed in. Never throws; registers no cordis effect
+   * (dispose() restores every record in `liveWraps`).
+   */
+  function ensureCompactionWrap(engine) {
+    if (disposed) return false
+    if (compactionWrap.engine) return true
+    const detail = compactionWrap.detail
+    let target = engine
+    if (target === undefined) {
+      try {
+        target = typeof ctx.get === 'function' ? ctx.get('compaction', false) : undefined
+      } catch {
+        target = undefined
+      }
+    }
+    if (target === null || typeof target !== 'object') {
+      detail.lastError = 'engine-unavailable'
+      return false
+    }
+    let record
+    try {
+      record = wrapCompaction(target)
+    } catch (error) {
+      detail.lastError = String(error?.message ?? error)
+      safeWarn(ctx, 'session-relay: compaction wrap failed', error)
+      return false
+    }
+    if (record === null) {
+      detail.lastError = detail.failed.length ? detail.failed.map(f => `${f.name}: ${f.message}`).join('; ') : 'no-method-replaced'
+      return false
+    }
+    compactionWrap.engine = true
+    compactionWrap.methods = record.methods
+    compactionWrap.record = record
+    detail.level = 'instance'
+    detail.lastError = null
+    liveWraps.add(record)
+    // `engine` was false on entry (checked above): a previous loss is now healed.
+    if (detail.lostAt !== null) detail.healed++
+    return true
+  }
+
+  /**
+   * Self-heal on a model step: when the block is on for matched workspaces and
+   * the guard is not armed, try to wrap right now (before `next()` reaches the
+   * host's own pre-step compaction). A matched session the guard promised to
+   * protect gets one `failed` row per session × reason (warned once per reason
+   * per mount) while it stays unarmed.
+   */
+  function healCompactionGuard(agent, trigger = 'pre-step') {
+    try {
+      if (disposed || get().compaction?.block !== true) return
+      if (compactionWrap.engine) {
+        // Stale-target guard: `compaction` may have been swapped underneath us
+        // (e.g. `ctx.reflect.set`) without a service-unset event, leaving our
+        // wrapper on an instance nobody calls any more.
+        if (typeof ctx.get !== 'function') return
+        let liveEngine
+        try {
+          liveEngine = ctx.get('compaction', false)
+        } catch {
+          return
+        }
+        if (liveEngine === null || typeof liveEngine !== 'object') return
+        const liveTarget = unwrapTraceable(liveEngine)
+        const currentRecord = compactionWrap.record ?? [...liveWraps].find(record => record.methods === compactionWrap.methods) ?? null
+        if (currentRecord === null || currentRecord.target === liveTarget) return
+        markLost('service-replaced')
+      }
+      if (ensureCompactionWrap()) {
+        recordCompactionGuard({ state: 'armed', trigger, agent })
+        return
+      }
+      if (compactionGuardOf(agent) === null) return
+      const reason = compactionWrap.detail.lastError ?? 'unknown'
+      recordCompactionGuard({ state: 'failed', reason, agent })
+      if (!compactionGuardWarnedReasons.has(reason)) {
+        compactionGuardWarnedReasons.add(reason)
+        safeWarn(ctx, `session-relay: compaction guard could not arm (${reason}); retrying on next step`)
+      }
+    } catch (error) {
+      safeWarn(ctx, 'session-relay: compaction guard heal failed', error)
+    }
+  }
+
+  // The engine may load before or after this plugin: the callback runs once
+  // it is there, and again (restored, then re-wrapped) when it is reloaded. The
+  // callback never throws (a throw marks the cordis child fiber FAILED forever);
+  // `internal/service` and `agent/pre-step` below self-heal if it ever fails.
+  if (typeof ctx.inject === 'function') {
+    try {
+      ctx.inject(['compaction'], (cCtx) => {
+        if (disposed) return
+        compactionWrap.detail.inject = 'called'
+        try {
+          const wasArmed = compactionWrap.engine
+          const record = wrapCompaction(cCtx.compaction)
+          if (record === null) {
+            compactionWrap.detail.lastError = compactionWrap.detail.failed.length
+              ? compactionWrap.detail.failed.map(f => `${f.name}: ${f.message}`).join('; ')
+              : 'no-method-replaced'
+            if (wasArmed) markLost('inject-reload')
+            compactionWrap.engine = false
+            compactionWrap.methods = []
+            compactionWrap.record = null
+            compactionWrap.detail.level = null
+            return
+          }
+          compactionWrap.detail.level = 'instance'
+          compactionWrap.detail.lastError = null
+          compactionWrap.engine = true
+          compactionWrap.methods = record.methods
+          compactionWrap.record = record
+          liveWraps.add(record)
+          // Pair with `lost` rows (inject cleanup / dispose) only on a real
+          // transition from unarmed to armed, never when already wrapped.
+          if (!wasArmed) recordCompactionGuard({ state: 'armed', trigger: 'inject' })
+          cCtx.effect(() => () => {
+            try {
+              record.restore()
+            } finally {
+              liveWraps.delete(record)
+              if (compactionWrap.methods === record.methods) markLost('inject-cleanup')
+            }
+          })
+        } catch (error) {
+          if (compactionWrap.engine) markLost('inject-reload')
+          compactionWrap.detail.inject = 'threw'
+          compactionWrap.detail.lastError = String(error?.message ?? error)
+          safeWarn(ctx, 'session-relay: compaction wrap failed', error)
+        }
+      })
+    } catch (error) {
+      compactionWrap.detail.inject = 'threw'
+      compactionWrap.detail.lastError = String(error?.message ?? error)
+      safeWarn(ctx, 'session-relay: compaction wrap failed', error)
+    }
+  }
+  // Cordis ReflectService.notify emits (name, rawImplValue) when `compaction`
+  // changes; `value` undefined means the service was unregistered.
+  ctx.on('internal/service', (name, value) => {
+    try {
+      if (name !== 'compaction') return
+      if (value === undefined) {
+        markLost('service-unset')
+      } else {
+        const wasArmed = compactionWrap.engine
+        if (ensureCompactionWrap(value) && !wasArmed) recordCompactionGuard({ state: 'armed', trigger: 'internal/service' })
+      }
+    } catch (error) {
+      safeWarn(ctx, 'session-relay: compaction guard service hook failed', error)
+    }
+  })
+
   // --- agent hooks ---------------------------------------------------------
+
+  /**
+   * Heal-only hooks PREPENDED ahead of every other listener: compaction-basic
+   * loads before this plugin and registers its `agent/pre-step` and
+   * `agent/request-error` (context-overflow recovery) listeners first, so a
+   * plain listener would heal AFTER the host already ran `compactIfNeeded`.
+   * Both are fully transparent: heal in a try/catch, then `next()` once.
+   */
+  ctx.on('agent/pre-step', async (payload, next) => {
+    try {
+      healCompactionGuard(payload?.agent)
+    } catch (error) {
+      safeWarn(ctx, 'session-relay: pre-step compaction heal hook failed', error)
+    }
+    return next()
+  }, true)
 
   /**
    * Apply the configured lead strategy once per matched session. `inherit`
@@ -1463,6 +1707,7 @@ export function mount(ctx, config, options = {}) {
   }
 
   ctx.on('agent/pre-step', async (payload, next) => {
+    healCompactionGuard(payload?.agent)
     const decision = await next()
     try {
       const cfg = get()
@@ -1718,6 +1963,17 @@ export function mount(ctx, config, options = {}) {
       safeWarn(ctx, 'session-relay: turn-stopping guard failed', error)
     }
   })
+
+  // Prepended for the same reason on overflow recovery: compaction-basic's
+  // `agent/request-error` listener runs `compactIfNeeded('context-overflow')`.
+  ctx.on('agent/request-error', async (payload, next) => {
+    try {
+      healCompactionGuard(payload?.agent, 'request-error')
+    } catch (error) {
+      safeWarn(ctx, 'session-relay: request-error compaction heal hook failed', error)
+    }
+    return next()
+  }, true)
 
   ctx.on('agent/request-error', async (payload, next) => {
     try {
@@ -2792,8 +3048,10 @@ export function mount(ctx, config, options = {}) {
       } catch { /* best effort */ }
     }
     liveWraps.clear()
+    markLost('dispose')
     compactionWrap.engine = false
     compactionWrap.methods = []
+    compactionWrap.record = null
     try {
       stats.flush()
     } catch { /* best effort */ }
