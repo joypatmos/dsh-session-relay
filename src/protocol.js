@@ -435,7 +435,7 @@ export function buildRelayDueMessage({ pressure, thresholds, policyPath, reviewe
   const urgent = number(thresholds?.emergency)
   const budgetLine = budget === null || budget === undefined
     ? ''
-    : `（本模型的消息预算为 ${number(budget.budget)} tokens：窗口减去输出预留；硬线 ${hard} 超出预算，已按预算 ${number(budget.line)} 提前触发。`
+    : `（本模型的消息预算为 ${number(budget.budget)} tokens：窗口减去输出预留；硬线 ${hard} 超出预算，已按预算留出 ${number(budget.reserve)} tokens 余量后、以 ${number(budget.line)} 提前触发——余量是给本步输入与这条通知本身留的。`
       + '上下文压缩已被禁止、溢出恢复不可用，继续工作会在预算处得到溢出错误——本步只做交接。）\n'
   const head = emergency
     ? `${RELAY_DUE_MARKER}[紧急] 上下文已达 ${number(pressure)} tokens，已越过紧急线 ${urgent}（硬线 ${hard} / 软线 ${soft}）。立即停止一切新步骤，本步只做交接，按 ${policyPath} 执行接力：\n`
@@ -566,7 +566,7 @@ export function buildHandoffGateMessage({ handoff, sha, reasons }) {
  * be in front of the lead every turn, not only in the policy document and
  * the relay notice that arrives at the line).
  */
-export function buildDecisionRuleMessage({ turn, id, compaction = null } = {}) {
+export function buildDecisionRuleMessage({ turn, id, compaction = null, compactionEnforced = false } = {}) {
   const block = compaction?.block === true
   const text = `${DECISION_MARKER} 工作区决策约束（命中本工作区的所有会话强制生效）：\n`
     + '1) 凡需要用户拍板的事项（方案取舍、范围/预算/权限、发布/删除/覆盖等不可逆动作、是否继续），必须调用 ask_user_question 给出 2–4 个明确、互斥、可执行的选项，标明推荐项与后果；不得把选项写在正文里然后结束回合。\n'
@@ -575,7 +575,7 @@ export function buildDecisionRuleMessage({ turn, id, compaction = null } = {}) {
     + '4) 接力/续作一律自动开新会话：用 schedule_create(target=new_once) 投递 bootstrap 自动开启；不得要求用户手动新建/开启会话，也不得把「手动开新会话」列为 ask_user_question 选项；自动开启失败先重试一次，仍失败才报告并给出可执行的重试参数。'
     + (block ? '\n' : '')
     + (block
-      ? '5) 禁止上下文压缩：本工作区的会话不允许压缩（DSH 的自动压缩已被插件拦截），只允许到接力线后写 handoff 交给新会话；不得用摘要、子代理代记、删减历史等方式变相压缩上下文来延长本会话。'
+      ? `5) 禁止上下文压缩：本工作区的会话不允许压缩（${compactionEnforced ? 'DSH 的自动压缩已被插件拦截' : '插件设置已开启拦截，但当前宿主未接入压缩引擎，模型不得自行触发任何压缩'}），只允许到接力线后写 handoff 交给新会话；不得用摘要、子代理代记、删减历史等方式变相压缩上下文来延长本会话。`
       : '')
     + `\n${formatMeta({ kind: 'decision_rule', turn })}`
   return {

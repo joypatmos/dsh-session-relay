@@ -189,9 +189,12 @@ absent).
 the hard line, and the default 450k hard line and 480k emergency line sit above glm-5.4's message budget of 446,464
 (512k − 65,536 reserved output). A provider that rejects "prompt + max_tokens > window" (the premise DSH's own threshold
 is built on) would refuse the session at ~446k, before `relay_due` is injected at 450k. With `compaction.block` on, the
-guard reads the budget the same way and `relay_due` fires at `min(hard line, budget)`, judged on the same projected
-`measure` (the cap is for the request itself, so the lagging prompt figure will not do); the notice then says it was
-triggered early by the budget and that overflow recovery is unavailable, so this step only hands off.
+guard reads the budget of the **target** model the same way (this step's `modelSelection`, else the durable route)
+and `relay_due` fires at `min(hard line, budget − reserve)` — the reserve defaults to 65,536 (the backend's own
+headroom; the effective line for glm-5.4 is 380,928), because `measure` prices the surface as it stood at the end of
+the last step and does not contain this step's input or the notice itself: without a reserve the handoff request would
+itself overflow (review K3.2 P1-1 / P1-2). The verdict is judged on the projected `measure`; the notice says it was
+triggered early by the budget with a reserve and that overflow recovery is unavailable, so this step only hands off.
 `relay_status.budget` / `/state.budget` report which lines exceed the budget. To keep the ledger's `thresholdTokens` equal
 to the line that actually fires, consider moving the three lines below the budget (380k / 400k / 430k, say) or lowering
 that model's `maxTokens` to 32768.
@@ -805,7 +808,7 @@ All under `$DSH_HOME/session-relay/` (directory `0700`, files `0600`):
 | `reviewer_pick` | One successful `relay_reviewers pick` |
 | `handoff_seen` | **Live only**: the bootstrap approval gate denied the auto-grant (`meta.gate=deny`, `meta.code`, the `meta.reasons` count). Not counted in the handoff KPIs |
 | `decision_nudge` | **Live only**: one successful turn-end decision nudge on `agent/turn-stopping` (`key: decision_nudge#<sessionId>#<turn>`, `meta.turn` holds the turn number) |
-| `compaction_blocked` | **Live only**, deduplicated by key: the no-compaction guard turned away a compaction DSH was actually about to make (`key: compaction_blocked#<sessionId>#<trigger>`, one row per session × trigger; `meta.trigger` is `pressure` / `context-overflow` / `model-switch` / `region`, `meta.threshold` the backend line the block was measured against (absent for overflow and unknown capacity); it carries the pressure and the route at the first block). Requests below the backend's line pass through untouched and record nothing. Counted as `compactionBlocked` in the session row and `totals` |
+| `compaction_blocked` | **Live only**, deduplicated by key: the no-compaction guard turned away a compaction DSH was actually about to make (`key: compaction_blocked#<sessionId>#<trigger>`, one row per session × trigger; `meta.trigger` is `pressure` / `context-overflow` / `model-switch` / `region`, `meta.method` the entry point blocked (`compactIfNeeded` / `compactPressure` / `compactRegion`), `meta.threshold` the backend line the block was measured against (absent for overflow and unknown capacity), `meta.measured` the `measure` value the verdict rested on (absent when unmeasured), `meta.unverified: true` on a fail-closed block that rested on no measurement (always on sink rows); it carries the pressure and the route at the first block). Requests below the backend's line pass through untouched and record nothing. Counted as `compactionBlocked` in the session row and `totals` |
 | `relay_due` (budget-capped) | When the firing line was `min(hard line, model message budget)`, carries `budgetTokens` / `relayLineTokens` and `meta.budgetCapped: true` (see [Never compact](#never-compact-the-no-compaction-guard)) |
 
 ### Definitions
@@ -908,7 +911,8 @@ plugin never makes a model inference call.
   `contextWindow: 512000` / `maxTokens: 65536`, input plus the reserved output must fit in 512k, so the message budget is
   446,464 — the default 450k hard line and 480k emergency line sit above it. If the provider rejects "prompt + max_tokens >
   window", the session would be refused at ~446k before `relay_due` is injected at 450k. The plugin therefore caps the
-  relay line at the budget (`relay_due` fires at `min(hard line, budget)`, 446,464 here); `relay_status.budget` /
+  relay line at the budget less a reserve (`relay_due` fires at `min(hard line, budget − 65,536)`, 380,928 here) so
+  the request that carries the notice fits too; `relay_status.budget` /
   `/state.budget` report which lines exceed the budget. To keep the ledger's `thresholdTokens` equal to the line that
   actually fires, consider moving the three lines below the budget (380k / 400k / 430k, say) or lowering that model's
   `maxTokens` to 32768 (a 479k budget); a manual `/compact` remains the escape hatch.
@@ -916,8 +920,9 @@ plugin never makes a model inference call.
   `origin: 'subagent'`), which also covers `side` / `rewind` sessions and historical forks that keep `parentSession`:
   with `excludeSubagents: true` (the default) those sessions are not blocked and are still compacted by DSH; turn
   `excludeSubagents` off to include them.
-- With two copies of the plugin mounted on the same engine (not the normal setup), the one unloaded first removes the
-  other's wrap; a single mount is unaffected.
+- With two copies of the plugin mounted on the same engine (not the normal setup), the one mounted **last** removes
+  the wrap on the engine when it is unloaded first, silently disarming the still-running earlier mount (the earlier
+  mount unloading first is harmless — its restore was consumed by the later mount); a single mount is unaffected.
 - The failover applies to verified bootstrap sessions only; with several models under one provider it locates the actual failing model and falls back only when that is unknowable (recorded in the ledger). After a switch the next turn opens by itself and spends the new route's quota; a turn the user stopped is not resumed.
 - **`worker.enabled` defaults to on**: after upgrading, `relay_due` gains a division-of-labour line; change the candidates or turn the role off when `智谱-glm-a` / `智谱-glm-b` are absent.
 - Full access only honours **exact paths** in the host authorization file and only for `path` rules; the file must be

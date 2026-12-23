@@ -919,10 +919,22 @@ export function mount(ctx, config, options = {}) {
   /** compaction-basic's defaults (`config.ts`): the pressure fraction, the headroom, and the formula that caps the threshold. */
   const BASIC_DEFAULT_THRESHOLD_RATIO = 0.8
   const BASIC_DEFAULT_HEADROOM_TOKENS = 65_536
+  /** Kept outside the budget-capped relay line (K3.2 P1-1): the room a step's input and the relay notice need. The backend's own headroom. */
+  const BUDGET_RESERVE_TOKENS = BASIC_DEFAULT_HEADROOM_TOKENS
   /** Warn-once flags for the ledger write and the wrap. */
   let compactionLedgerWarned = false
   let compactionWrapWarned = false
   let compactionBackendWarned = false
+  /**
+   * Agents whose `compactIfNeeded` the guard already decided "not yet" for
+   * and let through: the backend then calls `this.compactPressure` itself,
+   * and that inner call is the same decision (K3.2 P2-3) — one measurement,
+   * one verdict, never a `model-switch` row for a step-pressure block.
+   * WeakSet: one entry per live agent, gone with it.
+   */
+  const reentrant = new WeakSet()
+  /** The live wrap records of this mount, so `dispose()` can restore every engine it wrapped (K3.2 P2-5). */
+  const liveWraps = new Set()
   /**
    * Short-lived cache of `resolveModelInfo` per `provider/model` (K3-flash
    * R2 P2-6): the guard asks for the same route on every matched step (the
@@ -948,6 +960,7 @@ export function mount(ctx, config, options = {}) {
    * session is an excluded subagent, or its cwd matches no rule.
    */
   function compactionGuardOf(agent) {
+    if (disposed) return null
     const cfg = get()
     if (!cfg.enabled || cfg.compaction?.block !== true) return null
     const session = agent?.session
@@ -1046,20 +1059,44 @@ export function mount(ctx, config, options = {}) {
   }
 
   /**
-   * The message budget of `agent`'s routed model — the adapter's context
-   * window minus the output the request reserves (the header's own
-   * `maxTokens`, else the adapter's `defaultMaxTokens`, else nothing), the
-   * same subtraction compaction-basic bases its threshold on — together with
-   * the projected size of the *next* request (`measure(session, header)`,
-   * K3-flash R2 P1-2). A relay line at or above the budget cannot be acted
-   * on: a provider that charges the reserved output to the window refuses
-   * the request first, and with the no-compaction guard on there is no
-   * overflow recovery behind it. `null` when the model's capacity cannot be
-   * read (the configured lines then stand as they are).
+   * The header of the request this step is about to make — the one the
+   * backend would measure and compact under. It is the session's durable
+   * request header, unless this step selects another route (a lead switch,
+   * a failover): then the previous header re-pointed at the selection the
+   * way the backend's `switchedHeader` does it (K3.2 P1-2: the budget of
+   * the *target* model governs the target's first request, not the model
+   * the session is leaving). `undefined` when there is nothing to go on.
    */
-  async function messageBudgetOf(agent) {
-    const header = agent?.session?.requestHeader?.()
-    const target = header?.config
+  function targetHeaderOf(agent, modelSelection) {
+    const previous = agent?.session?.requestHeader?.()
+    if (previous === undefined || previous === null || typeof previous !== 'object') return undefined
+    const selection = modelSelection && typeof modelSelection === 'object' && typeof modelSelection.provider === 'string' && typeof modelSelection.model === 'string'
+      ? modelSelection
+      : null
+    if (selection === null || (selection.provider === previous.config?.provider && selection.model === previous.config?.model)) return previous
+    const config = { ...previous.config, ...selection }
+    if (selection.reasoningEffort === undefined) delete config.reasoningEffort
+    if (previous.adapterDefaults?.maxTokens === true) delete config.maxTokens
+    const header = { ...previous, config }
+    delete header.adapterDefaults
+    return header
+  }
+
+  /**
+   * The message budget of the target model — the adapter's context window
+   * minus the output the request reserves (the header's own `maxTokens`,
+   * else the adapter's `defaultMaxTokens`, else nothing), the same
+   * subtraction compaction-basic bases its threshold on — together with the
+   * projected size of the *next* request (`measure(session, header)`). A
+   * relay line at the budget cannot be acted on: a provider that charges the
+   * reserved output to the window refuses the request first, and with the
+   * no-compaction guard on there is no overflow recovery behind it. `null`
+   * when the model's capacity cannot be read (the configured lines then
+   * stand as they are).
+   */
+  async function messageBudgetOf(agent, header = undefined) {
+    const targetHeader = header === undefined ? targetHeaderOf(agent) : header
+    const target = targetHeader?.config
     if (target === undefined || typeof target.provider !== 'string' || typeof target.model !== 'string') return null
     let info
     try {
@@ -1069,29 +1106,52 @@ export function mount(ctx, config, options = {}) {
     }
     const contextWindow = info?.context?.contextWindow
     if (!Number.isInteger(contextWindow) || contextWindow <= 0) return null
-    const reserved = Number.isInteger(header.config.maxTokens) && header.config.maxTokens >= 0
-      ? header.config.maxTokens
+    const reserved = Number.isInteger(targetHeader.config.maxTokens) && targetHeader.config.maxTokens >= 0
+      ? targetHeader.config.maxTokens
       : (Number.isInteger(info?.defaultMaxTokens) && info.defaultMaxTokens >= 0 ? info.defaultMaxTokens : 0)
     const budget = contextWindow - reserved
     if (budget <= 0) return null
-    return { budget, measured: backendMeasureOf(agent, header) }
+    return { budget, measured: backendMeasureOf(agent, targetHeader) }
   }
 
   /**
    * The relay line in effect for a step: the configured hard line, capped by
-   * the model's message budget when one is known. A line equal to the budget
-   * is capped too — a request of exactly the budget leaves no room for the
-   * notice itself.
+   * the model's message budget less a reserve, when a budget is known.
+   *
+   * The reserve (K3.2 P1-1) is what the cap exists for: `measure` prices
+   * the surface as it stood at the end of the last step — it does not
+   * contain this step's input, nor the `relay_due` notice itself, which the
+   * loop appends after the pre-step decided. A line at the bare budget
+   * would send the handoff request over the window before the model ever
+   * read the notice, and with overflow recovery blocked there is nothing
+   * behind it. The reserve is the headroom the backend keeps outside its
+   * own threshold (`headroomTokens`, 65,536 by default) — an order of
+   * magnitude above a notice plus a step's input. A configured line equal
+   * to the capped line counts as capped.
    */
-  function relayLineOf(cfg, budget) {
-    return budget !== null && budget <= cfg.thresholdTokens ? budget : cfg.thresholdTokens
+  function relayLineOf(cfg, budget, reserve = BUDGET_RESERVE_TOKENS) {
+    if (budget === null || budget === undefined) return cfg.thresholdTokens
+    const capped = budget - reserve
+    return capped > 0 && capped < cfg.thresholdTokens ? capped : cfg.thresholdTokens
   }
 
-  /** The budget finding for the GUI and the tools: `null` when the lines fit the budget, else what does not fit and by how much (same `>=` edge as the cap). */
-  function budgetFindingOf(cfg, budget) {
-    if (budget === null) return null
-    const lines = [['hard', cfg.thresholdTokens], ['emergency', cfg.emergencyThresholdTokens]].filter(([, value]) => value >= budget)
-    return lines.length === 0 ? null : { budget, over: Object.fromEntries(lines) }
+  /**
+   * The budget finding for the GUI and the tools: `null` when the configured
+   * lines sit at or below the capped line, else the budget, the reserve, the
+   * capped line and the lines that exceed it. Shares `relayLineOf` so the
+   * finding and the cap can never disagree.
+   */
+  function budgetFindingOf(cfg, budget, reserve = BUDGET_RESERVE_TOKENS) {
+    if (budget === null || budget === undefined) return null
+    const line = relayLineOf(cfg, budget, reserve)
+    // The budget-capped ceiling, independent of the configured hard line: the
+    // highest line a request could honour and still fit the window. A finding
+    // exists only for configured lines above that ceiling; below it the lines
+    // run as designed (a 4M-window route at 480k has nothing to report).
+    const ceiling = budget - reserve
+    if (ceiling <= 0) return null
+    const lines = [['hard', cfg.thresholdTokens], ['emergency', cfg.emergencyThresholdTokens]].filter(([, value]) => value > ceiling)
+    return lines.length === 0 ? null : { budget, reserve, line, over: Object.fromEntries(lines) }
   }
 
   /**
@@ -1181,29 +1241,62 @@ export function mount(ctx, config, options = {}) {
     }
     for (const name of COMPACTION_GUARDS) {
       replace(name, original => async function (...args) {
-        const agent = args[0]
-        const guard = compactionGuardOf(agent)
-        if (guard === null) return original.apply(this, args)
-        const header = name === 'compactIfNeeded' ? agent?.session?.requestHeader?.() : args[1]
-        const asked = name === 'compactIfNeeded' ? String(args[1] ?? 'pressure') : 'model-switch'
-        if (asked === 'context-overflow') {
-          // The provider has just refused the request for size: the one
-          // trigger that is a compaction by proof, whatever the pressure says.
-          recordCompactionBlocked({ agent, guard, trigger: asked, method: name })
+        // The guard itself must never throw into DSH: on the model-switch
+        // path any throw becomes MODEL_SWITCH_COMPACTION_FAILED (K3.2 P2-4).
+        let guard = null
+        try {
+          const agent = args[0]
+          guard = compactionGuardOf(agent)
+          if (guard === null) return await original.apply(this, args)
+          // The backend's `compactIfNeeded('pressure')` calls
+          // `this.compactPressure` itself (K3.2 P2-3): that inner call is
+          // the same decision already made here, so the inner wrapper
+          // passes straight through — one measurement, and never a
+          // `model-switch` row for a step-pressure block.
+          if (name === 'compactPressure' && reentrant.has(agent)) return await original.apply(this, args)
+          const header = name === 'compactIfNeeded' ? agent?.session?.requestHeader?.() : args[1]
+          const asked = name === 'compactIfNeeded' ? String(args[1] ?? 'pressure') : 'model-switch'
+          if (asked === 'context-overflow') {
+            // The provider has just refused the request for size: the one
+            // trigger that is a compaction by proof, whatever the pressure says.
+            recordCompactionBlocked({ agent, guard, trigger: asked, method: name })
+            return null
+          }
+          // Step pressure and model-switch pressure: block only what DSH was
+          // about to do. Unknown capacity or an unmeasurable session blocks too
+          // (fail closed: the user's rule is "never compact"); the row says so
+          // (`unverified`, no `threshold`/`measured`).
+          const verdict = await wouldBackendCompact(target, agent, header)
+          if (verdict.compact === false) {
+            if (name === 'compactIfNeeded' && typeof agent === 'object' && agent !== null) {
+              reentrant.add(agent)
+              try {
+                return await original.apply(this, args)
+              } finally {
+                reentrant.delete(agent)
+              }
+            }
+            return await original.apply(this, args)
+          }
+          recordCompactionBlocked({ agent, guard, trigger: asked, method: name, ...verdict })
           return null
+        } catch (error) {
+          if (!compactionWrapWarned) {
+            compactionWrapWarned = true
+            safeWarn(ctx, `session-relay: compaction guard failed on ${name}; the step is not disturbed`, error)
+          }
+          // A matched session fails closed (its rule is "never compact"), and
+          // the model-switch path must never see the throw; a session the
+          // guard does not own reaches its original as if nothing happened.
+          if (guard !== null) return null
+          return await original.apply(this, args)
         }
-        // Step pressure and model-switch pressure: block only what DSH was
-        // about to do. Unknown capacity or an unmeasurable session blocks too
-        // (fail closed: the user's rule is "never compact"); the row says so
-        // (`unverified`, no `threshold`/`measured`).
-        const verdict = await wouldBackendCompact(target, agent, header)
-        if (verdict.compact === false) return original.apply(this, args)
-        recordCompactionBlocked({ agent, guard, trigger: asked, method: name, ...verdict })
-        return null
       })
     }
-    // The sink: a path our entry wrappers do not own. Block and record it as `region`.
-    replace(COMPACTION_SINK, original => function (...args) {
+    // The sink: a path our entry wrappers do not own. Block and record it as
+    // `region`. Async, like the seam it wraps (K3.2 P2-4: a caller that
+    // chains `.then()` on it must get a promise).
+    replace(COMPACTION_SINK, original => async function (...args) {
       const agent = args[2]
       const guard = compactionGuardOf(agent)
       if (guard === null) return original.apply(this, args)
@@ -1235,8 +1328,10 @@ export function mount(ctx, config, options = {}) {
       compactionWrap.engine = record !== null
       compactionWrap.methods = record?.methods ?? []
       if (record === null) return
+      liveWraps.add(record)
       cCtx.effect(() => () => {
         record.restore()
+        liveWraps.delete(record)
         if (compactionWrap.methods === record.methods) {
           compactionWrap.engine = false
           compactionWrap.methods = []
@@ -1467,7 +1562,7 @@ export function mount(ctx, config, options = {}) {
       // line, so the line is capped by the model's message budget: a session
       // must be told to hand off before the provider refuses it for size
       // (K3-flash R1 P1-3). Below the budget the configured line stands.
-      const budget = cfg.compaction.block === true ? await messageBudgetOf(agent) : null
+      const budget = cfg.compaction.block === true ? await messageBudgetOf(agent, targetHeaderOf(agent, payload?.modelSelection)) : null
       const budgetTokens = budget?.budget ?? null
       const relayLine = relayLineOf(cfg, budgetTokens)
       const finding = budgetFindingOf(cfg, budgetTokens)
@@ -1490,7 +1585,7 @@ export function mount(ctx, config, options = {}) {
         }
         const workerConfig = workerOf(cfg)
         const workerLine = workerConfig.enabled ? (workerConfig.candidates[0] ?? null) : null
-        const capped = relayLine <= cfg.thresholdTokens && budgetTokens !== null && relayLine === budgetTokens
+        const capped = finding !== null && relayLine < cfg.thresholdTokens
         const message = buildRelayDueMessage({
           pressure,
           thresholds: { soft: cfg.softThresholdTokens, hard: cfg.thresholdTokens, emergency: cfg.emergencyThresholdTokens },
@@ -1499,7 +1594,7 @@ export function mount(ctx, config, options = {}) {
           worker: workerLine === null ? null : { ...workerLine, effort: workerConfig.effort },
           emergency: projected >= cfg.emergencyThresholdTokens,
           relayTool: existsSync(join(workspace.root, 'tools', 'session_relay.py')),
-          budget: capped ? { budget: budgetTokens, line: relayLine } : null,
+          budget: capped ? { budget: budgetTokens, reserve: BUDGET_RESERVE_TOKENS, line: relayLine } : null,
         })
         stats.append({
           kind: 'relay_due',
@@ -1529,7 +1624,7 @@ export function mount(ctx, config, options = {}) {
             safeWarn(ctx, 'session-relay: decision surface unavailable; skip rule injection')
           } else {
             rememberTurn(decisionRuleTurns, sessionId, turn)
-            if (!existingRule) folded.push(buildDecisionRuleMessage({ turn, compaction: cfg.compaction }))
+            if (!existingRule) folded.push(buildDecisionRuleMessage({ turn, compaction: cfg.compaction, compactionEnforced: compactionWrap.engine }))
           }
         }
       }
@@ -2240,7 +2335,7 @@ export function mount(ctx, config, options = {}) {
         'Read this session\'s relay state: context pressure against the live soft/hard/emergency thresholds, the workspace rule that matched, '
         + 'whether the relay notice was already injected, the effective permission preset, the lead route chain, the reviewer catalog '
         + '(catalog registration only — quota and credentials are NOT verified), the decision-gate settings, and a statistics summary. Use it at turn start and after large steps; '
-        + 'With `compaction.block` true for a matched workspace, DSH never compacts this session automatically: the full context stays up to the relay lines, so a session past the hard line must hand off, never compact; '
+        + 'With `compaction.block` true for a matched workspace and `compaction.engine` true (the host compaction engine is wrapped), DSH never compacts this session automatically — the full context stays up to the relay lines, so a session past the hard line must hand off, never compact; whatever `compaction.engine` says, never compact or shorten the context yourself (no summaries, no subagent-remembering, no history trimming); '
         + 'exit-state mapping is in the policy document named by `policy`. When `decision.enabled` is true for a matched workspace, choices that require user sign-off must go through `ask_user_question` (and `decision.enforce` attempts at most one turn-end nudge per turn when the terminal text is not exactly the documented completion line).',
       parameters: EMPTY_PARAMETERS,
       output: { schema: OPEN_OUTPUT, render: okRender },
@@ -2667,6 +2762,17 @@ export function mount(ctx, config, options = {}) {
   function dispose() {
     disposed = true
     clearTimers()
+    // Every engine this mount wrapped goes back to its own methods (K3.2
+    // P2-5): an embedder that calls `dispose()` directly, without unloading
+    // the cordis fiber, must not leave the guard running on the engine.
+    for (const record of liveWraps) {
+      try {
+        record.restore()
+      } catch { /* best effort */ }
+    }
+    liveWraps.clear()
+    compactionWrap.engine = false
+    compactionWrap.methods = []
     try {
       stats.flush()
     } catch { /* best effort */ }

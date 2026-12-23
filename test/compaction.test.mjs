@@ -511,8 +511,11 @@ test('a manual /compact (compactNow) is not touched by the guard', async () => {
 // 4. The budget-aware relay line (K3-flash R1 P1-3)
 // ---------------------------------------------------------------------------
 
-test('with compaction blocked, a hard line above the model message budget is capped: relay_due arrives at the budget, and the finding is reported', async () => {
-  const env = setup({ pressure: 447_000 })
+test('K3.2 P1-1: the budget cap keeps a reserve — relay_due fires at budget − reserve so the handoff request itself fits, and the finding names the reserve', async () => {
+  // glm-5.4: budget 446,464, reserve 65,536 → capped line 380,928. A session at
+  // 381k measured (above the capped line, far below the 450k hard line) gets
+  // relay_due now, leaving ~65k for this step's input and the notice itself.
+  const env = setup({ pressure: 381_000 })
   const session = env.agent({ id: 'session-fixture-budget' })
   const decision = await preStep(env.made, {
     agent: session,
@@ -522,37 +525,87 @@ test('with compaction blocked, a hard line above the model message budget is cap
     next: async () => ({ kind: 'enter', messages: [message('continue')] }),
   })
   const notices = decision.messages.filter(item => item.source?.kind === 'session-relay')
-  assert.equal(notices.length, 1, '447k is below the 450k hard line but above the 446,464 budget: the capped line fires')
+  assert.equal(notices.length, 1, '381k is above the capped line 380,928: relay_due fires')
   const text = notices[0].content[0].text
-  assert.match(text, /446,464/)
-  assert.match(text, /已按预算 446,464 提前触发/)
+  assert.match(text, /留出 65,536 tokens 余量后、以 380,928 提前触发/, 'the notice states the reserve and the effective line')
   const [row] = env.plugin.stats.recent({ limit: 10, kind: 'relay_due' })
   assert.equal(row.budgetTokens, 446_464)
-  assert.equal(row.relayLineTokens, 446_464)
+  assert.equal(row.relayLineTokens, 380_928)
   assert.equal(row.meta.budgetCapped, true)
-  // relay_status and /state carry the finding.
   const status = await env.made.tools.get('relay_status').execute({}, { agent: session })
-  assert.deepEqual(status.budget, { budget: 446_464, over: { hard: 450_000, emergency: 480_000 } })
-  assert.equal(status.state, 'RELAY_DUE', 'K3-flash R2 P3: the state agrees with the line relay_due actually fires at')
-  assert.equal(status.relayLineTokens, 446_464, 'the effective line is reported')
-  assert.equal(status.projectedTokens, 447_000, 'the measurement the state was judged on')
+  assert.deepEqual(status.budget, { budget: 446_464, reserve: 65_536, line: 380_928, over: { hard: 450_000, emergency: 480_000 } })
+  assert.equal(status.state, 'RELAY_DUE')
+  assert.equal(status.relayLineTokens, 380_928, 'the effective line is reported')
+  assert.equal(status.projectedTokens, 381_000)
   assert.equal(status.thresholdTokens, 450_000, 'the configured line is still reported as configured')
   const state = await call(env.plugin.router, 'GET', `${PREFIX}/state`)
-  assert.deepEqual(state.json().budget, { budget: 446_464, over: { hard: 450_000, emergency: 480_000 } })
-  // The finding is per session: another session of the same mount whose lines
-  // fit its budget reports none (K3-flash R2 P3), whatever ran before it.
+  assert.deepEqual(state.json().budget, { budget: 446_464, reserve: 65_536, line: 380_928, over: { hard: 450_000, emergency: 480_000 } })
+
+  // Below the capped line nothing fires, even though the bare budget is far above.
+  const calm = setup({ pressure: 380_000 })
+  const calmDecision = await preStep(calm.made, { agent: calm.agent({ id: 'session-fixture-calm' }), messages: [message('go')], next: async () => ({ kind: 'enter', messages: [] }) })
+  assert.equal(calmDecision.messages.filter(item => item.source?.kind === 'session-relay').length, 0, '380k < 380,928: no relay_due')
+
+  // The finding is per session (K3-flash R2 P3): a route with a 4M window reports none.
   const roomy = env.agent({ id: 'session-fixture-budget-roomy', selected: [{ provider: 'big', model: 'model' }] })
   env.made.ctx.llm.resolveModelInfo = async () => ({ context: { contextWindow: 4_000_000 }, defaultMaxTokens: 65_536 })
   assert.equal((await env.made.tools.get('relay_status').execute({}, { agent: roomy })).budget, null)
-  // The default lines fit the budget → no finding and no cap.
-  const fits = setup({ pressure: 440_000, config: { thresholdTokens: 440_000, emergencyThresholdTokens: 445_000, softThresholdTokens: 430_000 } })
+
+  // A configured hard line at or below the capped line is never capped (440k > 380,928 would be; use 370k).
+  const fits = setup({ pressure: 370_000, config: { thresholdTokens: 370_000, emergencyThresholdTokens: 375_000, softThresholdTokens: 360_000 } })
   const fitsDecision = await preStep(fits.made, { agent: fits.agent({ id: 'session-fixture-fits' }), messages: [message('go')], next: async () => ({ kind: 'enter', messages: [] }) })
-  assert.equal(fitsDecision.messages.filter(item => item.source?.kind === 'session-relay').length, 1, 'at the configured 440k line, uncapped')
-  assert.equal((await fits.made.tools.get('relay_status').execute({}, { agent: fits.agent() })).budget, null)
-  // With compaction.block off, the configured line stands as before and no budget is read.
-  const off = setup({ pressure: 447_000, config: { compaction: { block: false } } })
+  assert.equal(fitsDecision.messages.filter(item => item.source?.kind === 'session-relay').length, 1, 'at the configured 370k line, uncapped')
+  assert.equal((await fits.made.tools.get('relay_status').execute({}, { agent: fits.agent() })).budget, null, 'hard 370k / emergency 375k ≤ 380,928: no finding')
+
+  // Edge (K3.2 P2-8): a configured hard line just above the capped line (381k > 380,928;
+  // lines are multiples of 1000) is capped to 380,928, and the emergency line above the
+  // cap is reported alongside it.
+  const edge = setup({ pressure: 381_000, config: { thresholdTokens: 381_000, emergencyThresholdTokens: 400_000, softThresholdTokens: 370_000 } })
+  const edgeSession = edge.agent({ id: 'session-fixture-edge' })
+  const edgeDecision = await preStep(edge.made, { agent: edgeSession, messages: [message('go')], next: async () => ({ kind: 'enter', messages: [] }) })
+  assert.equal(edgeDecision.messages.filter(item => item.source?.kind === 'session-relay').length, 1, '381k ≥ capped 380,928: relay_due')
+  const edgeStatus = await edge.made.tools.get('relay_status').execute({}, { agent: edgeSession })
+  assert.equal(edgeStatus.relayLineTokens, 380_928)
+  assert.deepEqual(edgeStatus.budget, { budget: 446_464, reserve: 65_536, line: 380_928, over: { hard: 381_000, emergency: 400_000 } })
+
+  // With compaction.block off the configured line stands and no budget is read.
+  const off = setup({ pressure: 381_000, config: { compaction: { block: false } } })
   const offDecision = await preStep(off.made, { agent: off.agent({ id: 'session-fixture-off' }), messages: [message('go')], next: async () => ({ kind: 'enter', messages: [] }) })
   assert.equal(offDecision.messages.filter(item => item.source?.kind === 'session-relay').length, 0, 'below 450k: no relay_due when the guard is off')
+})
+
+test('K3.2 P1-2: the budget is the TARGET model\'s — a switch to a smaller-window route caps that very step', async () => {
+  // The session's durable header points at a 1M-window route; this step's
+  // modelSelection switches to glm-5.4 (512k). The budget must be read for
+  // the target, so the first request on the new route is not sent over its
+  // window without a handoff notice.
+  const made = makeCtx({
+    pressure: 381_000,
+    modelInfo: {
+      ...ONLINE_MODEL_INFO,
+      'big/model-x': { contextWindow: 1_000_000, defaultMaxTokens: 65_536 },
+    },
+  })
+  const home = tempHome('compaction-switch')
+  const workspace = join(home, 'ws')
+  mkdirSync(workspace, { recursive: true })
+  const plugin = mountPlugin(made.ctx, demoConfig(workspace), { home, now: () => T0 })
+  const own = makeAgent({ cwd: join(workspace, 'sub'), selected: [{ provider: 'big', model: 'model-x' }] })
+  const preStepHandler = made.listeners.get('agent/pre-step')
+  // Without a selection the 1M route governs: no cap (934,464 > 450k), no relay_due at 381k.
+  const sameRoute = await preStepHandler({ agent: own, messages: [], turn: 1, step: 1 }, async () => ({ kind: 'enter', messages: [] }))
+  assert.equal(sameRoute.messages.filter(item => item.source?.kind === 'session-relay').length, 0)
+  assert.equal((await made.tools.get('relay_status').execute({}, { agent: own })).budget, null)
+  // This step switches to glm-5.4: the target's budget (446,464) caps the line at 380,928 → relay_due now.
+  const switched = await preStepHandler(
+    { agent: own, messages: [message('go')], turn: 1, step: 2, modelSelection: { provider: 'ollama', model: 'deepseek-v4.1-flash:1017' } },
+    async () => ({ kind: 'enter', messages: [message('go')] }),
+  )
+  const notices = switched.messages.filter(item => item.source?.kind === 'session-relay')
+  assert.equal(notices.length, 1, 'the target model\'s budget governs the target\'s first request')
+  const [row] = plugin.stats.recent({ limit: 10, kind: 'relay_due' })
+  assert.equal(row.relayLineTokens, 380_928)
+  assert.equal(row.meta.budgetCapped, true)
 })
 
 test('with compaction blocked the session reaches the hard line and gets the relay notice: handoff, not compaction', async () => {
@@ -577,6 +630,108 @@ test('with compaction blocked the session reaches the hard line and gets the rel
   assert.match(notices[0].content[0].text, /452,000/)
   assert.equal(plugin.stats.recent({ limit: 100, kind: 'relay_due' }).length, 1)
   assert.equal(blockedRows(plugin).length, 1)
+})
+
+test('K3.2 P2-8: first step of a session (no durable request header) is neither blocked nor recorded, and caps nothing', async () => {
+  const home = tempHome('compaction-first-step')
+  const workspace = join(home, 'ws')
+  mkdirSync(workspace, { recursive: true })
+  const engine = new FakeEngine()
+  const made = makeCtx({ pressure: 390_000, compaction: engine, modelInfo: ONLINE_MODEL_INFO })
+  const plugin = mountPlugin(made.ctx, demoConfig(workspace), { home, now: () => T0 })
+  const own = makeAgent({ cwd: join(workspace, 'sub'), request: undefined })
+  own.session.requestHeader = () => undefined
+  // The backend answers null itself at its line 328 (no header / no target): the guard lets it.
+  assert.equal((await engine.compactIfNeeded(own, 'pressure')).compacted, true)
+  assert.deepEqual(blockedRows(plugin), [], 'no row: nothing was turned away')
+  // The pre-step reads no budget for a header-less session: the configured line stands.
+  const decision = await preStep(made, { agent: own, messages: [message('go')], next: async () => ({ kind: 'enter', messages: [] }) })
+  assert.equal(decision.messages.filter(item => item.source?.kind === 'session-relay').length, 0, '390k < 450k with no cap')
+  const status = await made.tools.get('relay_status').execute({}, { agent: own })
+  assert.equal(status.budget, null)
+  assert.equal(status.relayLineTokens, 450_000)
+})
+
+test('K3.2 P2-3: a backend that nests compactPressure inside compactIfNeeded is measured once — the inner call passes through', async () => {
+  // Shaped like the real BasicCompactionEngine: `compactIfNeeded('pressure')`
+  // calls `this.compactPressure(agent, header, signal, false)`.
+  class NestedEngine {
+    constructor() {
+      this.calls = []
+      this.measures = 0
+    }
+    async compactIfNeeded(agent, trigger, signal) {
+      this.calls.push(['compactIfNeeded', trigger])
+      if (trigger === 'pressure') return this.compactPressure(agent, agent.session.requestHeader(), signal, false)
+      return { compacted: true, trigger }
+    }
+    async compactPressure(agent, header, signal, requireBelowThreshold) {
+      this.calls.push(['compactPressure', requireBelowThreshold])
+      return { compacted: true, pressure: true }
+    }
+  }
+  const engine = new NestedEngine()
+  // Above the line (390k ≥ 380,928): blocked at the outer entry, the inner is never reached.
+  const high = setup({ pressure: 390_000, engine })
+  const own = high.agent({ id: 'session-fixture-nested-high' })
+  assert.equal(await engine.compactIfNeeded(own, 'pressure'), null)
+  assert.deepEqual(engine.calls, [], 'the backend was not entered')
+  assert.deepEqual(blockedRows(high.plugin).map(row => row.meta.trigger), ['pressure'], 'one pressure row, no model-switch row')
+  // Below the line (120k): let through, the nested inner call passes straight to the original.
+  const low = setup({ pressure: 120_000, engine: new NestedEngine() })
+  const lowEngine = low.engine
+  const own2 = low.agent({ id: 'session-fixture-nested-low' })
+  assert.equal((await lowEngine.compactIfNeeded(own2, 'pressure')).compacted, true)
+  assert.deepEqual(lowEngine.calls, [['compactIfNeeded', 'pressure'], ['compactPressure', false]], 'the backend ran its own nested path untouched')
+  assert.deepEqual(blockedRows(low.plugin), [])
+})
+
+test('K3.2 P2-4: the sink answers a promise, and a guard failure on a matched session blocks without throwing into DSH', async () => {
+  const { engine, agent } = setup()
+  const own = agent()
+  const sink = engine.compactRegion(1, 2, own)
+  assert.equal(typeof sink?.then, 'function', 'compactRegion wrap returns a promise (the seam is async)')
+  assert.equal(await sink, null)
+  // A guard helper that throws after the session is recognised: the matched
+  // session still gets null, never a throw into the model-switch path.
+  const broken = setup()
+  const brokenOwn = broken.agent({ id: 'session-fixture-broken' })
+  brokenOwn.session.requestHeader = () => { throw new Error('header read exploded') }
+  // compactIfNeeded reads the header from the session (it throws inside the guard);
+  // compactPressure receives its header as an argument and the meter explodes instead.
+  broken.made.ctx.tokenMeter.measure = () => { throw new Error('meter exploded') }
+  await assert.doesNotReject(() => broken.engine.compactIfNeeded(brokenOwn, 'pressure'), 'the step path never sees a guard failure')
+  await assert.doesNotReject(() => broken.engine.compactPressure(brokenOwn, { config: { provider: 'ollama', model: 'deepseek-v4.1-flash:1017' } }), 'the model-switch path never sees a guard failure')
+  assert.deepEqual(broken.engine.calls, [], 'fail closed: the backend was not entered')
+})
+
+test('K3.2 P2-5: mount().dispose() restores the engine even without unloading the cordis fiber', async () => {
+  const { plugin, engine, agent, made } = setup()
+  const own = agent()
+  assert.equal(await engine.compactIfNeeded(own, 'pressure'), null)
+  plugin.dispose()
+  assert.equal(Object.prototype.hasOwnProperty.call(engine, 'compactIfNeeded'), false, 'the wrap is gone')
+  assert.equal((await made.tools.get('relay_status').execute({}, { agent: own })).compaction.engine, false, 'and the status says so')
+  assert.equal((await engine.compactIfNeeded(own, 'pressure')).compacted, true, 'the backend is back to its own methods')
+})
+
+test('K3.2 P2-8: the wrap lands on the instance behind a proxy whose defineProperty trap would otherwise misroute', async () => {
+  const engine = new FakeEngine()
+  const ORIGINAL = Symbol.for('cordis.original')
+  let definePropertyTargets = []
+  const proxy = new Proxy(engine, {
+    get: (target, prop, receiver) => (prop === ORIGINAL ? target : Reflect.get(target, prop, receiver)),
+    defineProperty: (target, key, desc) => {
+      definePropertyTargets.push(target)
+      return Reflect.defineProperty(target, key, desc)
+    },
+  })
+  const { agent } = setup({ engine: proxy })
+  assert.equal(await proxy.compactIfNeeded(agent(), 'pressure'), null)
+  assert.deepEqual(definePropertyTargets, [], 'defineProperty never went through the proxy: the wrap was installed on the raw instance')
+  assert.equal(Object.prototype.hasOwnProperty.call(engine, 'compactIfNeeded'), true, 'the wrapper is an own property of the instance')
+  assert.notEqual(engine.compactIfNeeded, FakeEngine.prototype.compactIfNeeded)
+  assert.deepEqual(engine.calls, [])
 })
 
 test('StatsStore: compaction_blocked is a known kind counted per session and in the summary, with scalar meta only', () => {

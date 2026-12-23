@@ -2514,6 +2514,44 @@ describe('client.js: full access (read-only host authorization)', () => {
     own.renderer.unmount()
   })
 
+  it('ledger renders compaction_blocked in zh and en: the trigger, the entry point, the backend threshold, and the unverified suffix', async () => {
+    const own = createWorld()
+    const base = { v: 1, at: NOW - 20_000, kind: 'compaction_blocked', sessionId: SESSION_ALPHA, cwd: '/workspace/demo', workspaceId: 'ws-demo-path', origin: 'live' }
+    events.push(
+      { ...base, id: 'evt-cb-pressure', key: `compaction_blocked#${SESSION_ALPHA}#pressure`, pressureTokens: 390_000, meta: { trigger: 'pressure', method: 'compactIfNeeded', threshold: 380_928, measured: 390_000 } },
+      { ...base, id: 'evt-cb-region', key: `compaction_blocked#${SESSION_ALPHA}#region`, pressureTokens: 390_000, meta: { trigger: 'region', method: 'compactRegion', unverified: true } },
+    )
+    try {
+      let tree = await openTab(own, 'ledger')
+      const filter = byProp(tree, 'name', 'ledger.kind')[0]
+      change(filter, 'compaction_blocked')
+      tree = await own.settle()
+      const rows = byType(byClass(tree, 'sr-table')[1], 'tbody')[0].children
+      assert.equal(rows.length, 2)
+      // Order-agnostic: find each row by its trigger label.
+      const pick = (list, re) => list.map(text).find(value => re.test(value))
+      const pressure = pick(rows, /步间压力/)
+      const region = pick(rows, /压缩区间/)
+      assert.ok(pressure && region, 'both rows rendered')
+      assert.match(pressure, /拦截压缩.*步间压力压缩已拦截（公开入口），后端阈值 380,928，上下文 390,000 tokens 完整保留/)
+      assert.doesNotMatch(pressure, /未实测/, 'a measured verdict carries no unverified suffix')
+      assert.match(region, /压缩区间压缩已拦截（压缩汇点），后端阈值 —，上下文 390,000 tokens 完整保留.*（未实测，fail-closed）/, 'a sink row: no threshold, and the unverified suffix')
+
+      own.host.setLanguage('en')
+      tree = await own.settle()
+      const enRows = byType(byClass(tree, 'sr-table')[1], 'tbody')[0].children
+      const pressureEn = enRows.map(text).find(value => /Step-boundary pressure/.test(value))
+      const regionEn = enRows.map(text).find(value => /Compaction region/.test(value))
+      assert.ok(pressureEn && regionEn, 'both rows rendered in en')
+      assert.match(pressureEn, /Compaction blocked.*Step-boundary pressure compaction turned away \(public seam\) against the backend line 380,928; the 390,000-token context stays whole/)
+      assert.match(regionEn, /Compaction region compaction turned away \(compaction sink\) against the backend line —.*\(not measured; failed closed\)/)
+      assert.deepEqual([...new Set(own.host.missingKeys)], [])
+    } finally {
+      events.splice(events.length - 2, 2)
+    }
+    own.renderer.unmount()
+  })
+
   it('ledger renders failover_scheduled in zh and en with the resume instant, and a timer-triggered failover_resume', async () => {
     const own = createWorld()
     const at = new Date(2026, 11, 10, 13, 30, 30).getTime()
