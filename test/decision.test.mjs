@@ -82,6 +82,9 @@ test('injects one decision rule per turn, skips later steps in the same turn, an
   assert.ok(text.includes(DECISION_MARKER))
   assert.ok(text.includes('ask_user_question'))
   assert.ok(text.includes('已完成，无需决策'))
+  // 0.7.5: the no-compaction rule is part of the per-turn rule while the guard is on.
+  assert.ok(text.includes('5) 禁止上下文压缩'), 'the rule states the no-compaction directive every turn')
+  assert.ok(text.includes('不得用摘要、子代理代记、删减历史等方式变相压缩上下文'), 'and closes the side doors')
   assert.deepEqual(parseMeta(text), { kind: 'decision_rule', turn: 1 })
 
   // Turn 1, step 2: no duplicate injection.
@@ -93,6 +96,15 @@ test('injects one decision rule per turn, skips later steps in the same turn, an
   const rules2 = decisionNotices(t2s1)
   assert.equal(rules2.length, 1)
   assert.deepEqual(parseMeta(textOf(rules2[0])), { kind: 'decision_rule', turn: 2 })
+
+  // With the guard off the rule keeps its four points and never claims a block.
+  const off = setup({ config: { compaction: { block: false } } })
+  const offRule = decisionNotices(await preStep(off.made, { agent: off.agent({ id: 'session-fixture-decision-off' }), messages: [message('go')] }))[0]
+  const offText = textOf(offRule)
+  assert.equal(offText.includes('禁止上下文压缩'), false, 'no rule 5 while compaction.block is false')
+  assert.ok(offText.includes('4) 接力/续作一律自动开新会话'), 'rules 1–4 stand')
+  assert.deepEqual(parseMeta(offText), { kind: 'decision_rule', turn: 1 })
+  assert.deepEqual(parseMeta(textOf(buildDecisionRuleMessage({ turn: 3 }))), { kind: 'decision_rule', turn: 3 }, 'the builder without a compaction block emits the four-point rule')
 
   // Turn 2, step 2: skipped.
   const t2s2 = await preStep(made, { agent: own, messages: [], turn: 2, step: 2 })

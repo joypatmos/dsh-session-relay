@@ -559,14 +559,24 @@ export function buildHandoffGateMessage({ handoff, sha, reasons }) {
 /**
  * The per-turn decision interaction rule folded into the first step of a turn
  * for matched workspaces. Uses `DECISION_SOURCE` so `alreadyInjected()` never
- * mistakes it for `RELAY_SOURCE` and never suppresses `relay_due`.
+ * mistakes it for `RELAY_SOURCE` and never suppresses `relay_due`. Rule 5 —
+ * the no-compaction rule — is stated only while the guard is on
+ * (`compaction.block`), so the rule never claims a block the host is not
+ * enforcing (0.7.5: the user's "never compact, hand off only" directive must
+ * be in front of the lead every turn, not only in the policy document and
+ * the relay notice that arrives at the line).
  */
-export function buildDecisionRuleMessage({ turn, id } = {}) {
+export function buildDecisionRuleMessage({ turn, id, compaction = null } = {}) {
+  const block = compaction?.block === true
   const text = `${DECISION_MARKER} 工作区决策约束（命中本工作区的所有会话强制生效）：\n`
     + '1) 凡需要用户拍板的事项（方案取舍、范围/预算/权限、发布/删除/覆盖等不可逆动作、是否继续），必须调用 ask_user_question 给出 2–4 个明确、互斥、可执行的选项，标明推荐项与后果；不得把选项写在正文里然后结束回合。\n'
     + '2) 除用户已明确下达停止/结束指令外，不得停在「只输出文本」的状态：要么用 ask_user_question 把下一步交给用户，要么在回合末明确声明「已完成，无需决策」。\n'
     + '3) 一次只问一个决策点；自己能判断的不要问。\n'
     + '4) 接力/续作一律自动开新会话：用 schedule_create(target=new_once) 投递 bootstrap 自动开启；不得要求用户手动新建/开启会话，也不得把「手动开新会话」列为 ask_user_question 选项；自动开启失败先重试一次，仍失败才报告并给出可执行的重试参数。'
+    + (block ? '\n' : '')
+    + (block
+      ? '5) 禁止上下文压缩：本工作区的会话不允许压缩（DSH 的自动压缩已被插件拦截），只允许到接力线后写 handoff 交给新会话；不得用摘要、子代理代记、删减历史等方式变相压缩上下文来延长本会话。'
+      : '')
     + `\n${formatMeta({ kind: 'decision_rule', turn })}`
   return {
     id: id ?? randomUUID(),

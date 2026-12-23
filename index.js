@@ -1529,7 +1529,7 @@ export function mount(ctx, config, options = {}) {
             safeWarn(ctx, 'session-relay: decision surface unavailable; skip rule injection')
           } else {
             rememberTurn(decisionRuleTurns, sessionId, turn)
-            if (!existingRule) folded.push(buildDecisionRuleMessage({ turn }))
+            if (!existingRule) folded.push(buildDecisionRuleMessage({ turn, compaction: cfg.compaction }))
           }
         }
       }

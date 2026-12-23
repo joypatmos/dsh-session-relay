@@ -110,7 +110,7 @@ project:
 
 命中工作区规则的会话默认开启两段式决策交互约束（可在「设置 → 高级」分别调整 `decision.enabled` 与 `decision.enforce`，默认全开）：
 
-1. **每回合首步注入规则（`agent/pre-step`）**：在每个回合首次见到该会话时（含插件在回合中途挂载时首次见到 `step > 1`），向本步追加一条 `[DSH-RELAY-DECISION]` 规则消息，要求凡需要用户拍板的事项必须调用 `ask_user_question` 给出 2–4 个选项，不得只在正文列出选项后结束回合；若确已完成或用户已明确停止，则显式回复「已完成，无需决策」。
+1. **每回合首步注入规则（`agent/pre-step`）**：在每个回合首次见到该会话时（含插件在回合中途挂载时首次见到 `step > 1`），向本步追加一条 `[DSH-RELAY-DECISION]` 规则消息，要求凡需要用户拍板的事项必须调用 `ask_user_question` 给出 2–4 个选项，不得只在正文列出选项后结束回合；若确已完成或用户已明确停止，则显式回复「已完成，无需决策」。`compaction.block` 开启时规则还带第 5 条「禁止上下文压缩」：本工作区的会话不允许压缩，只允许到接力线后写 handoff，不得用摘要 / 子代理代记 / 删减历史等方式变相压缩（守卫关闭时该条不出现，规则不宣称未在执行的拦截）。
 2. **回合末终态催办（`agent/turn-stopping`）**：当 `decision.enforce` 开启、本回合即将结束时，从 `session.seq - 1` 向前扫描至 `turn/start` 或 `0`（安全上限 20,000 条事件），找到本回合最新一条 `assistant/message` 并读取其正文。只有规范化后的正文**恰好**是「已完成，无需决策」才免催；其他文本、含工具调用的消息、没有 assistant 消息的 turn 都通过 `agent.steer` 至多尝试催办一次，成功时在事件台账记一条 `decision_nudge`（key `decision_nudge#<sessionId>#<turn>`）。
 
 关键约束与边界：
