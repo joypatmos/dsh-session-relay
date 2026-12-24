@@ -104,8 +104,12 @@
 
 ## 5. 今后如何排查「压缩没被拦」
 
-1. `relay_status` → `compaction`：`engine` 为 false 即无任何实例被包装；`engines` 为已包装实例数；`detail.lastError` / `inject` 给出原因
-   （`inject: 'pending'` + `engine-unavailable` = 宿主平面看不到服务，需靠 agent 上下文解析）。
+1. `relay_status` → `compaction`：**隔离域布局（DSH Web 在 preset 内挂载并 `isolate: { compaction: true }`）下 `detail.inject: 'pending'` +
+   `detail.host: 'engine-unavailable'` 是正常值**（宿主平面本就没有 `compaction`，注入子 fiber 停在 PENDING 属预期，不代表守卫失效）。
+   判断守卫是否生效看 `engine`（是否有已包装实例）、`engines`（当前已包装实例数；同一 preset 下全体 agent 共享每 generation 一个引擎实例）与
+   `detail.realm`（该 agent 引擎经哪个 realm 武装：`preset` / `agent` / `host`，无已武装引擎为 `null`）；宿主平面本身的状态才看 `detail.host`。
+   `detail.lastError` 非空 = **当前命中的 agent 自身未受保护**（非空原因写在 `detail.lastError`，同一原因同时见 `failed` 行的 `meta.reason` / `meta.error`：
+   域内逐方法包装失败汇总或三级解析全空时的 `engine-unavailable`；该 agent 已受保护时恒为 `null`）。
 2. `relay_stats(action=ledger)` 搜 `compaction_guard`：`armed{trigger, realm}` 何时经哪条路径装上哪个域，`lost` 何时丢的，`failed` 自愈为何失败。
 3. 被拦下时台账有 `compaction_blocked` 行、`statsSummary.compactionBlocked` 递增。
 

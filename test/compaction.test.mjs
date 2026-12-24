@@ -933,3 +933,36 @@ test('dispose restores a guard that was frozen after wrapping without throwing a
   assert.equal(view.detail.lostReason, 'dispose')
   assert.ok(env.plugin.stats.recent({ limit: 50, kind: 'compaction_guard' }).some(row => row.meta?.state === 'lost' && row.meta?.reason === 'dispose'))
 })
+
+test('provider sweep marks post-unload states 0, 3, 4 as service-disposed and keeps states 1, 2, 5 wrapped', async () => {
+  // Kept states 1 LOADING / 2 ACTIVE / 5 UNLOADING: same instance stays wrapped, no `lost` rows.
+  const env = setup({ engine: new FakeEngine() })
+  const inst = env.engine
+  assert.equal(await inst.compactIfNeeded(env.agent(), 'pressure'), null, 'initially wrapped')
+  for (const state of [1, 5, 2]) {
+    inst.ctx = { fiber: { state } } // 1 and 5 are transient reload windows where old hooks may still fire
+    await preStep(env.made, { agent: env.agent() })
+    assert.equal(Object.prototype.hasOwnProperty.call(inst, 'compactIfNeeded'), true, `state ${state} keeps wrapper`)
+    assert.equal(env.made.ctx.services.compaction, inst)
+    assert.equal(env.plugin.stats.recent({ limit: 50, kind: 'compaction_guard' }).filter(row => row.meta?.state === 'lost').length, 0, `state ${state} writes no lost row`)
+    assert.equal((await statusOf(env)).compaction.engines, 1)
+  }
+
+  // Post-unload inactive/terminal states 0 PENDING / 3 FAILED / 4 DISPOSED: each swept with `service-disposed`.
+  for (const state of [0, 3, 4]) {
+    const deadEnv = setup({ engine: new FakeEngine() })
+    const dead = deadEnv.engine
+    assert.equal(await dead.compactIfNeeded(deadEnv.agent(), 'pressure'), null, `state ${state}: initially wrapped`)
+    dead.ctx = { fiber: { state } }
+    deadEnv.made.ctx.services.compaction = undefined // store slot gone once unload completed
+    await preStep(deadEnv.made, { agent: deadEnv.agent() })
+
+    const lost = deadEnv.plugin.stats.recent({ limit: 50, kind: 'compaction_guard' }).filter(row => row.meta?.state === 'lost')
+    assert.equal(lost.length, 1, `state ${state} provider swept with one lost row`)
+    assert.equal(lost[0].meta.reason, 'service-disposed')
+    assert.equal(lost[0].meta.realm, 'host')
+    assert.equal(Object.prototype.hasOwnProperty.call(dead, 'compactIfNeeded'), false, `state ${state} wrapper restored`)
+    assert.equal((await statusOf(deadEnv)).compaction.engine, false)
+    assert.equal((await statusOf(deadEnv)).compaction.engines, 0)
+  }
+})

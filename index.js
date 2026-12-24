@@ -974,8 +974,8 @@ export function mount(ctx, config, options = {}) {
   let hostTarget = null
   /** The most recently armed record, for `compactionWrap.methods`. */
   let lastLiveRecord = null
-  /** Failure reason from the last wrap/probe attempt (local only; `detail.lastError` is written solely by `reportHealFailed`). */
-  let lastWrapFailure = 'engine-unavailable'
+  /** True while the guard has NO wrapped instance after a loss (`liveInstances.size === 0` in `markLost`); consumed by the next successful fresh wrap. */
+  let lossOpen = false
   /**
    * Short-lived cache of `resolveModelInfo` per `provider/model` (K3-flash
    * R2 P2-6): the guard asks for the same route on every matched step (the
@@ -1398,7 +1398,7 @@ export function mount(ctx, config, options = {}) {
    * Write one lifecycle row of the guard itself: `armed` when a wrap is put
    * in place after a loss or by a self-heal hook, `lost` when an armed wrap
    * goes away, `failed` when a self-heal could not arm for a matched session.
-   * Never throws into a host hook.
+   * Only `failed` rows carry `meta.error`. Never throws into a host hook.
    */
   function recordCompactionGuard({ state, reason, trigger, agent, realm } = {}) {
     try {
@@ -1425,7 +1425,7 @@ export function mount(ctx, config, options = {}) {
           inject: detail.inject,
           attempts: detail.attempts,
           ...(detail.level !== null ? { level: detail.level } : {}),
-          ...(detail.lastError !== null ? { error: detail.lastError } : {}),
+          ...(state === 'failed' && detail.lastError !== null ? { error: detail.lastError } : {}),
         },
       })
     } catch (error) {
@@ -1461,7 +1461,7 @@ export function mount(ctx, config, options = {}) {
     compactionWrap.methods = lastLiveRecord ? lastLiveRecord.methods : []
   }
 
-  /** Drop bookkeeping for an unwrapped/lost instance without touching other wrapped instances. */
+  /** Drop bookkeeping for an unwrapped/lost instance (clearing `hostTarget` if it points at it) without touching other wrapped instances. */
   function forgetInstance(inst, expectedRecord = undefined) {
     const record = wrapped.get(inst)
     if (expectedRecord !== undefined && record !== expectedRecord) return
@@ -1473,8 +1473,11 @@ export function mount(ctx, config, options = {}) {
     syncWrapState()
   }
 
-  /** Remove a live instance from the per-instance tables and record `lost` (host-plane lifecycle). */
-  function markLost(reason, inst = hostTarget) {
+  /**
+   * Remove a live instance from the per-instance tables and record an
+   * engine-level `lost` row (`meta.realm` = `realm`, no session ownership).
+   */
+  function markLost(reason, inst = hostTarget, realm = 'host') {
     if (inst === null || inst === undefined || !liveInstances.has(inst)) {
       syncWrapState()
       compactionWrap.detail.host = isHostWrapped() ? 'armed' : 'engine-unavailable'
@@ -1489,19 +1492,28 @@ export function mount(ctx, config, options = {}) {
     compactionWrap.detail.lostReason = reason
     compactionWrap.detail.level = liveInstances.size > 0 ? 'instance' : null
     compactionWrap.detail.host = isHostWrapped() ? 'armed' : 'engine-unavailable'
-    if (liveInstances.size === 0) compactionWrap.detail.realm = null
-    recordCompactionGuard({ state: 'lost', reason, realm: 'host' })
+    if (liveInstances.size === 0) {
+      // Only an engine-level outage (no wrapped instance left) is an open loss;
+      // partial replacement / sweep while other realms stay armed is not.
+      lossOpen = true
+      compactionWrap.detail.realm = null
+    }
+    recordCompactionGuard({ state: 'lost', reason, realm })
   }
+
+  /** Keep a failure reason inside the ledger's 200-char meta scalar limit so `meta.reason` and `detail.lastError` stay identical. */
+  const capWrapReason = reason => String(reason ?? 'engine-unavailable').slice(0, 200)
 
   /**
    * Ensure ONE engine instance (passed in, or the host-plane `compaction`) is
-   * wrapped. Per-instance: an already-wrapped live instance is a no-op `true`,
+   * wrapped. Per-instance: an already-wrapped live instance is a no-op success,
    * other already-wrapped instances are never disturbed. Never throws, never
-   * writes `detail.lastError` (records the attempt's failure in `lastWrapFailure`
-   * only), and adds no cordis effect (`dispose()` restores all of `liveWraps`).
+   * writes `detail.lastError`, returns `{ ok, reason }` with THIS attempt's own
+   * failure reason on failure (`null` on success), and adds no cordis effect
+   * (`dispose()` restores all of `liveWraps`).
    */
-  function ensureCompactionWrap(engine) {
-    if (disposed) return false
+  function ensureCompactionWrap(engine, realm = 'host') {
+    if (disposed) return { ok: false, reason: 'engine-unavailable' }
     const detail = compactionWrap.detail
     try {
       let source = engine
@@ -1513,46 +1525,50 @@ export function mount(ctx, config, options = {}) {
         }
       }
       if (source === null || typeof source !== 'object') {
-        lastWrapFailure = 'engine-unavailable'
         detail.level = liveInstances.size > 0 ? detail.level : null
         syncWrapState()
-        return false
+        return { ok: false, reason: 'engine-unavailable' }
       }
       const inst = unwrapTraceable(source)
       if (isInstanceWrapped(inst)) {
         const existing = wrapped.get(inst)
+        if (existing) existing.realm = realm
         syncWrapState(existing)
         detail.level = 'instance'
-        return true
+        return { ok: true, reason: null }
       }
       let record
       try {
         record = wrapCompaction(source)
       } catch (error) {
-        lastWrapFailure = String(error?.message ?? error)
+        const reason = capWrapReason(error?.message ?? error)
         safeWarn(ctx, 'session-relay: compaction wrap failed', error)
         forgetInstance(inst)
         detail.level = liveInstances.size > 0 ? 'instance' : null
-        return false
+        return { ok: false, reason }
       }
       if (record === null) {
         forgetInstance(inst)
-        lastWrapFailure = detail.failed.length ? detail.failed.map(f => `${f.name}: ${f.message}`).join('; ') : 'no-method-replaced'
+        const reason = capWrapReason(detail.failed.length ? detail.failed.map(f => `${f.name}: ${f.message}`).join('; ') : 'no-method-replaced')
         detail.level = liveInstances.size > 0 ? 'instance' : null
-        return false
+        return { ok: false, reason }
       }
+      record.realm = realm
       wrapped.set(record.target, record)
       liveInstances.add(record.target)
       liveWraps.add(record)
       syncWrapState(record)
       detail.level = 'instance'
-      // Back from a loss (host or agent): count a heal when not already counted.
-      if (detail.lostAt !== null) detail.healed++
-      return true
+      // Back from a loss: count a recovery once and close the loss. A first
+      // attach (`lossOpen` still false) is not a recovery.
+      if (lossOpen) {
+        detail.healed += 1
+        lossOpen = false
+      }
+      return { ok: true, reason: null }
     } catch (error) {
-      lastWrapFailure = String(error?.message ?? error)
       syncWrapState()
-      return false
+      return { ok: false, reason: capWrapReason(error?.message ?? error) }
     }
   }
 
@@ -1575,7 +1591,6 @@ export function mount(ctx, config, options = {}) {
       hostSource = undefined
     }
     if (hostSource === null || typeof hostSource !== 'object') {
-      lastWrapFailure = 'engine-unavailable'
       compactionWrap.detail.host = isHostWrapped() ? 'armed' : 'engine-unavailable'
       return isHostWrapped()
     }
@@ -1589,13 +1604,17 @@ export function mount(ctx, config, options = {}) {
       return false
     }
     if (hostTarget !== null && hostTarget !== hostInst && liveInstances.has(hostTarget)) {
-      markLost('service-replaced', hostTarget)
+      markLost('service-replaced', hostTarget, 'host')
     }
     const wasWrapped = isInstanceWrapped(hostInst)
-    if (ensureCompactionWrap(hostSource)) {
+    const hostWrap = ensureCompactionWrap(hostSource) // host-plane outcome only; never overwrites a realm attempt's reason
+    if (hostWrap.ok) {
       hostTarget = hostInst
       compactionWrap.detail.host = 'armed'
-      if (!wasWrapped) recordCompactionGuard({ state: 'armed', trigger, agent, realm: 'host' })
+      if (!wasWrapped) {
+        compactionWrap.detail.lastError = null
+        recordCompactionGuard({ state: 'armed', trigger, agent, realm: 'host' })
+      }
       return true
     }
     compactionWrap.detail.host = isHostWrapped() ? 'armed' : 'engine-unavailable'
@@ -1603,14 +1622,14 @@ export function mount(ctx, config, options = {}) {
   }
 
   /** The ONLY place `detail.lastError` is given a non-null value: this agent is NOT protected and why. */
-  function reportHealFailed(agent, realm) {
+  function reportHealFailed(agent, realm, reason) {
     if (compactionGuardOf(agent) === null) return
-    const reason = lastWrapFailure ?? 'engine-unavailable'
-    compactionWrap.detail.lastError = reason
-    recordCompactionGuard({ state: 'failed', reason, agent, realm })
-    if (!compactionGuardWarnedReasons.has(reason)) {
-      compactionGuardWarnedReasons.add(reason)
-      safeWarn(ctx, `session-relay: compaction guard could not arm (${reason}); retrying on next step`)
+    const cause = capWrapReason(reason)
+    compactionWrap.detail.lastError = cause
+    recordCompactionGuard({ state: 'failed', reason: cause, agent, realm })
+    if (!compactionGuardWarnedReasons.has(cause)) {
+      compactionGuardWarnedReasons.add(cause)
+      safeWarn(ctx, `session-relay: compaction guard could not arm (${cause}); retrying on next step`)
     }
   }
 
@@ -1619,8 +1638,11 @@ export function mount(ctx, config, options = {}) {
    *  (a) `agentPresets.serviceFor(agent, 'compaction')` — DSH web-app mounts compaction inside
    *      the agent's preset (`isolate: { compaction: true }`) and links `agent.ctx` to its preset
    *      generation through dsh-scope parent keys, NOT cordis isolate inheritance. Accept a
-   *      service only when its provider fiber is ACTIVE (`state === 2`, or state not a number)
-   *      and it has at least one compaction method. (`realm: 'preset'`)
+   *      service only when its provider fiber is ACTIVE (`state === 2`), LOADING (`state === 1`)
+   *      or state is not a number, and it has at least one compaction method. A LOADING provider
+   *      always proceeds to ACTIVE and its constructor has already registered engine hooks, so
+   *      wrapping it early is safe and is the only way to cover that pre-ACTIVE window; states
+   *      `0` / `3` / `4` / `5` are still rejected. (`realm: 'preset'`.)
    *  (b) `agent.ctx.get('compaction', false)` — for hosts whose agent context inherits the realm. (`realm: 'agent'`)
    *  (c) host `ctx.get('compaction', false)` — for compositions exposing compaction on the host. (`realm: 'host'`)
    * Returns `{ source, instance, realm }` (or `{ source: undefined, instance: undefined, failedRealm }` when none resolves).
@@ -1637,7 +1659,7 @@ export function mount(ctx, config, options = {}) {
           const inst = unwrapTraceable(svc)
           if (inst !== null && typeof inst === 'object') {
             const fiberState = inst.ctx?.fiber?.state
-            const fiberActive = typeof fiberState !== 'number' || fiberState === 2
+            const fiberActive = typeof fiberState !== 'number' || fiberState === 2 || fiberState === 1
             if (fiberActive && methods.some(name => typeof inst[name] === 'function')) {
               return { source: svc, instance: inst, realm: 'preset' }
             }
@@ -1672,21 +1694,62 @@ export function mount(ctx, config, options = {}) {
    * and wraps per instance. One `armed` row per newly wrapped instance with
    * `meta.realm` (`preset` / `agent` / `host`) and `detail.realm` set to that
    * realm; a matched session gets one `failed` row per reason while unarmed.
+   * Before resolving, sweeps wrapped instances whose provider fiber reached an
+   * inactive/terminal state (`state` in {0, 3, 4}: PENDING after completed unload,
+   * FAILED, DISPOSED — disposers have run) as `service-disposed`. LOADING (`1`),
+   * ACTIVE (`2`) and UNLOADING (`5`) are skipped: during UNLOADING old listeners
+   * can still be in the event chain until disposers finish, so the old instance
+   * must stay wrapped until unload completes (and then lands in 3 / 4 / 0 and is
+   * swept). Next, an identity-free same-realm replacement probe retires wrapped
+   * instances that are ACTIVE (`2` / non-numeric state) whose own realm's
+   * `ctx.get('compaction', false)` now resolves to a DIFFERENT instance (in-place
+   * fiber restart replaced the store slot) as `service-replaced`. Coexisting preset
+   * generations in separate isolate realms each resolve to themselves and are
+   * never retired by another generation's agent; the host `hostTarget` check also
+   * remains (`markLost` is a no-op on already-forgotten instances).
    */
   function healCompactionGuard(agent, trigger = 'pre-step') {
     try {
       if (disposed || get().compaction?.block !== true) return
+      for (const inst of [...liveInstances]) {
+        const fiberState = inst?.ctx?.fiber?.state
+        // Cordis Fiber states: 0 PENDING, 1 LOADING, 2 ACTIVE, 3 FAILED, 4 DISPOSED, 5 UNLOADING.
+        // 3/4/0 are post-unload inactive/terminal states (listeners disposed); 5 UNLOADING
+        // still has its old listeners in flight, so only sweep 0, 3 and 4 (never 5).
+        if (fiberState === 0 || fiberState === 3 || fiberState === 4) {
+          markLost('service-disposed', inst, wrapped.get(inst)?.realm ?? 'host')
+        }
+      }
+      // Same-realm replacement (e.g. in-place `fiber.restart()` on one provider fiber): old O and
+      // new N share `inst.ctx`, so once the fiber is ACTIVE again O.ctx.get resolves N (store slot
+      // moved) and O is retired here instead of leaking forever. Coexisting generations live in
+      // distinct isolate realms where `inst.ctx.get` returns each instance's own slot owner (`inst`).
+      for (const inst of [...liveInstances]) {
+        const fiberState = inst?.ctx?.fiber?.state
+        // Only probe ACTIVE (2) / non-numeric states: never touch instances in LOADING (1) or UNLOADING (5).
+        if (typeof fiberState === 'number' && fiberState !== 2) continue
+        if (typeof inst?.ctx?.get !== 'function') continue
+        let current
+        try {
+          current = unwrapTraceable(inst.ctx.get('compaction', false))
+        } catch {
+          continue // lookup failed — cannot tell whether replaced, leave the wrap untouched
+        }
+        if (current !== null && typeof current === 'object' && current !== inst) {
+          markLost('service-replaced', inst, wrapped.get(inst)?.realm ?? 'host')
+        }
+      }
       const resolved = resolveAgentEngine(agent)
       if (resolved.source === undefined || resolved.instance === undefined) {
-        // Keep `detail.host` / `lastWrapFailure` current for the missing host plane.
+        // Keep `detail.host` current for the missing host plane.
         healHostCompaction(trigger, agent, undefined)
         if (!compactionWrap.engine) compactionWrap.detail.realm = null
-        reportHealFailed(agent, resolved.failedRealm ?? 'host')
+        reportHealFailed(agent, resolved.failedRealm ?? 'host', 'engine-unavailable')
         return
       }
       const { source, instance, realm } = resolved
       if (realm === 'host' && hostTarget !== null && hostTarget !== instance && liveInstances.has(hostTarget)) {
-        markLost('service-replaced', hostTarget)
+        markLost('service-replaced', hostTarget, 'host')
       }
       if (isInstanceWrapped(instance)) {
         compactionWrap.detail.lastError = null // this agent IS protected
@@ -1699,21 +1762,19 @@ export function mount(ctx, config, options = {}) {
         }
         return
       }
-      const healedBefore = compactionWrap.detail.healed
-      const wrappedOk = ensureCompactionWrap(source)
-      if (wrappedOk && compactionWrap.detail.healed === healedBefore) compactionWrap.detail.healed++
-      if (wrappedOk) {
-        recordCompactionGuard({ state: 'armed', trigger, agent, realm })
+      const attempt = ensureCompactionWrap(source, realm)
+      if (attempt.ok) {
         compactionWrap.detail.realm = realm
         compactionWrap.detail.lastError = null
         if (realm === 'host') {
           hostTarget = instance
           compactionWrap.detail.host = 'armed'
         }
+        recordCompactionGuard({ state: 'armed', trigger, agent, realm })
       }
       if (realm !== 'host') healHostCompaction(trigger, agent, instance)
-      if (wrappedOk && isInstanceWrapped(instance)) return
-      reportHealFailed(agent, realm)
+      if (attempt.ok && isInstanceWrapped(instance)) return
+      reportHealFailed(agent, realm, attempt.reason ?? 'engine-unavailable')
     } catch (error) {
       safeWarn(ctx, 'session-relay: compaction guard heal failed', error)
     }
@@ -1743,7 +1804,7 @@ export function mount(ctx, config, options = {}) {
         try {
           const inst = unwrapTraceable(cCtx.compaction)
           const wasWrapped = isInstanceWrapped(inst)
-          if (!ensureCompactionWrap(cCtx.compaction)) {
+          if (!ensureCompactionWrap(cCtx.compaction).ok) {
             const wasLive = liveInstances.has(inst)
             if (wasLive || hostTarget === inst) markLost('inject-reload', inst)
             if (!wasWrapped && liveInstances.size === 0) compactionWrap.detail.level = null
@@ -1793,7 +1854,7 @@ export function mount(ctx, config, options = {}) {
       } else {
         const inst = unwrapTraceable(value)
         const wasWrapped = isInstanceWrapped(inst)
-        if (ensureCompactionWrap(value)) {
+        if (ensureCompactionWrap(value).ok) {
           hostTarget = inst
           compactionWrap.detail.host = 'armed'
           compactionWrap.detail.lastError = null
@@ -3261,6 +3322,8 @@ export function mount(ctx, config, options = {}) {
     // P2-5): an embedder that calls `dispose()` directly, without unloading
     // the cordis fiber, must not leave the guard running on the engine.
     const hadLive = liveInstances.size > 0
+    const disposeRealms = new Set()
+    for (const record of liveWraps) disposeRealms.add(record?.realm ?? 'host')
     for (const record of liveWraps) {
       try {
         record.restore()
@@ -3279,7 +3342,10 @@ export function mount(ctx, config, options = {}) {
     if (hadLive) {
       compactionWrap.detail.lostAt = now()
       compactionWrap.detail.lostReason = 'dispose'
-      recordCompactionGuard({ state: 'lost', reason: 'dispose', realm: 'host' })
+      // `lost{dispose}` meta.realm: the common realm when every live wrap shares one realm;
+      // omitted (`undefined`) when wrapped instances span multiple realms (global teardown).
+      const realm = disposeRealms.size === 1 ? disposeRealms.values().next().value : undefined
+      recordCompactionGuard({ state: 'lost', reason: 'dispose', realm })
     }
     try {
       stats.flush()
