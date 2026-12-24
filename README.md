@@ -187,7 +187,7 @@ glm-5.4 的消息预算 446,464（512k − 65,536 输出预留）——若供应
   **排在宿主监听器之前**（全程透明：不改 `payload` 或返回值，只调一次 `next()`，异常内部吞掉），才能在丢失后的第一步、在后端调用 `compactIfNeeded`
   之前把引擎重新包好；主监听器开头也保留一次内联 `healCompactionGuard`（已就位时是空操作）。`internal/service` 仍负责引擎重载时的重包。
   自愈优先经 `agentPresets.serviceFor(agent, 'compaction')`，再回退 `agent.ctx.get('compaction', false)`、宿主 `ctx.get('compaction', false)` 即时包裹尚未包装的引擎实例（`ensureCompactionWrap` 按实例判重、不注册 cordis effect，统一在 `dispose()` 还原全部 `liveWraps` 并记 `dispose`）。
-  已就位时还会比对当前服务实例是否仍是包装所在实例（实例被直接替换而没发注销事件时记 `lost`、`reason: 'service-replaced'` 后重包）。
+  已就位时还会比对**宿主平面**的服务实例是否仍是包装所在实例（实例被直接替换而没发注销事件时记 `lost`、`reason: 'service-replaced'` 后重包）。preset 域内的引擎被重载换新时，新实例在该 agent 下一步被包装，旧实例的包装记录要到插件卸载才释放（`engines` 可能多计 1，不写 `lost` 行——已知遗留，不影响拦截）。
   丢失与重新就位都写 `compaction_guard` 台账行（`state` 为 `lost` / `armed` / `failed`，`armed` / `failed` 行带 `meta.realm`：`preset` 表示经 `agentPresets.serviceFor` 找到 preset 引擎、`agent` 表示回退 `agent.ctx.get` 包装、`host` 表示宿主平面）；受保护的命中会话自愈失败时按会话 × 原因只写一条
   `failed` 并告警一次，下一步继续重试，重新接上时 `detail.healed` 递增。面板概览显示 `engine: true (engines: N)` 或 `engine: false — <lastError / lostReason / inject>`，
   台账可筛选「拦截守卫」。

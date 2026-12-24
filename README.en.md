@@ -221,8 +221,9 @@ to the line that actually fires, move all three lines **below the capped line 38
   engine before the host calls `compactIfNeeded` on the very first step after a loss. The main listeners also keep an inline `healCompactionGuard`
   (a no-op while armed). `internal/service` still covers engine reloads. Heal wraps any unwrapped live instance immediately via `agentPresets.serviceFor(agent, 'compaction')` first, then `agent.ctx.get('compaction', false)` and host `ctx.get('compaction', false)`
   (`ensureCompactionWrap` dedupes per instance, no cordis effect of its own — all wraps are restored on `dispose()`, recorded as `lost` with reason `dispose`), and while
-  armed compares the live `compaction` instance each step (if swapped without a service-unset event, marks `lost` with `reason: 'service-replaced'`
-  and re-wraps). Losses (`inject-cleanup` / `service-unset` / `dispose` / `inject-reload` / `service-replaced`) and re-arms are recorded as
+  armed compares the **host-plane** `compaction` instance each step (if swapped without a service-unset event, marks `lost` with `reason: 'service-replaced'`
+  and re-wraps). A preset realm whose engine is reloaded gets its new instance wrapped on that agent's next step; the old instance's record is
+  released only when the plugin unloads (`engines` may over-count by 1, no `lost` row — known leftover, blocking is unaffected). Losses (`inject-cleanup` / `service-unset` / `dispose` / `inject-reload` / `service-replaced`) and re-arms are recorded as
   `compaction_guard` ledger rows (`state`: `lost` / `armed` / `failed`); when healing fails for a protected matched session, at most one `failed`
   row is written per session × reason with one warning, and the next step retries. Re-arming after a loss increments `detail.healed`. The overview
   shows `engine: true (engines: N)` or `engine: false — <lastError ?? lostReason ?? inject>`, and the ledger filters by "Compaction guard". `detail` fields:

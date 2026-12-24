@@ -42,4 +42,4 @@
 ## 6. 发布后提醒（交用户 / 新会话）
 
 - 线上阈值 380k/400k/430k（07:33:34 改）与政策 §1 的 430k/450k/480k 不一致；`relay_status.budget` 在 glm-5.4 会话上为 `null`，`relay_due` 退回 `thresholdTokens`（现 400k）触发。见 handoff §4。
-- R3/R4 遗留 P2×2 + P3×3（`RELEASE_0.7.6_NOTES.md`「已知遗留」），新会话第二件事。
+- R3/R4 遗留 P2×2 + P3×3（`RELEASE_0.7.6_NOTES.md`「已知遗留」，逐条与回执 R3/R4 对齐），新会话第二件事。
