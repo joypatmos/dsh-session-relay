@@ -312,13 +312,14 @@ const BINARY_EXTENSION = /\.(?:zst|zstd|gz|tgz|tar|zip|png|jpe?g|gif|webp|ico|pd
 /**
  * Every regular file below `root` as a package-relative POSIX path, in a
  * stable order. Symbolic links are not followed, `.git` and `node_modules`
- * are not entered.
+ * are not entered; a `.git` *file* (a linked worktree's gitdir pointer,
+ * which names an absolute host path) is skipped just the same.
  */
 export function listFiles(root = ROOT, dir = root, prefix = '', out = []) {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (entry.isDirectory()) {
       if (!SKIPPED_DIRS.has(entry.name)) listFiles(root, join(dir, entry.name), `${prefix}${entry.name}/`, out)
-    } else if (entry.isFile()) {
+    } else if (entry.isFile() && !SKIPPED_DIRS.has(entry.name)) {
       out.push(prefix + entry.name)
     }
   }
