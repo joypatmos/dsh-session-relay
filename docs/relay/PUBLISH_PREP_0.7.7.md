@@ -23,7 +23,7 @@
   PASS  hygiene 152 text files scanned, 0 findings
   OK
   ```
-  **hygiene 的 152 是主工作树实测值**（含工作树既有未跟踪的 `docs/relay/` 历史文件与本次 2 份新文档）；按 `git ls-files` 跟踪文件 + 本次 2 份新文档模拟干净 checkout 实测为 **116 个文本文件、0 findings**（干净 checkout 以当时实测为准，finding 均为 0）。`scripts/check.mjs` 自 `56d9a78` 起也跳过 `.git` **文件**（linked worktree 的 gitdir 指针）。
+  **hygiene 的 152 是主工作树实测值**（含工作树既有未跟踪的 `docs/relay/` 历史文件与本次 2 份新文档）；按 `git ls-files` 跟踪文件 + 本次 2 份新文档模拟干净 checkout 的 hygiene 实测为 **107 个文本文件、0 findings**（`git ls-files` 的 116 个跟踪文本文件中，`test/vendor/node_modules` 内 9 个被 `scripts/check.mjs` 的 `SKIPPED_DIRS` 跳过；干净 checkout 以当时实测为准）。`scripts/check.mjs` 自 `56d9a78` 起也跳过 `.git` **文件**（linked worktree 的 gitdir 指针）。
   **本次不需要 `--ignore-scripts` 绕过 prepack**：hygiene 全绿，下方 `npm pack --dry-run`（未加 `--ignore-scripts`）已经过 `prepack`（`npm run check`）实测退出码 0。
 - `npm pack --dry-run`（dry-run 未生成 `.tgz` 文件，仓库内无残留 tarball）：文件名 `joypatmos-dsh-session-relay-0.7.7.tgz`，**26 文件**，**338,976 字节**（packed size；`unpackedSize` 1,096,944 字节）。dry-run JSON 报的 `shasum` `7d05996993bb3cdd2906d1e444051b191676ab29`、integrity `sha512-BtYfr2v1dqrB26dMffSTPQmPlBAvEtM/iEOM05FvkDwfgHonTLI0C0yr0944Xy7Vz3uup2WG/pUz7GhNJfoIGg==`（以正式发布时实测输出为准）。与 0.7.6 同为 26 个文件。
 - 发布包 hygiene：**发布前由 lead/复核方实测**（解包后对发布包内文件逐个跑 `scanText` 确认 0 findings，并确认无 `test/vendor` 等测试副本）。`test/`、`scripts/`、`docs/relay/`、`docs/PLAN.md` 均不在 `package.json` `files` 中，不进发布包（`test/packaging.test.mjs` 已钉住）。

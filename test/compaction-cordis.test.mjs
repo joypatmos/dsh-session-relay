@@ -21,7 +21,7 @@
  * stays PENDING, and `agentPresets.serviceFor` resolves and wraps the preset
  * engine (`realm: 'preset'`). Case 10 covers fallback (b) via `agent.ctx.get`
  * when `serviceFor` resolves nothing, and case 11 covers `serviceFor` returning a torn-down
- * provider fiber (state !== 2 → not wrapped, one `failed{realm: 'preset'}` row).
+ * provider fiber in a terminal state (not ACTIVE 2 / LOADING 1 → not wrapped, one `failed{realm: 'preset'}` row).
  * Case 12 pins per-attempt failure reasons on a frozen preset engine with an empty
  * host plane (`failed` reason/`error`/`detail.lastError` never clobbered by host
  * `engine-unavailable`). Cases 13–16 pin terminal-provider cleanup (`service-disposed`
@@ -722,8 +722,8 @@ test('cordis: fallback (b) via agent.ctx.get wraps an isolated realm engine when
   assert.equal(env.guardRows().filter(row => row.meta?.state === 'armed' && row.meta?.realm === 'agent').length, 2, 'exactly two realm armed rows (one per instance)')
 })
 
-// 11. `agentPresets.serviceFor` returns an engine whose providing fiber has been torn down (not ACTIVE,
-//     state !== 2): the guard must NOT wrap that stale instance and records one `failed{realm: 'preset'}` row.
+// 11. `agentPresets.serviceFor` returns an engine whose providing fiber has been torn down (terminal
+//     state 4 DISPOSED; only ACTIVE 2 and LOADING 1 are accepted): the guard must NOT wrap that stale instance and records one `failed{realm: 'preset'}` row.
 test('cordis: serviceFor returning a torn-down preset provider is not wrapped and records one failed row (realm preset)', async (t) => {
   const env = createEnv(t)
   const preset = await env.mountPresetEngine({ presetId: 'preset-torn', preStepHook: true })
