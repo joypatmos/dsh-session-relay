@@ -43,3 +43,13 @@
 
 - 线上阈值 380k/400k/430k（07:33:34 改）与政策 §1 的 430k/450k/480k 不一致；`relay_status.budget` 在 glm-5.4 会话上为 `null`，`relay_due` 退回 `thresholdTokens`（现 400k）触发。见 handoff §4。
 - R3/R4 遗留 P2×2 + P3×3（`RELEASE_0.7.6_NOTES.md`「已知遗留」，逐条与回执 R3/R4 对齐），新会话第二件事。
+
+## 4.1 执行记录（12-24，用户逐步批准：push → tag → publish）
+
+- **push**：`git push origin main` → `eacefef..9a96013`（5 个提交：569a477 / 796fefb / 8f2e6c5 / 5add418 / 9a96013）。发布复核 deepseek READY（P0–P2 为 0，P3×2 纯文档修正为 `9a96013`，回执 `docs/relay/RELEASE_0.7.6_PUBLISH_FLASH_REVIEW.md`）。
+- **tag**：`v0.7.6` → `9a960139aa0c4f6c16424bc4a3a4167c9354bd02`（annotated），`git push origin v0.7.6` → `[new tag]`。
+- **publish**：`npm publish --access public` 在 `9a96013`（工作树干净），`prepack` 跑 `npm run check` 全绿。npm 输出：26 文件，328.8 kB，shasum `a4067106e145e56417cc07b5e7712d88125921dc`，integrity `sha512-+lF7lPBQ…`，`+ @joypatmos/dsh-session-relay@0.7.6`。
+- **registry 核验**（直打端点）：`dist-tags.latest` 在发布后约 2.5–3 分钟切到 0.7.6（0.7.5 时为 90 s）；`versions['0.7.6'].dist.shasum` = `a4067106…`（与本地一致）、`fileCount` = 26、`unpackedSize` 1,070,848、`time['0.7.6']` = 2026-12-24T00:23:21.384Z。
+  版本文档与 tarball 的 CDN 边缘在其后仍 404 了数分钟（与 0.7.5 发布记录同一 CDN 现象）；**以真实安装为判据**：`npm install @joypatmos/dsh-session-relay@0.7.6 --ignore-scripts` 在干净目录一次成功，装到 0.7.6，`index.js` 含 `serviceFor(agent, 'compaction')` 与 prepend 钩子，无 `test/vendor` 泄漏。
+- 发布后 sha256（含 P3 文档修正的包）：`0e4c9f9bc21fa0f48cc9537b993dec23185653ebb6b423d44cc6867e38c36215`（§2 的 `cd256199…` 为修正前预检值，以本行为准）。
+- GitHub Release 未做（用户未提，与 0.7.4 / 0.7.5 一致）。
