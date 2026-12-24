@@ -76,3 +76,29 @@ relay 在宿主平面看不见该服务（inject fiber 永远 PENDING、`ctx.get
 
 复核方自测：`npm test` 487/487；`npm run check` 全 PASS、hygiene 143 文件 0 发现。
 
+## 第 4 轮复核（绑定 commit 8f2e6c5）— READY（P0=0，P1=0，P2=2 遗留，P3=4）
+
+被审：`8f2e6c5`——`resolveAgentEngine(agent)` 三级解析：(a) `ctx.get('agentPresets', false).serviceFor(agent, 'compaction')`（校验提供者 fiber ACTIVE + 至少一个压缩方法）→ (b) `agent.ctx.get('compaction')` → (c) 宿主平面；`meta.realm` / `detail.realm` = `preset | agent | host`；vendored `@deepseek-ai/dsh-scope`，测试复刻真实拓扑（`createScope` + `bindScopeParent`，引擎在 preset 子树的 `isolate('compaction')` realm 内，fake `agentPresets` 按 DSH 原样实现 `generationFor` / `serviceFor` / `serviceForMount` / `withinFiber`）。
+
+复核方核验：**拦截器能在真实 DSH 上就位**——`agent.ctx` 由 `createScope(loopCtx, this)` 产生并经 `bindScopeParent` 绑定，`generationFor(agent.ctx)` 能解析，`serviceFor` 找到 preset 域内引擎；`agentPresets` 是宿主平面服务且在 web-app bundle 中启用。用真实 cordis 探针证实：`ctx.get('agentPresets').serviceFor` 返回 traceable 代理、`unwrapTraceable`（index.js:1637）正确解包；prepend 的自愈钩子在作用域分发下先于 preset 引擎自己的 pre-step 钩子执行。
+
+遗留（R3 已有，交 handoff §3）：P2-1 共享 `lastWrapFailure` 被宿主探针覆盖；P2-2 preset 换引擎后旧实例永不遗忘。P3×4 含 `healed` 首次附着递增、`armed` 行携带旧 `error`、文档表述、行号漂移。
+
+复核方自测：`npm test` 489/489；`npm run check` OK。
+
+```yaml
+verdict: READY
+p0: 0
+p1: 0
+p2: 2
+commit: 8f2e6c5
+```
+
+## 上线记录（12-24）
+
+- 07:17 用户批准重挂载 → 第 3 轮代码，诊断出 `inject:'pending'` / `engine-unavailable`（结构性根因）。
+- 07:33:34 用户改配置（阈值 380k/400k/430k）触发重挂载 → 第 5 轮代码，线上证伪 `agent.ctx.get` 路径（`attempts:0`）。
+- **07:54 用户批准重挂载 → `8f2e6c5` 在线上**：`relay_status.compaction = { engine:true, engines:1, methods:[compactIfNeeded, compactPressure, compactRegion], detail:{ realm:'preset', inject:'pending', host:'engine-unavailable', lastError:null, healed:1 } }`，
+  台账 `compaction_guard{ state:'armed', trigger:'pre-step', realm:'preset' }`（07:54:01），无 `lost` 行；本会话决策规则第 5 条自此渲染为「DSH 的自动压缩已被插件拦截」。
+  **待观察**：matched 会话首次到线时出现 `compaction_blocked`（而非新的 `compaction/start`）与 `relay_due`——这是修复的最终验证。
+
