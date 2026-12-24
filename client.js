@@ -123,6 +123,7 @@ window.__ModuleLoader__.load({
       reviewers: {
         strategy: 'first-available',
         effort: 'high',
+        enforce: true,
         candidates: [
           { id: 'kimi-a/k3.1-pro', provider: 'kimi-a', model: 'k3.1-pro', label: 'Kimi A · K3.1 Pro', enabled: true },
           { id: 'kimi-b/k3.1-pro', provider: 'kimi-b', model: 'k3.1-pro', label: 'Kimi B · K3.1 Pro', enabled: true },
@@ -158,7 +159,7 @@ window.__ModuleLoader__.load({
     ]
     /** Nested groups the panel edits, with the keys inside each group. */
     const EDIT_GROUPS = Object.freeze({
-      reviewers: ['strategy', 'effort', 'candidates'],
+      reviewers: ['strategy', 'effort', 'enforce', 'candidates'],
       lead: ['strategy', 'candidates'],
       worker: ['enabled', 'effort', 'candidates'],
       decision: ['enabled', 'enforce'],
@@ -1028,6 +1029,8 @@ window.__ModuleLoader__.load({
       'settings.rangeHint': '{min} – {max} 的整数',
       'settings.reviewers': '复核方候选',
       'settings.reviewersHint': '按顺序列出候选。lead 通过 relay_reviewers 工具选定其中之一来创建复核子代理；这里不会发起任何真实调用。',
+      'reviewers.enforceTitle': '链外复核方拒绝提权',
+      'reviewers.enforceHint': '审批门禁只接受当前链中已启用的候选：审批记录或回执终审块里的 reviewer 是链外 / 已禁用模型时，下一会话不自动提权，须用链内候选重新复核；关闭后退回只校验字节绑定',
       'reviewers.strategy': '选择策略',
       'reviewers.strategyFirstAvailable': '任意已注册（自动探测）',
       'reviewers.strategyPriority': '固定优先级',
@@ -1460,6 +1463,8 @@ window.__ModuleLoader__.load({
       'settings.rangeHint': 'Integer between {min} and {max}',
       'settings.reviewers': 'Reviewer candidates',
       'settings.reviewersHint': 'Candidates in order. The lead picks one through the relay_reviewers tool to create the review subagent; nothing here makes a real request.',
+      'reviewers.enforceTitle': 'Refuse off-chain reviewers',
+      'reviewers.enforceHint': 'The approval gate accepts only the enabled candidates of this chain: when the approval record or the receipt block names a model outside the chain or disabled, the next session is not auto-granted and the review has to be redone on the chain; off restores the byte-binding checks alone',
       'reviewers.strategy': 'Strategy',
       'reviewers.strategyFirstAvailable': 'Any registered (auto probe)',
       'reviewers.strategyPriority': 'Fixed priority',
@@ -3714,7 +3719,7 @@ window.__ModuleLoader__.load({
               : t(`${prefix}.probeHint`)))
     }
 
-    function ReviewerCard({ reviewers, probe, cached, reviewersDirty, groupIssues, form, formError, canAdd, probing, t, locale, onToggle, onMove, onRemove, onStrategy, onEffort, onProbe, onForm, onAdd }) {
+    function ReviewerCard({ reviewers, probe, cached, reviewersDirty, groupIssues, form, formError, canAdd, probing, t, locale, onToggle, onMove, onRemove, onStrategy, onEffort, onEnforce, onProbe, onForm, onAdd }) {
       const candidates = Array.isArray(reviewers.candidates) ? reviewers.candidates : []
       const cacheById = new Map((Array.isArray(cached) ? cached : []).map(entry => [entry?.id, entry]))
       const probedById = probedByIdOf(probeDataOf(probe))
@@ -3759,6 +3764,13 @@ window.__ModuleLoader__.load({
               effortKnown ? null : h('option', { value: reviewers.effort }, reviewers.effort),
               EFFORTS.map(effort => h('option', { key: effort, value: effort }, t(EFFORT_LABEL_KEYS[effort])))),
             h('span', { className: 'sr-hint', id: 'sr-effort-hint' }, t('reviewers.effortHint')))),
+        h(SwitchRow, {
+          id: 'sr-reviewers-enforce',
+          checked: reviewers.enforce !== false,
+          onChange: onEnforce,
+          title: t('reviewers.enforceTitle'),
+          hint: t('reviewers.enforceHint'),
+        }),
         h('div', { className: 'sr-note', role: 'note' },
           h('span', { 'aria-hidden': true }, 'ℹ'),
           h('span', null, t('reviewers.semantics'))),
@@ -5374,6 +5386,7 @@ window.__ModuleLoader__.load({
               onRemove: removeCandidate,
               onStrategy: setStrategy,
               onEffort: setEffort,
+              onEnforce: value => setGroupField('reviewers', 'enforce', value),
               onProbe: () => { void probe('reviewers') },
               onForm: setFormValue,
               onAdd: addCandidate,

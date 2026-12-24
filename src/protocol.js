@@ -428,8 +428,10 @@ function number(value) {
  * `worker` is the optional command-chain worker (the model the lead hands the
  * main implementation to). `budget` is set when the hard line was capped by
  * the routed model's message budget (no-compaction mode): `{ budget, line }`.
+ * `reviewerEnforce` (default on) adds the sentence that the approval gate
+ * refuses a reviewer outside the enabled chain.
  */
-export function buildRelayDueMessage({ pressure, thresholds, policyPath, reviewerLines, worker = null, emergency = false, relayTool = false, budget = null, id }) {
+export function buildRelayDueMessage({ pressure, thresholds, policyPath, reviewerLines, worker = null, emergency = false, relayTool = false, budget = null, id, reviewerEnforce = true }) {
   const soft = number(thresholds?.soft)
   const hard = number(thresholds?.hard)
   const urgent = number(thresholds?.emergency)
@@ -459,6 +461,9 @@ export function buildRelayDueMessage({ pressure, thresholds, policyPath, reviewe
     + '复核方（当前生效链，按策略排序；「目录可见」仅表示模型目录已登记，未验证额度/凭据）：\n'
     + (reviewers || '  （无已启用的复核方候选）')
     + '\n先调用 relay_reviewers(action=pick) 选定本次复核方，再用该 provider/model 创建只读复核子代理；在 handoff/台账登记实际复核方。'
+    + (reviewerEnforce
+      ? '审批门禁只接受当前链中已启用的候选：审批记录与回执终审块的 reviewer 若是链外或已禁用的模型（例如拿干活模型来复核），下一会话不会自动提权，必须用链内候选重新复核。'
+      : '')
     + (worker === null || worker === undefined
       ? ''
       : `\n分工（Lead 指挥链）：主力实现交给干活子代理 ${worker.label}（${worker.provider}/${worker.model}，effort=${worker.effort}）；`
@@ -537,17 +542,28 @@ function labelOf(path) {
  * `relay_due`. "Denied auto-grant" is not "denied execution": the session keeps
  * its default preset and the notice says so.
  *
- * @param {{ handoff?: string, sha?: string, reasons?: Array<{code: string, message: string}> }} options
+ * @param {{ handoff?: string, sha?: string, reasons?: Array<{code: string, message: string}>, reviewerEnforce?: boolean }} options
+ *   `reviewerEnforce` (default true) includes the reviewer-chain sentence in
+ *   the hard requirements; pass `cfg.reviewers.enforce !== false` so a gate
+ *   denied for another reason with `enforce: false` does not state a chain rule.
  */
-export function buildHandoffGateMessage({ handoff, sha, reasons }) {
-  const list = (Array.isArray(reasons) ? reasons : []).slice(0, 3).map(item => `  - ${item.message}`)
-  const more = Array.isArray(reasons) && reasons.length > 3 ? `\n  （另有 ${reasons.length - 3} 项）` : ''
+export function buildHandoffGateMessage({ handoff, sha, reasons, reviewerEnforce = true }) {
+  const chainCodes = ['approval-reviewer-not-in-chain', 'approval-reviewer-disabled', 'review-reviewer-not-in-chain', 'review-reviewer-mismatch']
+  const allReasons = Array.isArray(reasons) ? reasons : []
+  const rank = item => {
+    const index = chainCodes.indexOf(item?.code)
+    return index === -1 ? chainCodes.length : index
+  }
+  const ordered = [...allReasons].sort((left, right) => rank(left) - rank(right))
+  const list = ordered.slice(0, 3).map(item => `  - ${item.message}`)
+  const more = allReasons.length > 3 ? `\n  （另有 ${allReasons.length - 3} 项）` : ''
   const text = `${HANDOFF_GATE_MARKER} bootstrap 审批门禁未通过：自动提权已拒绝（deny auto-grant；这不代表禁止执行，本会话仍按默认权限运行）。\n`
     + `交接文件：${labelOf(handoff)}（sha256 ${String(sha ?? '').slice(0, 12)}…）\n`
     + `原因：\n${list.join('\n')}${more}\n`
     + '下一步：不要继续原任务；修复 handoff / 复核回执 / 审批记录后，先在当前会话运行 relay_handoff_check 预检，通过再重新排程，或请用户手工授权。\n'
     + '硬性要求：审批记录含 review_file 与完整 review_sha256；复核回执含被审 handoff 的完整 sha256，'
-    + '且最后一个 ```yaml 代码块为 verdict: READY、p0: 0。'
+    + '且最后一个 ```yaml 代码块为 verdict: READY、p0: 0'
+    + (reviewerEnforce ? '；reviewer 必须是 relay_reviewers 列出的已启用候选，审批记录与回执终审块写同一个。' : '。')
   return {
     id: randomUUID(),
     role: 'user',

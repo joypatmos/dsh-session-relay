@@ -70,6 +70,87 @@ export function resolveReviewer(reviewer, candidates) {
   return { provider: null, model: text }
 }
 
+/**
+ * Resolve a free-form reviewer string to the candidates of the chain it can
+ * name, in order:
+ *
+ * 1. exact candidate `id` match (`primary`, or a default `provider/model` id);
+ * 2. `provider/model` split at the first `/` (provider and model compared
+ *    case-insensitively), when any candidate matches that pair;
+ * 3. the whole string as a bare model name (case-insensitive) — which also
+ *    covers model ids that themselves contain `/`, such as
+ *    `meta-llama/llama-3.3-70b` or `openrouter/meta-llama/llama-3.3-70b`.
+ *
+ * @param {string} text reviewer string (from an approval record or a receipt)
+ * @param {object[]|object} candidates normalized/raw candidate array, or a `reviewers` config block
+ * @returns {object[]} the matched candidates (empty when none match)
+ */
+export function parseReviewerName(text, candidates) {
+  const list = Array.isArray(candidates) ? normalizeCandidates({ candidates }) : normalizeCandidates(candidates)
+  const value = typeof text === 'string' ? text.trim() : ''
+  if (value === '') return []
+  const byId = list.filter(candidate => candidate.id === value)
+  if (byId.length > 0) return byId
+  const slash = value.indexOf('/')
+  if (slash > 0 && slash < value.length - 1) {
+    const provider = value.slice(0, slash).toLowerCase()
+    const model = value.slice(slash + 1).toLowerCase()
+    const byPair = list.filter(candidate => candidate.provider.toLowerCase() === provider && candidate.model.toLowerCase() === model)
+    if (byPair.length > 0) return byPair
+  }
+  const bareModel = value.toLowerCase()
+  return list.filter(candidate => candidate.model.toLowerCase() === bareModel)
+}
+
+/** Enabled chain candidates as `provider/model` joined by `、`, or `无`. */
+export function enabledChainLabel(config) {
+  const enabled = normalizeCandidates(config).filter(candidate => candidate.enabled).map(candidate => `${candidate.provider}/${candidate.model}`)
+  return enabled.length > 0 ? enabled.join('、') : '无'
+}
+
+/**
+ * Binding check of a reviewer named by an approval record (or by the receipt's
+ * terminal block) against the configured chain — the rule the bootstrap gate
+ * enforces.
+ *
+ * Matching is deliberately generous where the chain is unambiguous and
+ * strict where it is not:
+ *
+ * - names resolve via `parseReviewerName` (exact `id`, then `provider/model`,
+ *   then the whole string as model id — provider and model case-insensitive);
+ * - a bare model name is on the chain when **any** matching candidate is
+ *   enabled — so `k3.2-flash` is fine while at least one account of that
+ *   model is enabled, and is refused once every matched account is disabled
+ *   (a `provider/model` spelling only matches that provider's candidates);
+ * - a chain without an enabled candidate has nothing to enforce: the result
+ *   is `enforced: false` and the gate stays with its byte-binding checks
+ *   (the config validator already refuses such a chain).
+ *
+ * @param {string} reviewer free-form reviewer string of the approval record
+ * @param {object} config the `reviewers` config block
+ * @returns {{ ok: boolean, enforced: boolean, reason: string, reviewer?: string, provider?: string|null, model?: string, candidate?: object }}
+ */
+export function checkReviewerChain(reviewer, config) {
+  const candidates = normalizeCandidates(config)
+  if (!candidates.some(candidate => candidate.enabled)) {
+    return { ok: true, enforced: false, reason: 'no-enabled-candidate' }
+  }
+  const text = typeof reviewer === 'string' ? reviewer.trim() : ''
+  if (text === '') return { ok: false, enforced: true, reason: 'reviewer-missing' }
+  const slash = text.indexOf('/')
+  const provider = slash > 0 && slash < text.length - 1 ? text.slice(0, slash) : null
+  const model = provider === null ? text : text.slice(slash + 1)
+  const matches = parseReviewerName(text, candidates)
+  if (matches.length === 0) {
+    return { ok: false, enforced: true, reason: 'reviewer-not-in-chain', reviewer: text, provider, model }
+  }
+  const enabledMatch = matches.find(candidate => candidate.enabled)
+  if (enabledMatch === undefined) {
+    return { ok: false, enforced: true, reason: 'reviewer-disabled', reviewer: text, provider, model, candidate: matches[0] }
+  }
+  return { ok: true, enforced: true, reason: 'reviewer-in-chain', reviewer: text, provider, model, candidate: enabledMatch }
+}
+
 export class ReviewerDirectory {
   /**
    * @param {{ listModels: (provider: string) => Promise<any>, listProviders?: () => any, now?: () => number, cacheMs?: number }} options
@@ -188,6 +269,7 @@ export class ReviewerDirectory {
       semantics: SEMANTICS,
       strategy: config?.strategy,
       effort: normalizeEffort(config?.effort),
+      enforce: config?.enforce !== false,
       probedAt: catalog.probedAt,
       providers: catalog.providers,
       candidates: this.describe(config, catalog),

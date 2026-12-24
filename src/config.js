@@ -102,6 +102,7 @@ export function defaultConfig() {
     reviewers: {
       strategy: 'first-available',
       effort: 'high',
+      enforce: true,
       candidates: [
         { id: 'kimi-a/k3.1-pro', provider: 'kimi-a', model: 'k3.1-pro', label: 'Kimi A · K3.1 Pro', enabled: true },
         { id: 'kimi-b/k3.1-pro', provider: 'kimi-b', model: 'k3.1-pro', label: 'Kimi B · K3.1 Pro', enabled: true },
@@ -325,14 +326,19 @@ function validateReviewers(value, error, warn) {
     error('reviewers.effort', 'enum', `reviewers.effort must be one of ${EFFORTS.join(', ')}`)
     strategyOk = false
   }
+  const enforce = typeof src.enforce === 'boolean' ? src.enforce : undefined
+  if (enforce === undefined) {
+    error('reviewers.enforce', 'not_boolean', 'reviewers.enforce must be a boolean')
+    strategyOk = false
+  }
   if (!strategyOk) return undefined
   if (!Array.isArray(value.candidates)) {
     if (value.candidates !== undefined) {
       error('reviewers.candidates', 'not_array', 'reviewers.candidates must be an array')
       return undefined
     }
-    // Only strategy/effort were supplied: keep the default candidates.
-    return { strategy: src.strategy, effort, candidates: clone(defaults.candidates) }
+    // Only strategy/effort/enforce were supplied: keep the default candidates.
+    return { strategy: src.strategy, effort, enforce, candidates: clone(defaults.candidates) }
   }
   if (value.candidates.length < 1 || value.candidates.length > LIMITS.maxCandidates) {
     error('reviewers.candidates', 'count', `reviewers.candidates must contain 1 to ${LIMITS.maxCandidates} entries`)
@@ -381,7 +387,7 @@ function validateReviewers(value, error, warn) {
     error('reviewers.candidates', 'none_enabled', 'at least one reviewer candidate must be enabled')
     return undefined
   }
-  return { strategy: src.strategy, effort, candidates }
+  return { strategy: src.strategy, effort, enforce, candidates }
 }
 
 /**
@@ -746,6 +752,7 @@ export function buildConfigSchema(Schema) {
   const Reviewers = Schema.object({
     strategy: Schema.union(STRATEGIES).default('first-available'),
     effort: Schema.union(EFFORTS).default('high'),
+    enforce: Schema.boolean().default(true).description('Refuse the bootstrap auto-grant when the approval record names a reviewer outside the enabled chain.'),
     candidates: Schema.array(Candidate).min(1).max(LIMITS.maxCandidates).default(defaultConfig().reviewers.candidates),
   })
   const LeadCandidate = Schema.object({

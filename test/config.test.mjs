@@ -32,6 +32,7 @@ test('defaults match the documented v0.2.0 values', () => {
   assert.deepEqual(config.reviewers, {
     strategy: 'first-available',
     effort: 'high',
+    enforce: true,
     candidates: [
       { id: 'kimi-a/k3.1-pro', provider: 'kimi-a', model: 'k3.1-pro', label: 'Kimi A · K3.1 Pro', enabled: true },
       { id: 'kimi-b/k3.1-pro', provider: 'kimi-b', model: 'k3.1-pro', label: 'Kimi B · K3.1 Pro', enabled: true },
@@ -138,6 +139,16 @@ test('reviewer strategy and effort are enums; effort is case-normalized', () => 
   assert.deepEqual(codes(validateConfig({ reviewers: { strategy: 'lottery', effort: 5 } })), ['reviewers.strategy:enum', 'reviewers.effort:enum'])
   assert.equal(validateConfig({ reviewers: { effort: ' MAX ' } }).config.reviewers.effort, 'max')
   assert.equal(validateConfig({ reviewers: { strategy: 'priority' } }).config.reviewers.strategy, 'priority')
+})
+
+test('reviewer enforce: on by default, a strict boolean, kept with and without a candidate list', () => {
+  assert.equal(validateConfig({}).config.reviewers.enforce, true)
+  assert.equal(validateConfig({ reviewers: { enforce: false } }).config.reviewers.enforce, false, 'strategy/effort-only patch keeps the default candidates and the flag')
+  const withCandidates = validateConfig({ reviewers: { enforce: false, candidates: [{ provider: 'ollama', model: 'deepseek-v4.1-flash:1214' }] } })
+  assert.equal(withCandidates.ok, true)
+  assert.equal(withCandidates.config.reviewers.enforce, false)
+  assert.deepEqual(codes(validateConfig({ reviewers: { enforce: 'yes' } })), ['reviewers.enforce:not_boolean'])
+  assert.deepEqual(codes(validateConfig({ reviewers: { enforce: 1 } })), ['reviewers.enforce:not_boolean'])
 })
 
 test('lead: strategy enum, per-route effort, CJK provider ids, at least one enabled', () => {

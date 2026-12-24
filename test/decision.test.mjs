@@ -15,7 +15,7 @@ import * as entry from '../index.js'
 import { buildConfigSchema, defaultConfig, isVolatileRef, sanitizeConfig, unwrapVolatile, validateAndMerge, validateConfig } from '../src/config.js'
 import {
   DECISION_MARKER, DECISION_SOURCE, FAILOVER_MARKER, RELAY_DUE_MARKER, RELAY_SOURCE,
-  alreadyInjected, buildDecisionRuleMessage, buildFailoverMessage, buildRelayDueMessage,
+  alreadyInjected, buildDecisionRuleMessage, buildFailoverMessage, buildHandoffGateMessage, buildRelayDueMessage,
   hasDecisionMessage, parseMeta, surfaceMessages, textOf,
 } from '../src/protocol.js'
 import { EVENT_KINDS } from '../src/stats.js'
@@ -246,6 +246,48 @@ test('alreadyInjected only recognises relay_due notices, never failover notices 
   assert.equal(alreadyInjected(withSpoof), false, 'non-RELAY_SOURCE text carrying RELAY_DUE_MARKER must not count as alreadyInjected')
 
   plugin.dispose()
+})
+
+test('reviewerEnforce toggles the reviewer-chain sentence in relay_due and handoff-gate notices (P1-2)', () => {
+  const chainRuleOfDue = /审批门禁只接受当前链中已启用的候选/
+  const chainRuleOfGate = /reviewer 必须是 relay_reviewers 列出的已启用候选，审批记录与回执终审块写同一个/
+  const dueBase = {
+    pressure: 257_335,
+    thresholds: { soft: 200_000, hard: 220_000, emergency: 250_000 },
+    policyPath: 'docs/SESSION_RELAY_POLICY.md',
+    reviewerLines: [],
+  }
+  assert.match(textOf(buildRelayDueMessage(dueBase)), chainRuleOfDue, 'reviewerEnforce defaults to on for relay_due')
+  assert.match(textOf(buildRelayDueMessage({ ...dueBase, reviewerEnforce: true })), chainRuleOfDue)
+  assert.doesNotMatch(textOf(buildRelayDueMessage({ ...dueBase, reviewerEnforce: false })), chainRuleOfDue)
+
+  const gateBase = { handoff: 'docs/relay/HANDOFF.md', sha: 'a'.repeat(64), reasons: [{ code: 'approval-verdict-not-ready', message: '审批记录的 verdict 必须是 READY' }] }
+  assert.match(textOf(buildHandoffGateMessage(gateBase)), chainRuleOfGate, 'reviewerEnforce defaults to on for the gate notice')
+  assert.match(textOf(buildHandoffGateMessage({ ...gateBase, reviewerEnforce: true })), chainRuleOfGate)
+  assert.doesNotMatch(textOf(buildHandoffGateMessage({ ...gateBase, reviewerEnforce: false })), chainRuleOfGate, 'enforce off: no chain hard requirement in the notice')
+  assert.match(textOf(buildHandoffGateMessage({ ...gateBase, reviewerEnforce: false })), /verdict: READY、p0: 0。/)
+})
+
+test('buildHandoffGateMessage shows chain reasons within the first three before non-chain reasons (R2 P2-1)', () => {
+  const reasons = [
+    { code: 'review-sha-mismatch', message: '非链原因一：回执 sha 不符' },
+    { code: 'review-handoff-sha-missing', message: '非链原因二：回执缺 handoff sha' },
+    { code: 'review-p0-not-zero', message: '非链原因三：p0 非零' },
+    { code: 'review-reviewer-not-in-chain', message: '链原因四：回执复核方不在已启用链内（已启用候选：ollama/deepseek-v4.1-flash:1214）' },
+    { code: 'approval-verdict-not-ready', message: '非链原因五：verdict 非 READY' },
+  ]
+  const text = textOf(buildHandoffGateMessage({ handoff: 'docs/relay/HANDOFF.md', sha: 'a'.repeat(64), reasons }))
+  assert.match(text, /链原因四：回执复核方不在已启用链内（已启用候选：ollama\/deepseek-v4\.1-flash:1214）/)
+  assert.match(text, /已启用候选：/)
+  assert.match(text, /（另有 2 项）/)
+  assert.match(text, /非链原因一/)
+  assert.match(text, /非链原因二/)
+  assert.doesNotMatch(text, /非链原因三/)
+  assert.doesNotMatch(text, /非链原因五/)
+  assert.deepEqual(reasons.map(item => item.code), [
+    'review-sha-mismatch', 'review-handoff-sha-missing', 'review-p0-not-zero',
+    'review-reviewer-not-in-chain', 'approval-verdict-not-ready',
+  ], 'input array order is not mutated')
 })
 
 // ---------------------------------------------------------------------------

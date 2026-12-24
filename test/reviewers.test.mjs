@@ -19,7 +19,7 @@ import { test } from 'node:test'
 import { validateConfig } from '../src/config.js'
 import { RELAY_DUE_MARKER } from '../src/protocol.js'
 import {
-  CATALOG_CACHE_MS, PICK_NOTE, SEMANTICS, ReviewerDirectory, effortsOf, modelEntriesOf, normalizeEffort, resolveReviewer,
+  CATALOG_CACHE_MS, PICK_NOTE, SEMANTICS, ReviewerDirectory, checkReviewerChain, effortsOf, enabledChainLabel, modelEntriesOf, normalizeEffort, parseReviewerName, resolveReviewer,
 } from '../src/reviewers.js'
 import { clock, demoConfig, makeAgent, makeCtx, modelInfo, mountPlugin, preStep, tempHome } from './helpers.mjs'
 
@@ -403,7 +403,8 @@ test('a successful pick is recorded as reviewer_pick and comes with the spawn hi
   assert.equal(result.ok, true)
   assert.equal(result.probed, false)
   assert.equal(result.catalogAvailable, true)
-  assert.match(result.next, /^Create the review subagent with provider "kimi-b", model "k3.1-pro", reasoningEffort "high", read-only\.$/)
+  assert.match(result.next, /^Create the review subagent with provider "kimi-b", model "k3.1-pro", reasoningEffort "high", read-only/)
+  assert.match(result.next, /approval gate only accepts this chain/, 'the hint names the chain rule while enforce is on')
   assert.equal(claims(result), false)
   assert.deepEqual(
     plugin.stats.recent({ limit: 100, kind: 'reviewer_pick' }).map(event => [event.kind, event.sessionId, event.cwd, event.workspaceId, event.provider, event.model, event.strategy, event.meta]),
@@ -420,6 +421,14 @@ test('a successful pick is recorded as reviewer_pick and comes with the spawn hi
   assert.match(byPriority.next, /provider "kimi-a"/)
   assert.equal(plugin.stats.recent({ limit: 1, kind: 'reviewer_pick' })[0].meta.catalogAvailable, 'null')
   assert.equal(plugin.stats.aggregate({ range: 'all' }).totals.reviewerPicks, 2)
+
+  // With enforce off the hint stops after the spawn instruction and the list
+  // reports the flag, so a reader never assumes a gate the host does not run.
+  await plugin.saveConfig({ reviewers: { strategy: 'priority', enforce: false } })
+  const unenforced = await tool.execute({ action: 'pick' }, { agent: own })
+  assert.match(unenforced.next, /^Create the review subagent with provider "kimi-a", model "k3.1-pro", reasoningEffort "high", read-only\.$/)
+  assert.equal((await tool.execute({ action: 'list' }, { agent: own })).enforce, false)
+  assert.equal((await tool.execute({ action: 'list' }, { agent: own })).strategy, 'priority')
 
   // Without an owning agent there is no session to attribute the pick to.
   const anonymous = await tool.execute({ action: 'pick' }, {})
@@ -493,3 +502,124 @@ test('resolveReviewer attributes an approval record to a provider/model pair', (
   assert.equal(resolveReviewer(undefined, []), null)
   assert.equal(resolveReviewer(42, []), null)
 })
+
+test('checkReviewerChain binds an approval reviewer to the enabled chain (the user\'s 2026-12-24 chain: K3.2 Flash disabled, DeepSeek enabled)', () => {
+  // The chain of the live profile after the user turned K3.2 Flash off as a
+  // reviewer: three disabled kimi accounts of the executor model, one enabled
+  // DeepSeek route.
+  const chain = {
+    strategy: 'first-available',
+    effort: 'high',
+    enforce: true,
+    candidates: [
+      { id: 'kimi-a/k3.2-flash', provider: 'kimi-a', model: 'k3.2-flash', enabled: false },
+      { id: 'kimi-b/k3.2-flash', provider: 'kimi-b', model: 'k3.2-flash', enabled: false },
+      { id: 'kimi-c/k3.2-flash', provider: 'kimi-c', model: 'k3.2-flash', enabled: false },
+      { id: 'ollama/deepseek-v4.1-flash:1214', provider: 'ollama', model: 'deepseek-v4.1-flash:1214', enabled: true },
+    ],
+  }
+  // The K3.2 Flash review the 2026-12-23 relay sealed (approval `k3.2-flash`,
+  // subagent kimi-a/k3.2-flash) is refused: the model is on the chain but every
+  // account of it is disabled.
+  assert.equal(pickFields(checkReviewerChain('k3.2-flash', chain)).ok, false)
+  assert.equal(checkReviewerChain('k3.2-flash', chain).reason, 'reviewer-disabled')
+  assert.equal(checkReviewerChain('kimi-a/k3.2-flash', chain).reason, 'reviewer-disabled', 'naming the account does not help while it is disabled')
+  // The enabled DeepSeek route passes in both spellings the project tool writes.
+  assert.deepEqual(
+    pickFields(checkReviewerChain('ollama/deepseek-v4.1-flash:1214', chain)),
+    { ok: true, enforced: true, reason: 'reviewer-in-chain', provider: 'ollama', model: 'deepseek-v4.1-flash:1214' },
+  )
+  assert.equal(checkReviewerChain(' deepseek-v4.1-flash:1214 ', chain).ok, true, 'a bare model name matches any account of it')
+  assert.equal(checkReviewerChain('ollama/deepseek-v4.1-flash:1214', chain).candidate.id, 'ollama/deepseek-v4.1-flash:1214')
+  // A route the chain does not carry is refused even when it is the same model
+  // under another provider; a custom candidate id is accepted as a name.
+  assert.deepEqual(
+    pickFields(checkReviewerChain('ollama-b/deepseek-v4.1-flash:1214', chain)),
+    { ok: false, enforced: true, reason: 'reviewer-not-in-chain', provider: 'ollama-b', model: 'deepseek-v4.1-flash:1214' },
+  )
+  assert.equal(checkReviewerChain('k3.1-pro', chain).reason, 'reviewer-not-in-chain')
+  assert.equal(checkReviewerChain('someone-else', chain).reason, 'reviewer-not-in-chain')
+  // Custom id: the approval spelling `primary` must hit `candidate.id === text`
+  // (P1-1 — previously tested with `ollama/...` against an id set to `primary`,
+  // which never exercised the id branch).
+  const customId = { ...chain, candidates: chain.candidates.map(candidate => candidate.id === 'ollama/deepseek-v4.1-flash:1214' ? { ...candidate, id: 'primary' } : candidate) }
+  assert.equal(checkReviewerChain('primary', customId).ok, true)
+  assert.equal(checkReviewerChain('primary', customId).candidate.provider, 'ollama')
+  assert.equal(checkReviewerChain('ollama/deepseek-v4.1-flash:1214', customId).ok, true, 'provider/model still resolves after the custom id is set')
+  // A bare model passes while at least one account of it is enabled.
+  const oneEnabled = { candidates: [
+    { provider: 'kimi-a', model: 'k3.2-flash', enabled: false },
+    { provider: 'kimi-b', model: 'k3.2-flash', enabled: true },
+  ] }
+  assert.equal(checkReviewerChain('k3.2-flash', oneEnabled).candidate.provider, 'kimi-b')
+  // Nothing to enforce against: a chain without an enabled candidate is left
+  // to the byte-binding checks, and a missing name is reported as such.
+  assert.deepEqual(checkReviewerChain('k3.2-flash', { candidates: [{ provider: 'kimi-a', model: 'k3.2-flash', enabled: false }] }), { ok: true, enforced: false, reason: 'no-enabled-candidate' })
+  assert.deepEqual(checkReviewerChain(undefined, chain), { ok: false, enforced: true, reason: 'reviewer-missing' })
+  assert.deepEqual(checkReviewerChain('   ', chain), { ok: false, enforced: true, reason: 'reviewer-missing' })
+  assert.deepEqual(checkReviewerChain('k3.2-flash', undefined), { ok: true, enforced: false, reason: 'no-enabled-candidate' }, 'no config block: not enforced')
+  // `enforce: false` is the gate's business, not this function's; the gate
+  // reads the flag and skips the check entirely.
+  assert.equal(checkReviewerChain('k3.2-flash', { ...chain, enforce: false }).ok, false)
+})
+
+test('parseReviewerName and checkReviewerChain resolve exact id, provider/model and slash-bearing bare model ids (case-insensitive)', () => {
+  const config = {
+    candidates: [
+      { id: 'primary', provider: 'ollama', model: 'deepseek-v4.1-flash:1214', enabled: true },
+      { id: 'kimi-a/k3.2-flash', provider: 'kimi-a', model: 'k3.2-flash', enabled: false },
+      { id: 'kimi-b/k3.2-flash', provider: 'kimi-b', model: 'k3.2-flash', enabled: true },
+      { id: 'openrouter/meta-llama/llama-3.3-70b', provider: 'openrouter', model: 'meta-llama/llama-3.3-70b', enabled: true },
+    ],
+  }
+  const ids = list => list.map(candidate => candidate.id)
+  // ① exact id wins even over provider/model or bare model spellings.
+  assert.deepEqual(ids(parseReviewerName('primary', config)), ['primary'])
+  assert.deepEqual(ids(parseReviewerName('kimi-b/k3.2-flash', config)), ['kimi-b/k3.2-flash'])
+  // ② provider/model split at the first `/`, case-insensitive.
+  assert.deepEqual(ids(parseReviewerName('Ollama/DeepSeek-V4.1-Flash:1214', config)), ['primary'])
+  assert.deepEqual(ids(parseReviewerName('openrouter/meta-llama/llama-3.3-70b', config)), ['openrouter/meta-llama/llama-3.3-70b'])
+  // ③ whole string as bare model (also when it contains `/` and ② found nothing).
+  assert.deepEqual(ids(parseReviewerName('deepseek-v4.1-flash:1214', config)), ['primary'])
+  assert.deepEqual(ids(parseReviewerName('meta-llama/llama-3.3-70b', config)), ['openrouter/meta-llama/llama-3.3-70b'])
+  assert.deepEqual(ids(parseReviewerName('DeepSeek-V4.1-Flash:1214', config)), ['primary'])
+  assert.deepEqual(parseReviewerName('missing-model', config), [])
+  assert.deepEqual(parseReviewerName('', config), [])
+  assert.deepEqual(parseReviewerName(undefined, config), [])
+
+  // checkReviewerChain: a bare model id containing `/` passes on its own.
+  assert.equal(checkReviewerChain('meta-llama/llama-3.3-70b', config).ok, true)
+  assert.equal(checkReviewerChain('OPENROUTER/META-LLAMA/LLAMA-3.3-70B', config).ok, true)
+  // A provider-qualified disabled account stays refused even when another account of the same model is enabled.
+  assert.equal(checkReviewerChain('kimi-a/k3.2-flash', config).reason, 'reviewer-disabled')
+  assert.equal(checkReviewerChain('k3.2-flash', config).ok, true, 'bare model passes while one matching account is enabled')
+  assert.equal(checkReviewerChain('KIMI-A/K3.2-FLASH', config).reason, 'reviewer-disabled', 'provider/model matching is case-insensitive for disablement too')
+
+  assert.equal(enabledChainLabel(config), 'ollama/deepseek-v4.1-flash:1214、kimi-b/k3.2-flash、openrouter/meta-llama/llama-3.3-70b')
+  assert.equal(enabledChainLabel({ candidates: [{ provider: 'kimi-a', model: 'k3.2-flash', enabled: false }] }), '无')
+  assert.equal(enabledChainLabel(undefined), '无')
+})
+
+test('parseReviewerName gives exact candidate id priority over provider/model and bare model matches', () => {
+  // A custom id can itself contain `/` and collide with another spelling; rule ① wins verbatim.
+  const config = {
+    candidates: [
+      { id: 'kimi-a/k3.2-flash', provider: 'backup', model: 'alias-model', enabled: false },
+      { id: 'real-kimi-a', provider: 'kimi-a', model: 'k3.2-flash', enabled: true },
+      { id: 'real-kimi-b', provider: 'kimi-b', model: 'k3.2-flash', enabled: false },
+    ],
+  }
+  assert.deepEqual(parseReviewerName('kimi-a/k3.2-flash', config).map(candidate => candidate.provider), ['backup'])
+  // Without a colliding id, provider/model matches only that provider's candidates.
+  const noCollision = { candidates: config.candidates.slice(1) }
+  assert.deepEqual(parseReviewerName('kimi-a/k3.2-flash', noCollision).map(candidate => candidate.id), ['real-kimi-a'])
+  assert.deepEqual(parseReviewerName('KIMI-B/k3.2-flash', noCollision).map(candidate => candidate.id), ['real-kimi-b'])
+  assert.deepEqual(parseReviewerName('k3.2-flash', noCollision).map(candidate => candidate.id), ['real-kimi-a', 'real-kimi-b'])
+  assert.equal(checkReviewerChain('kimi-a/k3.2-flash', config).ok, false, 'exact custom id hits the disabled backup candidate, not real-kimi-a')
+  assert.equal(checkReviewerChain('kimi-a/k3.2-flash', config).reason, 'reviewer-disabled')
+})
+
+function pickFields(result) {
+  const { ok, enforced, reason, provider, model } = result
+  return { ok, enforced, reason, provider, model }
+}

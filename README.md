@@ -44,7 +44,7 @@
 | 决策交互约束 | 命中工作区的会话默认每回合首步注入约束（独立 `source.kind`），要求拍板事项调用 `ask_user_question` 给 2–4 个选项；回合终态不是规范化完成句「已完成，无需决策」时至多尝试催办一次，成功记 `decision_nudge` |
 | 三条阈值 | 软线 / 硬线 / 紧急线均可调（默认 430k / 450k / 480k），前后端双重校验 |
 | 禁止压缩 | 命中工作区的会话不再被 DSH 自动压缩（步间压力 / 模型切换 / 溢出恢复三条路径全部拦下），完整上下文保留到接力线并写 handoff；每次拦截记 `compaction_blocked`；手动 `/compact` 仍可用 |
-| 复核方候选 | 多选、排序、自定义 provider/model；策略「任意已注册（自动探测）」或「固定优先级」 |
+| 复核方候选 | 多选、排序、自定义 provider/model；策略「任意已注册（自动探测）」或「固定优先级」；「链外复核方拒绝提权」开关（默认开）把审批门禁绑到已启用候选 |
 | Lead 指挥链 | 继承 / 锁定 / 可用性 / 轮询四种策略；候选顺序即故障转移顺序，每条路由自带思考强度；命中工作区的非子代理会话每会话自动选择一次（失败不重试） |
 | 干活模型（worker） | 默认开启：`relay_due` 写入分工行，建议把主实现交给目录可见的账号；`relay_worker` 只读探测，绝不创建子代理 |
 | 面板 | 侧边栏「会话接力」：概览 / 统计 / 设置 / 台账四个页签，中英双语，跟随亮暗主题 |
@@ -219,6 +219,22 @@ glm-5.4 的消息预算 446,464（512k − 65,536 输出预留）——若供应
 
 注入的接力提醒会按顺序列出当前生效的复核方链，并明确标注「目录可见仅表示模型目录已登记」。
 
+**链是门禁，不只是建议（`reviewers.enforce`，默认开）。** `relay_reviewers` 的 `pick` 只是帮手：lead 完全可以不调用它、
+直接用别的模型起一个复核子代理——这正是 2026-12-23 一次接力里发生的事（配置里已把 `k3.2-flash` 从复核链禁用、
+只留 `ollama/deepseek-v4.1-flash:1214`，旧会话仍按项目政策派 K3.2 Flash 复核并封包）。门禁因此在**接力口**核对：
+审批记录里的 `reviewer` 必须是当前链中**已启用**的候选，回执终审块若带 `reviewer:` 行，该复核方也必须在已启用链内、且与审批记录指同一个复核方：
+
+- **名称解析顺序**（`provider` 与 `model` 匹配均忽略大小写，候选 `id` 精确匹配）：① 候选 `id` 精确相等（支持自定义 id 如 `primary`）→
+  ② 按首个 `/` 切 `provider/model` 比对 → ③ 整串当裸模型名比对（因此 `meta-llama/llama-3.3-70b` 这类含 `/` 的裸模型 id 也能直接写）。
+  裸模型名在该写法命中的任一候选启用时通过；带 `provider/model` 时只匹配该 provider 的候选。
+- **四个链拒绝码**：审批写法未命中链内任何候选 → `approval-reviewer-not-in-chain`；审批写法命中的候选**全部禁用**
+  （带 provider 的禁用账号即使同模型另有启用候选也拒）→ `approval-reviewer-disabled`；回执终审块指名的复核方不在已启用链内（链外或已禁用）→
+  `review-reviewer-not-in-chain`；回执与审批记录不是同一个复核方（`sameReviewer`：两侧都解析到候选时按共享候选 `id` 判同，否则退回 `{provider, model}` 忽略大小写比较、裸名匹配任一 provider）→
+  `review-reviewer-mismatch`。这些码都会让下一会话**不自动提权**。
+- 链拒绝消息末尾附「已启用候选：a、b」，`relay_handoff_check`（`next`）与门禁通知（打印 reasons）都会写明原因并列出已启用候选；
+  预检 `next` 还区分「模型不在链」「候选已禁用」「回执写的复核方不在已启用链内」。回显进消息的 `reviewer` 超过 120 字符时截为前 120 字符加 `…`。
+- 关掉 `enforce`（`reviewers.enforce: false`）则退回 0.7.7 及以前的只校验字节绑定，门禁通知也不输出链硬性要求。
+
 ### Lead 指挥链与干活模型
 
 「Lead 指挥链」决定本会话的主模型怎么选；候选顺序同时就是故障转移顺序，每条候选可单独设置思考强度：
@@ -265,7 +281,7 @@ glm-5.4 的消息预算 446,464（512k − 65,536 输出预留）——若供应
 | --- | --- |
 | 概览 | 4 个 KPI（监控会话、接力触发（硬线）、累计交接、平均活跃时长）、最近 20 个会话、最近 30 条事件、回填状态条与「回填历史」按钮 |
 | 统计 | 范围切换（24 小时 / 7 天 / 30 天 / 全部）、按日柱状图（接力触发 / 交接）、按工作区 / 按复核方 / 会话明细三张表、导出 CSV（会话明细）或 JSON（完整统计结果） |
-| 设置 | 常规、阈值、工作区规则、复核方候选、Lead 指挥链、干活模型（Worker）、高级选项；底部有粘性保存条（保存 / 放弃更改 / 恢复默认）。三张候选卡片各有「探测」按钮，逐行显示目录可见性 |
+| 设置 | 常规、阈值、工作区规则、复核方候选（含「链外复核方拒绝提权」开关）、Lead 指挥链、干活模型（Worker）、高级选项；底部有粘性保存条（保存 / 放弃更改 / 恢复默认）。三张候选卡片各有「探测」按钮，逐行显示目录可见性 |
 | 台账 | 交接文件台账（RELAY_STATUS、审批人、结论、sha256、审批时间、旧会话，可复制路径与 sha）与事件台账（可按类型筛选，最近 100 条） |
 
 ### 历史回填
@@ -301,7 +317,7 @@ plugin_manager install_bundle <plugin-dir>
 `dsh-session-relay` 是另一个不相关的插件，不要安装它。让 DSH 里的 agent 执行：
 
 ```
-plugin_manager install_bundle @joypatmos/dsh-session-relay@0.7.7
+plugin_manager install_bundle @joypatmos/dsh-session-relay@0.7.8
 ```
 
 从 0.4.2 起，npm 包名与仓库里的 `package.json` 一致；在此之前本地安装的包名是不带 scope 的
@@ -358,7 +374,7 @@ curl -s "<gui-url>/api/dsh-session-relay/health"
 上文第 4 步的硬线才真正到得了。
 
 接力提醒是一条 `role: user` 的消息，内容包括：实测压力与三条阈值、策略文档路径、当前生效的复核方链、
-「先调用 `relay_reviewers(action=pick)` 选定复核方」的提示，以及「交接完成后旧会话转只读」。
+「先调用 `relay_reviewers(action=pick)` 选定复核方」的提示（`reviewers.enforce` 开时另注明链外 / 已禁用模型的复核不会换来提权），以及「交接完成后旧会话转只读」。
 如果工作区里有 `tools/session_relay.py`，提醒会建议用它起草与封包；没有则按项目约定起草。
 每个会话通常只注入一次。
 
@@ -379,6 +395,11 @@ curl -s "<gui-url>/api/dsh-session-relay/health"
 - 复核回执的实际 sha256 等于 `review_sha256`，正文包含被审 handoff 的完整 sha256；
 - 回执的**最后一个**带 `verdict:` 的 fenced 代码块为 `verdict: READY`、`p0: 0`（多轮复核取终审块，
   早期 `NEEDS_FIX` 不影响，更晚的 `NEEDS_FIX` 会覆盖）。
+- `reviewers.enforce` 未关闭时，审批记录的 `reviewer` 与回执终审块的 `reviewer:` 行（如有）都是当前复核方链中**已启用**的候选（见[复核方候选](#复核方候选)：
+  按候选 `id` → `provider/model` → 整串裸模型名解析，provider/model 忽略大小写；审批写法链外 → `approval-reviewer-not-in-chain`，
+  该写法命中的候选全部禁用——含带 provider 的禁用账号即使同模型另有启用候选——→ `approval-reviewer-disabled`；
+  回执终审块复核方链外或已禁用 → `review-reviewer-not-in-chain`），且回执 `reviewer:` 行与审批记录指同一个复核方（否则 `review-reviewer-mismatch`）。
+  链拒绝消息末尾列出「已启用候选：…」。
 
 路径校验是三重：词法 containment、实路径（realpath）containment、拒绝末段符号链接。三类文件各自有大小上限
 （handoff 5 MiB、审批 256 KiB、回执 512 KiB），用 `open → fstat → read → fstat` 读取：打开规范路径并带
@@ -440,8 +461,10 @@ bootstrap 审批门禁只在**下一会话启动（turn 1 / step 1）时**才执
 **压缩或重新挂载之后仍然认得 bootstrap 会话**（0.7.5）：DSH 压缩（compaction / checkpoint）会把被替换的范围从模型可见的 surface 上遮蔽掉，bootstrap 投递随之下 surface，
 但仍在 append-only 的会话日志里；插件重新加载 / DSH 重启后，挂载内存里的活授权记录也没了。判定「已校验的 bootstrap 会话」时，除本挂载内的活授权与当前 surface 外，
 还会读会话日志**开头 256 个事件**（`BOOTSTRAP_LOG_SCAN_EVENTS`；`readEvents` → `snapshotEvents` → `eventAt` 逐级回退）找 schedule 投递，校验与 surface 路径完全相同
-（schedule 来源、配置 marker、handoff sha 与审批记录 / 复核回执一致）。256 是按当前投递链路（投递是 turn 1 / step 1 的入批，前面只有少量前导事件）取的保守上界，
-**不是宿主保证**：记在更后面的投递日志路径不识别，活授权与 surface 路径照常。日志识别不授予任何权限，只恢复识别；`relay_status.bootstrapSession` 同理。
+（schedule 来源、配置 marker、handoff sha 与审批记录 / 复核回执一致——与 surface 路径同一套字节绑定证明；**复核方链只在 turn 1 / step 1 授予时核对，识别不核链**）。256 是按当前投递链路（投递是 turn 1 / step 1 的入批，前面只有少量前导事件）取的保守上界，
+**不是宿主保证**：记在更后面的投递日志路径不识别，活授权与 surface 路径照常。日志识别不授予任何权限，只恢复识别；`relay_status.bootstrapSession` 同理
+（`bootstrapSession` 也是授予时核链、识别不核链）：0.7.7 时期凭链外复核拿到提权的会话、被链拒绝未提权的会话，以及授权后复核方被禁用或移出链的会话，只要投递与字节绑定完整，
+在重挂 / 重启后仍被识别为 bootstrap 会话并保留自动故障转移，已授予的权限不回滚；链外复核换不来的是下一次新的 turn 1 提权。
 
 **额度全部打满：订时等待最早恢复的账号**（0.7.3）：额度类失败（`QUOTA` / `RATE_LIMIT` / 429 / 402，或消息含 quota / 使用上限 / 余额）会把该路由记为「已关闭」
 （进程内、所有会话共享），冷却期内环形转移跳过它；失败消息里写了重置时刻的会解析出来（`retryAfter` 秒 / HTTP 日期、`2026-12-17 12:07:48` 这类墙上时钟、
@@ -482,11 +505,11 @@ Lead 链来自「设置 → Lead 指挥链」（默认即下表三组，顺序�
 
 | 工具 | 参数 | 用途 |
 | --- | --- | --- |
-| `relay_status` | 无 | 读取本会话的接力状态：压力与三阈值、`state`（`NORMAL` / `SOFT` / `RELAY_DUE` / `UNKNOWN`）、是否已注入、是否 bootstrap 会话、权限预设、当前路由是否在白名单内、工作区命中详情、复核方目录、统计摘要、持久化模式与回填状态；禁止压缩开启时另报 `compaction: { block, engine, methods, engines, detail }`（`detail` 含自愈诊断 `inject` / `attempts` / `lastError` / `host` / `realm` / `failed` / `healed` / `lostAt` / `lostReason` 等）、生效接力线 `relayLineTokens`（硬线按模型消息预算封顶后的值）、判定用量 `projectedTokens`（后端同式的 `measure`，下次请求的预计量）与 `budget`（硬线 / 紧急线超出预算的发现，`null` 为无） |
+| `relay_status` | 无 | 读取本会话的接力状态：压力与三阈值、`state`（`NORMAL` / `SOFT` / `RELAY_DUE` / `UNKNOWN`）、是否已注入、`bootstrapSession`（是否 bootstrap 会话：授予时核链、识别不核链）、权限预设、当前路由是否在白名单内、工作区命中详情、复核方目录、统计摘要、持久化模式与回填状态；禁止压缩开启时另报 `compaction: { block, engine, methods, engines, detail }`（`detail` 含自愈诊断 `inject` / `attempts` / `lastError` / `host` / `realm` / `failed` / `healed` / `lostAt` / `lostReason` 等）、生效接力线 `relayLineTokens`（硬线按模型消息预算封顶后的值）、判定用量 `projectedTokens`（后端同式的 `measure`，下次请求的预计量）与 `budget`（硬线 / 紧急线超出预算的发现，`null` 为无） |
 | `relay_route` | `{provider, model, reasoningEffort?}` | 为下一步选择主模型路由。只接受配置的 Lead 链（默认上表 A / B / C；`lock` 只放行第一条启用候选）；`reasoningEffort` 省略或等于该路由的档位；provider 需已注册；每次实际切换与每次被拒绝的调用都记一条 `route_switch`（无 owning agent 的调用、重申当前路由、插件禁用 / 未命中工作区 / 被排除的子代理不记） |
 | `relay_stats` | `{action: summary\|sessions\|ledger, range?, limit?}` | 聚合统计（默认 `summary` + `all`）、会话列表或最近事件，`limit` 1–500 |
-| `relay_reviewers` | `{action: list\|pick}` | 列出候选及 `catalogAvailable`；`pick` 按策略选定一个，成功时记 `reviewer_pick` 并返回创建只读复核子代理的提示 |
-| `relay_handoff_check` | `{handoff, sha256?, approval_suffix?}` | 纯只读封包前预检：复用 `src/handoff-gate.js` 与 bootstrap 门禁同口径校验 handoff、审批记录与复核回执绑定，不授权、不写台账；通过返回 `ok: true` 与 `proof`，拒绝返回 `reasons`（如 `review-verdict-block-missing`、`review-sha-mismatch`、`approval-missing`、`handoff-sha-mismatch`、`expected-sha-invalid` 等）与 `next` 修复建议 |
+| `relay_reviewers` | `{action: list\|pick}` | 列出候选及 `catalogAvailable`（含 `enforce` 标志）；`pick` 按策略选定一个，成功时记 `reviewer_pick` 并返回创建只读复核子代理的提示——`enforce` 开时注明审批记录与回执的 `reviewer` 必须写该候选 |
+| `relay_handoff_check` | `{handoff, sha256?, approval_suffix?}` | 纯只读封包前预检：复用 `src/handoff-gate.js` 与 bootstrap 门禁同口径校验 handoff、审批记录与复核回执绑定（含复核方链核对），不授权、不写台账；通过返回 `ok: true` 与 `proof`，拒绝返回 `reasons`（如 `review-verdict-block-missing`、`review-sha-mismatch`、`approval-missing`、`handoff-sha-mismatch`、`expected-sha-invalid`、`approval-reviewer-not-in-chain`、`approval-reviewer-disabled`、`review-reviewer-not-in-chain`、`review-reviewer-mismatch` 等）与 `next` 修复建议 |
 | `relay_lead` | `{probe?}` | 只读查看 Lead 策略、候选（含目录事实）、当前会选中的候选、当前会话路由是否允许，以及 worker 角色；`probe: true` 先刷新目录缓存 |
 | `relay_worker` | `{action: list\|pick}` | 只读探测干活模型候选；`pick` 返回第一个目录可见且 effort 受支持的账号，**不会**创建子代理 |
 
@@ -511,6 +534,7 @@ Lead 链来自「设置 → Lead 指挥链」（默认即下表三组，顺序�
   "reviewers": {
     "strategy": "first-available",
     "effort": "high",
+    "enforce": true,
     "candidates": [
       { "id": "kimi-a/k3.1-pro", "provider": "kimi-a", "model": "k3.1-pro", "label": "Kimi A · K3.1 Pro", "enabled": true },
       { "id": "kimi-b/k3.1-pro", "provider": "kimi-b", "model": "k3.1-pro", "label": "Kimi B · K3.1 Pro", "enabled": true },
@@ -578,6 +602,7 @@ Lead 链来自「设置 → Lead 指挥链」（默认即下表三组，顺序�
 `$DSH_HOME/session-relay/full-access.json` 产生，格式与约束见[「完全权限」（宿主授权文件）](#完全权限宿主授权文件)。
 | `reviewers.strategy` | `first-available` | `first-available` \| `priority` | 复核方选择策略 |
 | `reviewers.effort` | `high` | `off` \| `low` \| `medium` \| `high` \| `max` | 写入接力提醒与 `relay_reviewers` 建议的思考档位 |
+| `reviewers.enforce` | `true` | 布尔 | 审批门禁在 turn 1 授予时只接受链内**已启用**的复核方（审批记录与回执终审块都过链且一致），识别既有 bootstrap 会话不核链；关闭后授予也退回只校验字节绑定 |
 | `reviewers.candidates` | 3 个示例候选 | 1–8 项，至少 1 项启用 | 有序候选列表 |
 | `reviewers.candidates[].provider` / `.model` | — | `^[\p{L}\p{N}._:/@+-]{1,80}$`（Unicode，支持 CJK provider id） | provider 路由名与模型 id |
 | `reviewers.candidates[].id` | `provider/model` | ≤ 160 字符，不可重复 | 候选 id |
@@ -778,7 +803,8 @@ sha256 只覆盖前 512 KB（超出时标为「部分哈希」）。同目录的
   不修改工作区里的任何文件；扫描交接文件与读取会话日志都是只读，不跟随符号链接。
 - **只存元数据**：事件只记录 cwd、时间、token 数、模型名、handoff 路径与 sha 等。不记录对话正文；
   形如 `apiKey`、`token`、`secret`、`password`、`credential` 的字段名会被丢弃，自由文本的值有长度上限。插件不读取凭据。
-- **提权有门槛**：只有 schedule 投递、且 handoff、审批记录与复核回执按 sha256 完整绑定的 bootstrap 会话才会被授予完全访问。
+- **提权有门槛**：只有 schedule 投递、且 handoff、审批记录与复核回执按 sha256 完整绑定的 bootstrap 会话才会被授予完全访问；
+  `reviewers.enforce` 开启时还在 turn 1 / step 1 授予时核对审批记录与回执终审块写的复核方均为链内已启用候选（识别已投递会话不核链，已授权限不回滚）。
   路径做词法 + realpath 双重 containment 并拒绝符号链接，三类文件都有大小上限且读取时校验 size / mtime 不变。
   **门禁拒绝的是自动提权，不是执行**：会话保持默认权限，只多一条说明原因的通知，台账记 `handoff_seen`。
 - **第二条提权路径由你在宿主侧显式开启**：把可信目录的绝对路径写进 `$DSH_HOME/session-relay/full-access.json`
@@ -804,6 +830,7 @@ sha256 只覆盖前 512 KB（超出时标为「部分哈希」）。同目录的
 ### 已知限制（当前行为）
 
 - 复核方、Lead 与 worker 的「探测」只是目录可见，额度、凭据、思考档位均未验证。
+- 门禁约束的是**审批记录与回执里写的**复核方：它决定一次复核能否换来下一会话的提权，拦不住会话先用链外模型跑一遍复核再重做——那一次调用的成本由派单的会话自负。
 - Lead 链与各路由的思考档在「设置 → Lead 指挥链」配置，默认即原来的 A / B / C；`lead.strategy` 默认 `inherit`，不会擅自改会话模型。
 - 软线只用于 `relay_status` 的状态展示。
 - **禁止压缩把一个此前被压缩掩盖的配置事实暴露出来**：glm-5.4 适配器 `contextWindow: 512000` / `maxTokens: 65536` 下，
@@ -934,14 +961,14 @@ npm test        # 只跑测试：node --test test/*.test.mjs
 | `test/full-access.test.mjs` | 宿主授权文件的格式、路径规范化、权限 / 属主 / 符号链接 / 大小 / 条数边界，无效文件 fail closed |
 | `test/guard.test.mjs` | 阈值上下、只注入一次、停用短路、紧急文案、软线不产生事件、宿主授权文件的授予 / 不重复 / 不回滚 / 子代理与包含文件 cwd 的保护 |
 | `test/decision.test.mjs` | 决策约束每回合首步注入与去重、中途挂载、跨挂载会话面幂等、独立 `source.kind` 不压制 `relay_due`、回合末终态催办（历史 ask 不免疫 / 精确完成句免催 / 完成句埋在长文不免催 / 至多一次尝试 / 无 assistant 与 20,000 安全上限、空洞、异常跳过告警 / 5,000 Map 淘汰）、配置与 `relay_status` / 原生 schema |
-| `test/bootstrap.test.mjs` | 绑定提权与事件、多轮复核、篡改 / 伪造 sha / 审批不符 / 缺失 / 超大、回执负例、旧弱审批拒绝、handoff / 回执 / 审批的路径越界与 symlink、归档回退、deny 不抑制 `relay_due` |
-| `test/handoff-gate.test.mjs` | 终审块解析（多轮 / 末块优先 / 无 fence）、完整 sha 校验、unbound、字段级多原因 |
+| `test/bootstrap.test.mjs` | 绑定提权与事件、多轮复核、篡改 / 伪造 sha / 审批不符 / 缺失 / 超大、回执负例、旧弱审批拒绝、复核方链（链外 K3.2 审批 deny / 链内 `provider/model` 与裸名 grant / `enforce: false` 放行且通知不含链硬性要求 / 授权后禁用该复核方并重挂仍识别 `bootstrapSession` 与故障转移而新投递拒提权）、handoff / 回执 / 审批的路径越界与 symlink、归档回退、deny 不抑制 `relay_due` |
+| `test/handoff-gate.test.mjs` | 终审块解析（多轮 / 末块优先 / 无 fence / `reviewer:` 行）、完整 sha 校验、unbound、字段级多原因、`checkApproval` / `evaluateBootstrap` 的复核方链核对（裸审批配链外 / 禁用回执拒绝、启用账号放行、自定义 id 与 `provider/model` 互通、含 `/` 裸模型名、大小写不敏感、120 字符截断）与回执 reviewer 一致性 |
 | `test/failover.test.mjs` | A → B → C、次数上限、非路由错误不切换、`relay_route` 白名单；切换后等待 `whenIdle()` 自动续跑、用户停止不续跑、`agent/created` 与挂载扫描解锁已卡住的会话、`relay-meta` Unicode |
 | `test/stats.test.mjs` | 追加 / 轮转 / 裁剪、聚合与范围、`activeMs`、实时 + 强制回填不双计 |
 | `test/zstd-frames.test.mjs` | 单帧 / 多帧 / 截断尾帧 / 伪魔数 |
 | `test/backfill.test.mjs` | 多帧日志解析、水位、重复回填、`bootstrap_seen`、真实会话库只读抽样（没有时跳过） |
 | `test/handoffs.test.mjs` | 台账扫描、审批解析、sha 去重、扫描边界 |
-| `test/reviewers.test.mjs` | 两种策略、目录探测缓存、`catalogAvailable` / `probed` 语义 |
+| `test/reviewers.test.mjs` | 两种策略、目录探测缓存、`catalogAvailable` / `probed` 语义、`checkReviewerChain` / `parseReviewerName`（禁用 / 链外 / 裸名 / 自定义 `id` 精确分支 / 含 `/` 裸模型名 / 大小写不敏感 / `enabledChainLabel` / 无链）、`enforce` 标志 |
 | `test/lead.test.mjs` | Lead 四种策略、worker 选择、两个只读工具、`relay_due` 分工行、失败不重试与轮询游标、配置驱动故障转移 |
 | `test/api.test.mjs` | 每条路由的状态码、同源门卫、请求体规则、错误脱敏、`fullAccess` 只读（HTTP 丢弃该字段，`/state` 报告宿主文件） |
 | `test/host-wiring.test.mjs` | 路由注册与注销、config editor 接线、两种持久化模式的装配 |
@@ -961,12 +988,12 @@ npm test        # 只跑测试：node --test test/*.test.mjs
 | `src/config.js` | 默认值、语义校验、schema、文件回退 |
 | `src/workspaces.js` | 工作区匹配与缓存 |
 | `src/protocol.js` | 注入消息的标记、解码与构造（路由链由配置驱动） |
-| `src/handoff-gate.js` | bootstrap 审批门禁：路径三重校验、有界读取、回执绑定 |
+| `src/handoff-gate.js` | bootstrap 审批门禁：路径三重校验、有界读取、回执绑定、复核方链核对（`reviewers.enforce`） |
 | `src/stats.js` | 事件台账、会话索引、聚合 |
 | `src/backfill.js` | 会话日志扫描与解析 |
 | `src/zstd-frames.js` | 多帧 zstd 解压 |
 | `src/handoffs.js` | HANDOFF 文件扫描 |
-| `src/reviewers.js` | 复核方候选、目录可见性、选择策略 |
+| `src/reviewers.js` | 复核方候选、目录可见性、选择策略、`checkReviewerChain` 链约束 |
 | `src/lead.js` | Lead 策略（继承 / 锁定 / 可用性 / 轮询）、候选目录与 worker 账号选择 |
 | `src/http.js` | 同源门卫、路由表、统一的 JSON 与错误处理 |
 | `locale/{zh,en}.json` | 插件管理里显示的标题与描述 |

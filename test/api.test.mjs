@@ -192,6 +192,8 @@ test('the read routes return what the panel is built on', async () => {
   assert.equal(state.enabled, false)
   assert.equal(state.kpi.relayDue, 1)
   assert.deepEqual(state.thresholds, { soft: 430_000, hard: 450_000, emergency: 480_000 })
+  assert.equal(state.reviewers.enforce, true, '/state reports the chain rule the gate applies')
+  assert.deepEqual([state.reviewers.strategy, state.reviewers.effort], ['first-available', 'high'])
   assert.equal(state.recentEvents.length, 3)
   assert.deepEqual(state.workspace, { rules: 1, seen: [{ cwd: workspace, workspaceId: 'demo', label: 'Demo', matched: true, lastSeen: NOW - 60_000, sessions: 1 }] })
   assert.equal(state.backfill.auto, true)
@@ -675,5 +677,69 @@ test('relay_handoff_check is a read-only pre-flight: registered, scoped to a mat
   assert.match(await hint('handoff-sha-mismatch', { handoff: file, sha256: '0'.repeat(64) }), /不要用排程前的旧 sha/)
   assert.match(await hint('expected-sha-invalid', { handoff: file, sha256: 'abc' }), /按 reasons 修复后重新 approve/)
   assert.match(await hint('other', { handoff: 'docs/relay/NOPE.md' }), /按 reasons 修复后重新 approve/)
+
+  // The reviewer chain: with K3.2 Flash off the chain (the 2026-12-24
+  // profile) an approval that names it is refused and the hint names the
+  // enabled candidates; the same record on the chain passes.
+  const chain = {
+    strategy: 'first-available', effort: 'high', enforce: true,
+    candidates: [
+      { provider: 'kimi-a', model: 'k3.2-flash', enabled: false },
+      { provider: 'ollama', model: 'deepseek-v4.1-flash:1214', enabled: true },
+    ],
+  }
+  await plugin.saveConfig({ reviewers: chain })
+  writeFileSync(join(workspace, review), receipt)
+  const sealWith = reviewer => writeFileSync(join(workspace, `${file}.approval.json`), JSON.stringify({
+    schema: 'session-relay-approval/v2', handoff: file, handoff_sha256: sha256(handoff), reviewer, verdict: 'READY',
+    review_file: review, review_sha256: sha256(receipt),
+  }))
+  sealWith('k3.2-flash')
+  const offChain = await tool.execute({ handoff: file }, { agent: inside })
+  assert.deepEqual(offChain.reasons.map(item => item.code), ['approval-reviewer-disabled'])
+  assert.match(offChain.next, /已启用候选：ollama\/deepseek-v4\.1-flash:1214/)
+  assert.match(offChain.next, /重新创建只读复核子代理/)
+  assert.match(offChain.next, /候选已禁用/)
+  assert.doesNotMatch(offChain.next, /不在当前复核方链/, 'a disabled candidate is not reported as absent from the chain (P2-3)')
+  sealWith('kimi-a/k3.1-pro')
+  assert.match(await hint('approval-reviewer-not-in-chain', { handoff: file }), /不在当前复核方链/)
+  assert.equal(offChain.proof, undefined, 'a denial carries no proof')
+
+  // Receipt terminal block naming an off-chain account under a bare on-chain approval (P0-1).
+  const receiptOffChain = `# K3 review (fixture)\n\n- 被审 handoff sha256：\`${sha256(handoff)}\`\n\n\`\`\`yaml\nreviewer: kimi-b/deepseek-v4.1-flash:1214\nverdict: READY\np0: 0\n\`\`\`\n`
+  writeFileSync(join(workspace, review), receiptOffChain)
+  writeFileSync(join(workspace, `${file}.approval.json`), JSON.stringify({
+    schema: 'session-relay-approval/v2', handoff: file, handoff_sha256: sha256(handoff), reviewer: 'deepseek-v4.1-flash:1214', verdict: 'READY',
+    review_file: review, review_sha256: sha256(receiptOffChain),
+  }))
+  const receiptDenied = await tool.execute({ handoff: file }, { agent: inside })
+  assert.deepEqual(receiptDenied.reasons.map(item => item.code), ['review-reviewer-not-in-chain'])
+  assert.match(receiptDenied.next, /复核回执终审块写的复核方不在已启用链内（已启用候选：ollama\/deepseek-v4\.1-flash:1214）：用链内候选重新复核，回执与审批记录写同一个，再 approve。/)
+
+  // Multiple reasons at once: a non-chain code in first place does not hide
+  // the chain refusal — `next` still gives the chain fix (R2 P2-1).
+  writeFileSync(join(workspace, review), receipt)
+  writeFileSync(join(workspace, `${file}.approval.json`), JSON.stringify({
+    schema: 'session-relay-approval/v2', handoff: file, handoff_sha256: '1'.repeat(64), reviewer: 'k3.2-flash', verdict: 'READY',
+    review_file: review, review_sha256: sha256(receipt),
+  }))
+  const multiReason = await tool.execute({ handoff: file }, { agent: inside })
+  assert.equal(multiReason.ok, false)
+  assert.equal(multiReason.reasons[0].code, 'approval-handoff-sha-mismatch')
+  assert.ok(multiReason.reasons.some(item => item.code === 'approval-reviewer-disabled'))
+  assert.match(multiReason.next, /已启用候选：ollama\/deepseek-v4\.1-flash:1214/)
+  assert.match(multiReason.next, /候选已禁用/)
+
+  writeFileSync(join(workspace, review), receipt)
+  sealWith('deepseek-v4.1-flash:1214')
+  const onChain = await tool.execute({ handoff: file }, { agent: inside })
+  assert.deepEqual([onChain.ok, onChain.proof.reviewer], [true, 'deepseek-v4.1-flash:1214'])
+  assert.equal((await env.get('/state')).json().reviewers.enforce, true)
+  // The flag round-trips over HTTP config and the gate honours the opt-out.
+  await env.post('/config', JSON.stringify({ reviewers: { ...chain, enforce: false } }))
+  assert.equal((await env.get('/state')).json().reviewers.enforce, false)
+  sealWith('k3.2-flash')
+  assert.equal((await tool.execute({ handoff: file }, { agent: inside })).ok, true, 'enforce off: the byte binding alone decides')
+  assert.deepEqual(plugin.stats.recent({ limit: 100 }).filter(event => event.kind !== 'compaction_guard'), [], 'chain checks write no ledger row either')
   plugin.dispose()
 })

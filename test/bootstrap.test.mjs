@@ -15,7 +15,7 @@ import { test } from 'node:test'
 import { verifyBootstrap } from '../index.js'
 import { evaluateBootstrap } from '../src/handoff-gate.js'
 import {
-  boundApproval, bootstrapText, demoConfig, makeAgent, makeCtx, message, mountPlugin, pathRule, preStep, prepareProject,
+  boundApproval, bootstrapText, demoConfig, makeAgent, makeCtx, message, modelInfo, mountPlugin, pathRule, preStep, prepareProject,
   projectIdRule, requestError, scheduleMessage, sha256, tempHome, writeApproval, writeFullAccess, writeReviewFile,
 } from './helpers.mjs'
 
@@ -213,6 +213,218 @@ test('a legacy unbound approval (0.2.x format) is refused with a recovery hint',
   const { notice } = await assertDenied(run, undefined, 'approval-review-unbound')
   assert.match(notice.content[0].text, /重新复核/)
   assert.match(notice.content[0].text, /review_sha256/)
+})
+
+test('the gate refuses a reviewer outside the enabled chain — the 2026-12-23 K3.2 Flash relay under a DeepSeek-only chain', async () => {
+  // The chain of the live profile on 2026-12-24: K3.2 Flash is the executor
+  // and off the reviewer chain; DeepSeek is the only enabled reviewer.
+  const chain = {
+    strategy: 'first-available',
+    effort: 'high',
+    enforce: true,
+    candidates: [
+      { provider: 'kimi-a', model: 'k3.2-flash', enabled: false },
+      { provider: 'ollama', model: 'deepseek-v4.1-flash:1214', enabled: true },
+    ],
+  }
+  // The sealing session dispatched k3.2-flash and the project tool approved it.
+  const k32 = setup({ config: { reviewers: chain } })
+  writeApproval(k32.root, HANDOFF, boundApproval(k32.root, HANDOFF, { handoffSha: k32.digest, reviewer: 'k3.2-flash' }))
+  const { notice } = await assertDenied(k32, undefined, 'approval-reviewer-disabled')
+  assert.match(notice.content[0].text, /reviewer 必须是 relay_reviewers 列出的已启用候选/)
+  assert.notEqual(k32.plugin.stats.session('session-fixture-denied-approval-reviewer-disabled')?.bootstrap, 'granted', 'no bootstrap session without the grant')
+  // `relay_handoff_check` hands the lead the fix before anything is scheduled.
+  const check = await k32.made.tools.get('relay_handoff_check').execute({ handoff: HANDOFF }, { agent: k32.agent() })
+  assert.equal(check.ok, false)
+  assert.equal(check.reasons[0].code, 'approval-reviewer-disabled')
+  assert.match(check.next, /已启用候选：ollama\/deepseek-v4\.1-flash:1214/)
+  assert.match(check.next, /候选已禁用/)
+  assert.doesNotMatch(check.next, /不在当前复核方链/)
+
+  // The same handoff re-reviewed on the chain grants, and the ledger names
+  // the reviewer the record wrote (bare model, as the project tool spells it).
+  const onChain = setup({ config: { reviewers: chain } })
+  writeApproval(onChain.root, HANDOFF, boundApproval(onChain.root, HANDOFF, { handoffSha: onChain.digest, reviewer: 'deepseek-v4.1-flash:1214' }))
+  await preStep(onChain.made, { agent: onChain.agent({ id: 'session-fixture-on-chain' }), messages: [onChain.delivery()] })
+  assert.equal(onChain.made.calls.fullAccess, 1, 'the on-chain review is granted')
+  assert.deepEqual(grants(onChain.plugin).map(event => [event.reviewer, event.verdict]), [['deepseek-v4.1-flash:1214', 'READY']])
+  assert.equal((await onChain.made.tools.get('relay_handoff_check').execute({ handoff: HANDOFF }, { agent: onChain.agent() })).ok, true)
+  // `provider/model` spelling also grants through verifyBootstrap; same model under another provider is refused.
+  assert.equal(verifyBootstrap({
+    root: onChain.root, cwd: onChain.root, prompt: onChain.prompt, reviewers: chain,
+  }) !== null, true)
+  writeApproval(onChain.root, HANDOFF, boundApproval(onChain.root, HANDOFF, { handoffSha: onChain.digest, reviewer: 'ollama/deepseek-v4.1-flash:1214' }))
+  assert.equal(verifyBootstrap({ root: onChain.root, cwd: onChain.root, prompt: onChain.prompt, reviewers: chain })?.reviewer, 'ollama/deepseek-v4.1-flash:1214')
+  writeApproval(onChain.root, HANDOFF, boundApproval(onChain.root, HANDOFF, { handoffSha: onChain.digest, reviewer: 'ollama-b/deepseek-v4.1-flash:1214' }))
+  assert.equal(verifyBootstrap({ root: onChain.root, cwd: onChain.root, prompt: onChain.prompt, reviewers: chain }), null, 'same model on another provider is off-chain')
+  assert.match(notice.content[0].text, /已启用候选：ollama\/deepseek-v4\.1-flash:1214/)
+
+  // `enforce: false` is the documented opt-out: the K3.2 record grants again.
+  const unenforced = setup({ config: { reviewers: { ...chain, enforce: false } } })
+  writeApproval(unenforced.root, HANDOFF, boundApproval(unenforced.root, HANDOFF, { handoffSha: unenforced.digest, reviewer: 'k3.2-flash' }))
+  await preStep(unenforced.made, { agent: unenforced.agent({ id: 'session-fixture-unenforced' }), messages: [unenforced.delivery()] })
+  assert.equal(unenforced.made.calls.fullAccess, 1)
+  assert.deepEqual(grants(unenforced.plugin).map(event => event.reviewer), ['k3.2-flash'])
+  assert.match(notice.content[0].text, /已启用候选：ollama\/deepseek-v4\.1-flash:1214/)
+})
+
+test('P1-2: gate notices list enabled candidates for chain refusals and omit the chain rule when enforce is false', async () => {
+  const chain = {
+    strategy: 'first-available',
+    effort: 'high',
+    enforce: true,
+    candidates: [
+      { provider: 'kimi-a', model: 'k3.2-flash', enabled: false },
+      { provider: 'ollama', model: 'deepseek-v4.1-flash:1214', enabled: true },
+    ],
+  }
+  // Chain refusal with enforce on: notice lists the enabled candidates and the chain rule.
+  const offChain = setup({ config: { reviewers: chain } })
+  writeApproval(offChain.root, HANDOFF, boundApproval(offChain.root, HANDOFF, { handoffSha: offChain.digest, reviewer: 'k3.2-flash' }))
+  const chainDenial = await assertDenied(offChain, undefined, 'approval-reviewer-disabled')
+  assert.match(chainDenial.notice.content[0].text, /已启用候选：ollama\/deepseek-v4\.1-flash:1214/)
+  assert.match(chainDenial.notice.content[0].text, /reviewer 必须是 relay_reviewers 列出的已启用候选/)
+
+  // With `enforce: false` a denial for a NON-chain reason omits the chain rule.
+  const unenforcedOther = setup({ bound: false, config: { reviewers: { ...chain, enforce: false } } })
+  const otherDenial = await assertDenied(unenforcedOther, undefined, 'approval-review-unbound')
+  assert.doesNotMatch(otherDenial.notice.content[0].text, /reviewer 必须是 relay_reviewers 列出的已启用候选/)
+  assert.match(otherDenial.notice.content[0].text, /verdict: READY、p0: 0。/)
+})
+
+test('P1-3: a reviewer disabled after grant and remount does not strip bootstrap recognition or failover, while new grants check the chain', async () => {
+  const chain = {
+    strategy: 'first-available',
+    effort: 'high',
+    enforce: true,
+    candidates: [
+      { id: 'kimi-a/k3.1-pro', provider: 'kimi-a', model: 'k3.1-pro', enabled: true },
+      { id: 'ollama/deepseek-v4.1-flash:1214', provider: 'ollama', model: 'deepseek-v4.1-flash:1214', enabled: true },
+    ],
+  }
+  const models = {
+    ollama: [modelInfo('deepseek-v4.1-flash:1017')],
+    'ollama-b': [modelInfo('deepseek-v4.1-flash:1017')],
+    'deepseek-account': [modelInfo('deepseek-flash')],
+  }
+  const run = setup({ config: { reviewers: chain }, ctxOptions: { models } })
+  const delivery = run.delivery()
+  const own = run.agent({
+    id: 'session-fixture-grant-then-disable',
+    surface: [{ type: 'user/message', seq: 1, time: 1, data: delivery }],
+  })
+  // Granted while kimi-a/k3.1-pro is enabled (default fixture approval names kimi-a/k3.1-pro).
+  await preStep(run.made, { agent: own, messages: [delivery] })
+  assert.equal(run.made.calls.fullAccess, 1)
+  assert.equal(grants(run.plugin).length, 1)
+
+  // Now disable that reviewer in the chain and remount (fresh in-memory grant set).
+  const disabledChain = {
+    ...chain,
+    candidates: chain.candidates.map(candidate => candidate.id === 'kimi-a/k3.1-pro' ? { ...candidate, enabled: false } : candidate),
+  }
+  run.plugin.dispose()
+  await run.made.runEffects()
+  const remounted = mountPlugin(run.made.ctx, demoConfig(run.root, { reviewers: disabledChain }), { home: run.home })
+
+  // Recognition does not re-check the chain: relay_status.bootstrapSession stays true...
+  const status = await run.made.tools.get('relay_status').execute({}, { agent: own })
+  assert.equal(status.bootstrapSession, true, 'an already-delivered byte-bound bootstrap stays recognised after remount')
+  // ...and a route failure still fails over to the next lead route.
+  await requestError(run.made, { agent: own, provider: 'ollama' })
+  assert.deepEqual(own.selections.map(selection => `${selection.provider}/${selection.model}`), ['ollama-b/deepseek-v4.1-flash:1017'])
+  assert.equal(remounted.stats.recent({ limit: 100, kind: 'failover' }).length, 1)
+
+  // But a NEW turn 1 / step 1 delivery naming the now-disabled reviewer is denied the grant.
+  const fresh = run.agent({ id: 'session-fixture-new-delivery-after-disable' })
+  const denied = await preStep(run.made, { agent: fresh, messages: [run.delivery()] })
+  assert.ok(noticeOf(denied), 'the new turn-1 delivery gets a gate denial notice')
+  assert.equal(run.made.calls.fullAccess, 1, 'no further full-access grant happened')
+  assert.equal(gateEvents(remounted).filter(event => event.sessionId === fresh.session.id)[0]?.meta.code, 'approval-reviewer-disabled')
+  remounted.dispose()
+})
+
+test('P2-2 face 1: a new delivery refused by the chain is not lifted but stays recognized for status and failover', async () => {
+  const chain = {
+    strategy: 'first-available',
+    effort: 'high',
+    enforce: true,
+    candidates: [
+      { id: 'kimi-a/k3.2-flash', provider: 'kimi-a', model: 'k3.2-flash', enabled: false },
+      { id: 'ollama/deepseek-v4.1-flash:1214', provider: 'ollama', model: 'deepseek-v4.1-flash:1214', enabled: true },
+    ],
+  }
+  const models = {
+    ollama: [modelInfo('deepseek-v4.1-flash:1017')],
+    'ollama-b': [modelInfo('deepseek-v4.1-flash:1017')],
+    'deepseek-account': [modelInfo('deepseek-flash')],
+  }
+  const run = setup({ config: { reviewers: chain }, ctxOptions: { models } })
+  writeApproval(run.root, HANDOFF, boundApproval(run.root, HANDOFF, { handoffSha: run.digest, reviewer: 'k3.2-flash' }))
+  const delivery = run.delivery()
+  const own = run.agent({
+    id: 'session-fixture-chain-denied-recognized',
+    surface: [{ type: 'user/message', seq: 1, time: 1, data: delivery }],
+  })
+  const decision = await preStep(run.made, { agent: own, messages: [delivery], turn: 1, step: 1 })
+  assert.ok(noticeOf(decision), 'the chain refusal folds a gate notice')
+  assert.equal(run.made.calls.fullAccess, 0, 'a chain-denied delivery never lifts full access')
+  assert.deepEqual(grants(run.plugin), [], 'no bootstrap_grant row')
+  const deniedRows = gateEvents(run.plugin).filter(event => event.sessionId === own.session.id)
+  assert.equal(deniedRows.length, 1)
+  assert.deepEqual([deniedRows[0].meta.gate, deniedRows[0].meta.code], ['deny', 'approval-reviewer-disabled'])
+
+  const before = await run.made.tools.get('relay_status').execute({}, { agent: own })
+  assert.equal(before.bootstrapSession, true, 'byte-bound delivery on the surface is still recognized without a grant')
+  assert.equal(before.permissionPreset, 'workspace-write', 'permission preset stays the default')
+
+  await requestError(run.made, { agent: own, provider: 'ollama' })
+  assert.deepEqual(own.selections.map(selection => `${selection.provider}/${selection.model}`), ['ollama-b/deepseek-v4.1-flash:1017'])
+  assert.equal(run.plugin.stats.recent({ limit: 100, kind: 'failover' }).length, 1)
+  const after = await run.made.tools.get('relay_status').execute({}, { agent: own })
+  assert.equal(after.bootstrapSession, true)
+  assert.equal(after.permissionPreset, 'workspace-write')
+  assert.equal(run.made.calls.fullAccess, 0, 'failover switches routes without granting full access')
+  run.plugin.dispose()
+})
+
+test('P2-2 face 2: an off-chain grant made under enforce:false stays recognized with failover after remount', async () => {
+  const chain = {
+    strategy: 'first-available',
+    effort: 'high',
+    enforce: false,
+    candidates: [
+      { id: 'kimi-a/k3.2-flash', provider: 'kimi-a', model: 'k3.2-flash', enabled: false },
+      { id: 'ollama/deepseek-v4.1-flash:1214', provider: 'ollama', model: 'deepseek-v4.1-flash:1214', enabled: true },
+    ],
+  }
+  const models = {
+    ollama: [modelInfo('deepseek-v4.1-flash:1017')],
+    'ollama-b': [modelInfo('deepseek-v4.1-flash:1017')],
+    'deepseek-account': [modelInfo('deepseek-flash')],
+  }
+  const run = setup({ config: { reviewers: chain }, ctxOptions: { models } })
+  writeApproval(run.root, HANDOFF, boundApproval(run.root, HANDOFF, { handoffSha: run.digest, reviewer: 'k3.2-flash' }))
+  const delivery = run.delivery()
+  const own = run.agent({
+    id: 'session-fixture-unenforced-off-chain-grant',
+    surface: [{ type: 'user/message', seq: 1, time: 1, data: delivery }],
+  })
+  await preStep(run.made, { agent: own, messages: [delivery], turn: 1, step: 1 })
+  assert.equal(run.made.calls.fullAccess, 1, 'enforce:false grants the off-chain reviewer')
+  assert.equal(grants(run.plugin).length, 1)
+
+  run.plugin.dispose()
+  await run.made.runEffects()
+  const remounted = mountPlugin(run.made.ctx, demoConfig(run.root, { reviewers: chain }), { home: run.home })
+
+  const status = await run.made.tools.get('relay_status').execute({}, { agent: own })
+  assert.equal(status.bootstrapSession, true)
+  assert.equal(status.permissionPreset, 'danger-full-access', 'an already-granted lift is never rolled back')
+  await requestError(run.made, { agent: own, provider: 'ollama' })
+  assert.deepEqual(own.selections.map(selection => `${selection.provider}/${selection.model}`), ['ollama-b/deepseek-v4.1-flash:1017'])
+  assert.equal(remounted.stats.recent({ limit: 100, kind: 'failover' }).length, 1)
+  remounted.dispose()
 })
 
 test('path safety: absolute escapes, `..`, and symbolic links never grant', async () => {

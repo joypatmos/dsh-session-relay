@@ -69,7 +69,7 @@ import { WorkspaceMatcher, createdAtOf, isSubagentHeader, pathWithin } from './s
 export const name = 'session-relay'
 export const inject = ['tools', 'tokenMeter', 'llm']
 /** Keep in sync with package.json (the packaging test asserts it). */
-export const version = '0.7.7'
+export const version = '0.7.8'
 export const REPOSITORY_URL = 'https://github.com/joypatmos/dsh-session-relay'
 export const START_DELAY_MS = 30_000
 /** Wait past a window's stated reset before resuming on it (clock skew, propagation). */
@@ -216,10 +216,15 @@ const OPEN_OUTPUT = { type: 'object', additionalProperties: true }
  * The public proof stays `{ handoff, sha, reviewer, verdict, relayId }`: the
  * receipt binding is internal to the gate and is not part of this shape.
  *
+ * `reviewers` is optional: when passed (turn 1 / step 1 grant, pre-flight)
+ * and `enforce` is on, an approval or receipt naming a reviewer outside the
+ * enabled chain is denied. Session recognition (`isBootstrapSession`) omits
+ * `reviewers` so already-delivered byte-bound bootstraps keep recognition.
+ *
  * @returns {{ handoff: string, sha: string, reviewer: string|null, verdict: string|null, relayId: string|null }|null}
  */
-export function verifyBootstrap({ root, cwd, prompt, approvalSuffix = '.approval.json' }) {
-  const result = evaluateBootstrap({ root, cwd, prompt, approvalSuffix })
+export function verifyBootstrap({ root, cwd, prompt, approvalSuffix = '.approval.json', reviewers }) {
+  const result = evaluateBootstrap({ root, cwd, prompt, approvalSuffix, reviewers })
   if (result.status !== 'grant') return null
   return {
     handoff: result.proof.handoff,
@@ -644,6 +649,7 @@ export function mount(ctx, config, options = {}) {
       reviewers: {
         strategy: cfg.reviewers.strategy,
         effort: cfg.reviewers.effort,
+        enforce: cfg.reviewers.enforce !== false,
         candidates: reviewerDirectory.describe(cfg.reviewers, reviewerDirectory.peek(cfg.reviewers)),
       },
       kpi: aggregate('all').totals,
@@ -2025,6 +2031,7 @@ export function mount(ctx, config, options = {}) {
             cwd,
             prompt: bootstrap.prompt,
             approvalSuffix: cfg.policy.approvalSuffix,
+            reviewers: cfg.reviewers,
           })
           // Only a verified scheduled bootstrap escalates; a pasted marker does not.
           if (evaluation.status === 'grant' && grantFullAccess(ctx, agent)) {
@@ -2058,7 +2065,12 @@ export function mount(ctx, config, options = {}) {
               sha256: evaluation.sha,
               meta: { gate: 'deny', code, reasons: evaluation.reasons.length },
             })
-            folded.push(buildHandoffGateMessage({ handoff: evaluation.handoff, sha: evaluation.sha, reasons: evaluation.reasons }))
+            folded.push(buildHandoffGateMessage({
+              handoff: evaluation.handoff,
+              sha: evaluation.sha,
+              reasons: evaluation.reasons,
+              reviewerEnforce: cfg.reviewers.enforce !== false,
+            }))
           }
         }
       }
@@ -2140,6 +2152,7 @@ export function mount(ctx, config, options = {}) {
           emergency: projected >= cfg.emergencyThresholdTokens,
           relayTool: existsSync(join(workspace.root, 'tools', 'session_relay.py')),
           budget: capped ? { budget: budgetTokens, reserve: BUDGET_RESERVE_TOKENS, line: relayLine } : null,
+          reviewerEnforce: cfg.reviewers.enforce !== false,
         })
         stats.append({
           kind: 'relay_due',
@@ -2376,7 +2389,11 @@ export function mount(ctx, config, options = {}) {
    * in-mount memory of the grant is gone too. Wherever the prompt is read
    * from, the proof is the same: a scheduled delivery, the configured
    * marker, and a handoff sha that matches the approval record and the
-   * reviewer receipt (`verifyBootstrap`). The log read is bounded to
+   * reviewer receipt (`verifyBootstrap` without `reviewers` — chain
+   * membership is checked only at the turn 1 / step 1 grant, never on
+   * recognition, so a reviewer later disabled or granted under 0.7.7 does
+   * not revoke an already-delivered bootstrap's recognition or failover).
+   * The log read is bounded to
    * `BOOTSTRAP_LOG_SCAN_EVENTS` events and starts at seq 0: with today's
    * delivery path a bootstrap delivery sits at the start of the log (one
    * logged beyond the bound is not seen on this path), and a fork's
@@ -2391,7 +2408,8 @@ export function mount(ctx, config, options = {}) {
       if (message?.source?.kind !== 'schedule') return false
       const prompt = scheduledPrompt(textOf(message), cfg.policy.bootstrapMarker)
       if (!isBootstrapPrompt(prompt, cfg.policy.bootstrapMarker)) return false
-      // A surface marker alone is not proof: re-check the handoff/approval sha.
+      // A surface marker alone is not proof: re-check the handoff/approval sha
+      // (byte binding only; the reviewer chain is not re-checked on recognition).
       return verifyBootstrap({ root: workspace.root, cwd, prompt, approvalSuffix: cfg.policy.approvalSuffix }) !== null
     })
     if (onSurface) return true
@@ -3206,7 +3224,9 @@ export function mount(ctx, config, options = {}) {
       description:
         'List or pick the reviewer for the next handoff review. action=list returns every configured candidate with `catalogAvailable`; action=pick selects one. '
         + '`catalogAvailable: true` only means the provider catalog registers the model. Nothing here proves quota, credentials or the reasoning tier: '
-        + '`probed` is always false. On a successful pick, create the review subagent with that provider/model and the configured effort.',
+        + '`probed` is always false. On a successful pick, create the review subagent with that provider/model and the configured effort. '
+        + 'With `enforce: true` the bootstrap approval gate refuses an approval record whose reviewer is not an enabled candidate of this chain, '
+        + 'so a review run on any other model (even one listed but disabled) has to be redone before the relay can proceed.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -3237,7 +3257,10 @@ export function mount(ctx, config, options = {}) {
         return {
           ...result,
           next: result.ok
-            ? `Create the review subagent with provider "${result.candidate.provider}", model "${result.candidate.model}", reasoningEffort "${cfg.reviewers.effort}", read-only.`
+            ? `Create the review subagent with provider "${result.candidate.provider}", model "${result.candidate.model}", reasoningEffort "${cfg.reviewers.effort}", read-only`
+              + (cfg.reviewers.enforce === false
+                ? '.'
+                : `; the approval gate only accepts this chain, so the approval record's reviewer and the receipt's reviewer line must name "${result.candidate.provider}/${result.candidate.model}" (or its bare model "${result.candidate.model}").`)
             : 'Fix the reviewer configuration (enable a candidate whose model the provider catalog lists) before starting the review.',
         }
       },
@@ -3276,13 +3299,27 @@ export function mount(ctx, config, options = {}) {
           approvalSuffix: typeof input.approval_suffix === 'string' && input.approval_suffix.trim() !== ''
             ? input.approval_suffix.trim()
             : cfg.policy.approvalSuffix,
+          reviewers: cfg.reviewers,
         })
         let next
         if (result.ok) {
           next = '预检通过：审批记录、handoff 与复核回执相互匹配，可以 schedule_create(target=new_once, +1min)。'
         } else {
-          const firstCode = result.reasons[0]?.code
-          if (firstCode === 'review-verdict-block-missing') {
+          const chainCodeOrder = ['approval-reviewer-not-in-chain', 'approval-reviewer-disabled', 'review-reviewer-not-in-chain', 'review-reviewer-mismatch']
+          const chainCode = chainCodeOrder.find(code => result.reasons.some(reason => reason.code === code))
+          const firstCode = chainCode ?? result.reasons[0]?.code
+          if (firstCode === 'approval-reviewer-not-in-chain' || firstCode === 'approval-reviewer-disabled' || firstCode === 'review-reviewer-not-in-chain') {
+            const chain = reviewerDirectory.describe(cfg.reviewers, null).filter(candidate => candidate.enabled).map(candidate => `${candidate.provider}/${candidate.model}`).join('、')
+            if (firstCode === 'approval-reviewer-disabled') {
+              next = `这次复核的写法命中的候选已禁用（已启用候选：${chain || '无'}）；先 relay_reviewers(action=pick) 选定候选，用该 provider/model 重新创建只读复核子代理并出新回执，再 approve 重新绑定。审批门禁同样会拒绝已禁用候选的提权。`
+            } else if (firstCode === 'review-reviewer-not-in-chain') {
+              next = `复核回执终审块写的复核方不在已启用链内（已启用候选：${chain || '无'}）：用链内候选重新复核，回执与审批记录写同一个，再 approve。`
+            } else {
+              next = `这次复核用的模型不在当前复核方链（已启用候选：${chain || '无'}）；先 relay_reviewers(action=pick) 选定候选，用该 provider/model 重新创建只读复核子代理并出新回执，再 approve 重新绑定。审批门禁同样会拒绝链外复核方的提权。`
+            }
+          } else if (firstCode === 'review-reviewer-mismatch') {
+            next = '审批记录与复核回执终审块写的复核方不一致：以实际复核的模型统一两处（approve --reviewer 与回执 reviewer 行），再重新 approve。'
+          } else if (firstCode === 'review-verdict-block-missing') {
             next = '回执末尾补 ```yaml 代码块（verdict: READY / p0: 0）后重新 approve；不要改正文结论。'
           } else if (firstCode === 'review-sha-mismatch') {
             next = '回执在签批后又被改过：重新 approve 绑定新 sha。'

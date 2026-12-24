@@ -11,11 +11,19 @@
  * 5. `review_file` / `review_sha256` bind a receipt inside the workspace;
  * 6. the receipt contains the handoff sha256;
  * 7. the receipt's last machine-readable block is `verdict: READY`, `p0: 0`.
+ * 8. unless `reviewers.enforce` is off, the reviewer the approval record
+ *    names is an **enabled** candidate of the configured reviewer chain,
+ *    the reviewer named in the receipt's terminal block (`reviewer:` line,
+ *    when present) is also an enabled chain candidate, and the two name
+ *    the same reviewer.
  *
  * What this proves is process compliance, not review quality: the sealing
  * session writes both the approval record and the receipt, so the gate raises
  * the cost of a missing or inconsistent review but cannot prove a review
  * happened. See the security section of README.md.
+ * Rule 8 binds the reviewer to the chain the user configured: a relay sealed
+ * with a model the chain does not carry (or carries disabled) is refused the
+ * auto-grant until it is re-reviewed on the chain.
  *
  * Everything is read-only, synchronous and bounded so the plugin keeps its
  * promise of never writing the workspace:
@@ -36,6 +44,7 @@ import {
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 
 import { bootstrapInfo } from './protocol.js'
+import { checkReviewerChain, enabledChainLabel, normalizeCandidates, parseReviewerName } from './reviewers.js'
 import { pathWithin } from './workspaces.js'
 
 export const HANDOFF_MAX_BYTES = 5 * 1024 * 1024
@@ -193,7 +202,7 @@ export function readBounded(resolved, limit) {
  * mistaken for the block delimiter — a malformed fence can no longer hide a
  * later NEEDS_FIX and leave an earlier READY as "the last block".
  *
- * @returns {{ verdict: string, p0: number|null } | null}
+ * @returns {{ verdict: string, p0: number|null, reviewer?: string } | null}
  */
 export function parseReceiptVerdict(text) {
   if (typeof text !== 'string') return null
@@ -217,17 +226,61 @@ export function parseReceiptVerdict(text) {
     const block = lines.slice(index + 1, end)
     let verdict = null
     let p0 = null
+    let reviewer = null
     for (const line of block) {
       const parsedVerdict = /^\s*verdict\s*:\s*([A-Za-z_]+)\s*$/.exec(line)
       if (parsedVerdict !== null) verdict = parsedVerdict[1].toUpperCase()
       const parsedP0 = /^\s*p0\s*:\s*(\d+)\s*$/.exec(line)
       if (parsedP0 !== null) p0 = Number(parsedP0[1])
+      const parsedReviewer = /^\s*reviewer\s*:\s*(.+?)\s*$/.exec(line)
+      if (parsedReviewer !== null) reviewer = parsedReviewer[1].replace(/^["'`]|["'`]$/g, '')
     }
-    if (verdict !== null) found = { verdict, p0 }
+    if (verdict !== null) {
+      found = { verdict, p0 }
+      // The key is omitted when the block names no reviewer, so callers that
+      // compare the whole object keep the `{ verdict, p0 }` shape.
+      if (reviewer !== null) found.reviewer = reviewer
+    }
     if (end >= lines.length) break
     index = end
   }
   return found
+}
+
+/** Cap a reviewer string echoed into a reason message (P2-4: 120 chars + …). */
+function clipReviewer(value) {
+  const text = String(value ?? '')
+  return text.length > 120 ? `${text.slice(0, 120)}…` : text
+}
+
+/**
+ * Whether two free-form reviewer strings name the same reviewer. Both sides
+ * are first resolved through `parseReviewerName` against the chain: when both
+ * resolve to candidates, they are the same reviewer iff they share a candidate
+ * `id`. Otherwise the fallback compares `{provider, model}` case-insensitively:
+ * a bare model name matches any `provider/model` of that model (the project
+ * tool writes `k3.2-flash`, a receipt may name the account); two explicit
+ * providers must agree.
+ */
+function sameReviewer(left, right, candidates) {
+  const list = Array.isArray(candidates) ? candidates : normalizeCandidates(candidates ?? {})
+  const leftMatches = parseReviewerName(left, list)
+  const rightMatches = parseReviewerName(right, list)
+  if (leftMatches.length > 0 && rightMatches.length > 0) {
+    const rightIds = new Set(rightMatches.map(candidate => candidate.id))
+    return leftMatches.some(candidate => rightIds.has(candidate.id))
+  }
+  const key = value => {
+    const text = typeof value === 'string' ? value.trim() : ''
+    const slash = text.indexOf('/')
+    return slash > 0 && slash < text.length - 1
+      ? { provider: text.slice(0, slash).toLowerCase(), model: text.slice(slash + 1).toLowerCase() }
+      : { provider: null, model: text.toLowerCase() }
+  }
+  const a = key(left)
+  const b = key(right)
+  if (a.model !== b.model) return false
+  return a.provider === null || b.provider === null || a.provider === b.provider
 }
 
 /** Resolve the receipt: first root-relative, then beside the handoff (archive). */
@@ -241,10 +294,14 @@ function resolveReview({ base, handoffAbs, reviewFile }) {
 /**
  * Check the approval record and the receipt it binds.
  *
- * @param {{ base: string, handoffAbs: string, actualSha: string, approval: object }} options
+ * The reviewer chain is checked only when a `reviewers` config block is passed
+ * in and its `enforce` is not `false`; callers that omit it keep the byte
+ * binding alone.
+ *
+ * @param {{ base: string, handoffAbs: string, actualSha: string, approval: object, reviewers?: object }} options
  * @returns {{ reasons: Array<{code: string, message: string}>, review: {file: string, sha256: string}|null }}
  */
-export function checkBinding({ base, handoffAbs, actualSha, approval }) {
+export function checkBinding({ base, handoffAbs, actualSha, approval, reviewers }) {
   const reasons = []
   const add = (code, message) => {
     if (!reasons.some(item => item.code === code)) reasons.push(reason(code, message))
@@ -269,6 +326,19 @@ export function checkBinding({ base, handoffAbs, actualSha, approval }) {
 
   const reviewer = typeof approval?.reviewer === 'string' ? approval.reviewer.trim() : ''
   if (reviewer === '') add('approval-reviewer-missing', '审批记录缺少 reviewer')
+  const chainEnforced = reviewers !== undefined && reviewers !== null && reviewers.enforce !== false
+  const enabledLabel = chainEnforced ? enabledChainLabel(reviewers) : ''
+  if (chainEnforced && reviewer !== '') {
+    const chain = checkReviewerChain(reviewer, reviewers)
+    if (chain.enforced && !chain.ok) {
+      add(
+        chain.reason === 'reviewer-disabled' ? 'approval-reviewer-disabled' : 'approval-reviewer-not-in-chain',
+        chain.reason === 'reviewer-disabled'
+          ? `审批记录的 reviewer「${clipReviewer(reviewer)}」该写法命中的候选在复核方链中已全部禁用；用 relay_reviewers(action=pick) 选定的已启用候选重新复核；已启用候选：${enabledLabel}`
+          : `审批记录的 reviewer「${clipReviewer(reviewer)}」不在当前复核方链中；用 relay_reviewers(action=pick) 选定的已启用候选重新复核；已启用候选：${enabledLabel}`,
+      )
+    }
+  }
 
   const reviewFile = typeof approval?.review_file === 'string' ? approval.review_file.trim() : ''
   const reviewSha = typeof approval?.review_sha256 === 'string' ? approval.review_sha256.trim().toLowerCase() : ''
@@ -312,6 +382,20 @@ export function checkBinding({ base, handoffAbs, actualSha, approval }) {
     if (final.p0 === null) add('review-p0-missing', '复核回执的终审块缺少 p0')
     else if (final.p0 !== 0) add('review-p0-not-zero', `复核回执的终审 p0 必须为 0（当前：${final.p0}）`)
     if (final.verdict !== verdict) add('review-verdict-mismatch', '复核回执的终审 verdict 与审批记录的 verdict 不一致')
+    if (chainEnforced && typeof final.reviewer === 'string' && final.reviewer.trim() !== '') {
+      if (reviewer !== '' && !sameReviewer(final.reviewer, reviewer, normalizeCandidates(reviewers))) {
+        add('review-reviewer-mismatch', `复核回执终审块的 reviewer「${clipReviewer(final.reviewer)}」与审批记录的 reviewer「${clipReviewer(reviewer)}」不一致`)
+      }
+      const receiptChain = checkReviewerChain(final.reviewer, reviewers)
+      if (receiptChain.enforced && !receiptChain.ok) {
+        add(
+          'review-reviewer-not-in-chain',
+          receiptChain.reason === 'reviewer-disabled'
+            ? `复核回执终审块指名的复核方「${clipReviewer(final.reviewer)}」在复核方链中已被禁用；用 relay_reviewers(action=pick) 选定的已启用候选重新复核；已启用候选：${enabledLabel}`
+            : `复核回执终审块指名的复核方「${clipReviewer(final.reviewer)}」不在当前复核方链中；用 relay_reviewers(action=pick) 选定的已启用候选重新复核；已启用候选：${enabledLabel}`,
+        )
+      }
+    }
   }
   return { reasons: reasons.slice(0, REASON_LIMIT), review }
 }
@@ -321,7 +405,7 @@ function deny(info, reasons) {
 }
 
 /** Verify one base directory (workspace root, or the session cwd as fallback). */
-function evaluateAt(base, info, approvalSuffix) {
+function evaluateAt(base, info, approvalSuffix, reviewers) {
   const handoff = resolveFile({ root: base, base, path: info.handoff })
   if (!handoff.ok) return deny(info, [pathReason('handoff', handoff.code)])
 
@@ -346,7 +430,7 @@ function evaluateAt(base, info, approvalSuffix) {
     return deny(info, [reason('handoff-sha-mismatch', 'handoff 的实际 sha256 与提示词里的 sha256 不一致')])
   }
 
-  const binding = checkBinding({ base, handoffAbs: handoff.abs, actualSha, approval })
+  const binding = checkBinding({ base, handoffAbs: handoff.abs, actualSha, approval, reviewers })
   if (binding.reasons.length > 0) return deny({ ...info, sha: actualSha }, binding.reasons)
   return {
     status: 'grant',
@@ -367,11 +451,13 @@ function evaluateAt(base, info, approvalSuffix) {
  * bounded-read and binding rules as `evaluateBootstrap`, without writing any
  * file or ledger entry.
  *
- * @param {{ root?: string, handoff?: string, sha256?: string, approvalSuffix?: string }} options
+ * @param {{ root?: string, handoff?: string, sha256?: string, approvalSuffix?: string, reviewers?: object }} options
+ *   `reviewers` is the configured chain; when passed with `enforce` not false,
+ *   an approval whose reviewer is outside the enabled chain is refused.
  * @returns {{ ok: false, status: 'deny', handoff: string, sha: string|null, reasons: Array<{code: string, message: string}> }
  *   | { ok: true, status: 'grant', handoff: string, sha: string, proof: object }}
  */
-export function checkApproval({ root, handoff, sha256, approvalSuffix = '.approval.json' } = {}) {
+export function checkApproval({ root, handoff, sha256, approvalSuffix = '.approval.json', reviewers } = {}) {
   const handoffRel = typeof handoff === 'string' ? handoff.trim() : ''
   const fail = (sha, reasons, rel = handoffRel) => ({
     ok: false,
@@ -418,7 +504,7 @@ export function checkApproval({ root, handoff, sha256, approvalSuffix = '.approv
     return fail(actualSha, [reason('approval-unreadable', '审批记录必须是 JSON 对象')], relHandoff)
   }
 
-  const binding = checkBinding({ base: root, handoffAbs: resolvedHandoff.abs, actualSha, approval })
+  const binding = checkBinding({ base: root, handoffAbs: resolvedHandoff.abs, actualSha, approval, reviewers })
   if (binding.reasons.length > 0) return fail(actualSha, binding.reasons, relHandoff)
 
   return {
@@ -440,12 +526,14 @@ export function checkApproval({ root, handoff, sha256, approvalSuffix = '.approv
 /**
  * Evaluate a bootstrap prompt.
  *
- * @param {{ root?: string, cwd?: string, prompt?: string, approvalSuffix?: string }} options
+ * @param {{ root?: string, cwd?: string, prompt?: string, approvalSuffix?: string, reviewers?: object }} options
+ *   `reviewers` is the configured chain; when passed with `enforce` not false,
+ *   an approval whose reviewer is outside the enabled chain is refused.
  * @returns {{ status: 'none' }
  *   | { status: 'deny', handoff: string, sha: string, reasons: Array<{code: string, message: string}> }
  *   | { status: 'grant', proof: object }}
  */
-export function evaluateBootstrap({ root, cwd, prompt, approvalSuffix = '.approval.json' } = {}) {
+export function evaluateBootstrap({ root, cwd, prompt, approvalSuffix = '.approval.json', reviewers } = {}) {
   const info = bootstrapInfo(prompt)
   if (info === null) return { status: 'none' }
   const bases = []
@@ -454,7 +542,7 @@ export function evaluateBootstrap({ root, cwd, prompt, approvalSuffix = '.approv
   }
   const denials = []
   for (const base of bases) {
-    const result = evaluateAt(base, info, approvalSuffix)
+    const result = evaluateAt(base, info, approvalSuffix, reviewers)
     if (result.status === 'grant') return result
     if (result.status === 'deny') denials.push(result)
   }

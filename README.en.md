@@ -47,7 +47,7 @@ configurable, with a sidebar panel that keeps the statistics and ledgers.
 | Decision gate | Enabled by default for matched workspaces: injects a per-turn rule (independent `source.kind`) requiring `ask_user_question` with 2–4 options for decisions, and attempts at most one nudge on `agent/turn-stopping` (recording `decision_nudge` on success) when the turn's terminal text is not the normalized completion line `已完成，无需决策` |
 | Three lines | Soft / hard / emergency, all adjustable (default 430k / 450k / 480k), validated on both the client and the host |
 | Never compact | Sessions in matched workspaces are no longer compacted automatically by DSH (step-boundary pressure, model-switch pressure and overflow recovery are all turned away); the full context stays up to the relay lines and the session writes a handoff; every block is a `compaction_blocked` row; a manual `/compact` still works |
-| Reviewer candidates | Enable, reorder and add your own provider/model entries; strategy "first available (probed)" or "fixed priority" |
+| Reviewer candidates | Enable, reorder and add your own provider/model entries; strategy "first available (probed)" or "fixed priority"; the "refuse off-chain reviewers" switch (on by default) binds the approval gate to the enabled candidates |
 | Lead command chain | Four strategies (inherit / lock / availability / round-robin); the candidate order is also the failover order, each route carries its own reasoning effort, and a matched non-subagent session is auto-selected at most once (no retry after a failure) |
 | Worker model | Enabled by default: `relay_due` gains a division-of-labour line suggesting a catalog-visible account; `relay_worker` is a read-only probe and never creates a subagent |
 | Panel | Sidebar entry "Session Relay" with four tabs: Overview / Statistics / Settings / Ledger, in Chinese and English, following the light/dark theme |
@@ -258,6 +258,33 @@ and `kimi-c` routes — **they are only examples**; replace them with routes and
 The injected relay notice lists the effective reviewer chain in order and states that catalog visibility only means
 the model is registered.
 
+**The chain is a gate, not advice (`reviewers.enforce`, on by default).** `relay_reviewers`'s `pick` is only a helper:
+the lead may skip it and start a review subagent on some other model — which is exactly what one relay did on
+2026-12-23 (the config had `k3.2-flash` disabled as a reviewer and only `ollama/deepseek-v4.1-flash:1214` enabled,
+yet the old session dispatched K3.2 Flash per the project's own policy and sealed the relay). The gate therefore
+checks at the relay point: the `reviewer` of the approval record must be an **enabled** candidate of the current
+chain, and when the receipt's terminal block carries a `reviewer:` line, that reviewer must also be on the enabled
+chain and name the same reviewer as the record:
+
+- **Name resolution order** (`provider` and `model` comparisons are case-insensitive; candidate `id` is exact):
+  ① exact candidate `id` (custom ids such as `primary` work) → ② `provider/model` split at the first `/` →
+  ③ the whole string as a bare model name (so slash-bearing bare model ids like `meta-llama/llama-3.3-70b` work directly).
+  A bare model passes while any candidate matched by that spelling is enabled; a `provider/model` spelling matches only
+  that provider's candidates.
+- **Four chain refusal codes**: the record's spelling matches no chain candidate → `approval-reviewer-not-in-chain`;
+  every candidate matched by that spelling is disabled (a provider-qualified disabled account is refused even if another
+  account of the same model is enabled) → `approval-reviewer-disabled`; the reviewer named in the receipt's terminal block
+  is off-chain or disabled → `review-reviewer-not-in-chain`; the receipt and the record do not name the same reviewer
+  (`sameReviewer`: when both sides resolve to candidates they share a candidate `id`; otherwise a case-insensitive
+  `{provider, model}` comparison where a bare model matches any provider) → `review-reviewer-mismatch`. Every one of these
+  codes leaves the next session **without the auto-grant**.
+- Chain-refusal messages end with `已启用候选：a、b`, so both `relay_handoff_check` (`next`) and the gate notice (which
+  prints `reasons`) state the reason and list the enabled candidates; the pre-flight `next` also distinguishes
+  "model not in chain", "candidate disabled" and "reviewer named in receipt not in the enabled chain". Reviewer strings
+  echoed into messages are truncated to 120 characters plus `…`.
+- Turning `enforce` off (`reviewers.enforce: false`) restores the byte-binding checks alone, and the gate notice then omits
+  the chain hard requirement.
+
 ### Lead command chain and worker model
 
 The **Lead command chain** decides how the session's main model is picked; the candidate order is also the failover
@@ -316,7 +343,7 @@ refresh and the auto-refresh interval (5 / 15 / 30 / 60 s / off). The chosen int
 | --- | --- |
 | Overview | 4 KPIs (monitored sessions, relay due (hard line), handoffs, average active time), the latest 20 sessions, the latest 30 events, a backfill status strip with a "Backfill history" button |
 | Statistics | Range switch (24 hours / 7 days / 30 days / all), a column chart by day (relay due / handoffs), tables by workspace, by reviewer and the session detail, CSV export (session detail) or JSON export (the whole statistics result) |
-| Settings | General, thresholds, workspace rules, reviewer candidates, lead command chain, worker model, advanced options; a sticky save bar (Save / Discard changes / Reset to defaults). Each of the three candidate cards has its own "Probe" button and shows the catalog visibility per row |
+| Settings | General, thresholds, workspace rules, reviewer candidates (with the "refuse off-chain reviewers" switch), lead command chain, worker model, advanced options; a sticky save bar (Save / Discard changes / Reset to defaults). Each of the three candidate cards has its own "Probe" button and shows the catalog visibility per row |
 | Ledger | The handoff document ledger (RELAY_STATUS, reviewer, verdict, sha256, approval time, old session; path and sha can be copied) and the event ledger (filter by kind, latest 100) |
 
 ### History backfill
@@ -354,7 +381,7 @@ plugin_manager install_bundle <plugin-dir>
 `dsh-session-relay` is a different, unrelated plugin — do not install it. Ask the agent in DSH to run:
 
 ```
-plugin_manager install_bundle @joypatmos/dsh-session-relay@0.7.7
+plugin_manager install_bundle @joypatmos/dsh-session-relay@0.7.8
 ```
 
 Since 0.4.2 the npm name equals the `name` in this repository's `package.json`; before that, a local installation
@@ -426,7 +453,8 @@ at all.
 
 The relay notice is a `role: user` message. It states the measured pressure and the three lines, the path of the policy
 document, the effective reviewer chain, the hint to call `relay_reviewers(action=pick)` first, and the rule that the
-old session turns read-only once the handoff is done. When the workspace holds a `tools/session_relay.py`, the notice
+old session turns read-only once the handoff is done (with `reviewers.enforce` on it also says that a review on an
+off-chain or disabled model earns no grant). When the workspace holds a `tools/session_relay.py`, the notice
 suggests drafting and sealing with it; otherwise it says to draft following the project convention. A session normally
 receives the notice once.
 
@@ -452,6 +480,14 @@ The decision lives in `src/handoff-gate.js`. **All of the following must hold:**
 - The receipt's actual sha256 equals `review_sha256`, and its text contains the full sha256 of the handoff it reviewed;
 - The **last** fenced block of the receipt that carries a `verdict:` line is `verdict: READY`, `p0: 0` (one block per
   review round: an early `NEEDS_FIX` does not block, a later `NEEDS_FIX` wins).
+- Unless `reviewers.enforce` is off, the `reviewer` of the approval record and the `reviewer:` line of the receipt's
+  terminal block (when present) are both **enabled** candidates of the current reviewer chain (see
+  [Reviewer candidates](#reviewer-candidates): resolved by candidate `id` → `provider/model` → whole string as bare model,
+  with case-insensitive provider/model matching; an off-chain record spelling → `approval-reviewer-not-in-chain`,
+  a spelling whose candidates are all disabled — including a provider-qualified disabled account even when another
+  account of the same model is enabled — → `approval-reviewer-disabled`, an off-chain or disabled receipt reviewer →
+  `review-reviewer-not-in-chain`), and the receipt's `reviewer:` line, when present, names the same reviewer as the
+  record (otherwise `review-reviewer-mismatch`). Chain-refusal messages list `已启用候选：…` at the end.
 
 Path resolution is threefold: lexical containment, realpath containment, and a refusal of a symbolic link as the final
 component. The three files have independent size caps (handoff 5 MiB, approval 256 KiB, receipt 512 KiB) and are read
@@ -524,10 +560,14 @@ skipped as before) and the ledger's `failover` event carries `meta.wrap: true` w
 range off the model-visible surface, so the bootstrap delivery leaves the surface while it stays in the append-only session log — and after a plugin reload or a DSH
 restart the mount's in-memory grant is gone too. To decide "verified bootstrap session" the plugin therefore reads, besides its own live grant and the current surface,
 the **first 256 events** of the session log (`BOOTSTRAP_LOG_SCAN_EVENTS`; `readEvents`, falling back to `snapshotEvents` and `eventAt`) for the scheduled delivery,
-held to exactly the same proof as the surface path (a scheduled source, the configured marker, a handoff sha that matches the approval record and the reviewer receipt).
+held to exactly the same proof as the surface path (a scheduled source, the configured marker, a handoff sha that matches the approval record and the reviewer receipt — the same byte-binding proof on both paths; **the reviewer chain is checked only when granting at turn 1 / step 1, never on recognition**).
 The bound of 256 is a conservative upper bound taken from the delivery path in use today (the delivery is the entering batch of turn 1 / step 1, behind only a few
 preamble events) — **not a host guarantee**: a delivery logged beyond it is not found on the log path, while the live grant and the surface path recognise it as before.
-Recognising it from the log grants nothing — it only restores the recognition; `relay_status.bootstrapSession` recovers the same way.
+Recognising it from the log grants nothing — it only restores the recognition; `relay_status.bootstrapSession` recovers the same way
+(`bootstrapSession` likewise checks the chain at grant time, not on recognition): sessions granted under 0.7.7 with an off-chain reviewer,
+sessions denied by the chain without a grant, and sessions whose reviewer was later disabled or removed from the chain are all still recognised as
+bootstrap sessions after a remount / restart as long as the delivery and byte binding are intact, keep automatic route failover, and never have
+already-granted permissions rolled back — what an off-chain review cannot buy is a *new* turn-1 grant.
 
 **Every candidate out of quota: wait for the earliest reopen** (0.7.3): a quota-class failure (`QUOTA` / `RATE_LIMIT` / 429 / 402, or a message
 mentioning quota / 使用上限 / balance) marks the route *closed* in-process (shared by every session, since an account's quota is shared), and the
@@ -579,11 +619,11 @@ candidate, recording `meta.fromModelKnown` / `meta.exactRoute` in the ledger.
 
 | Tool | Parameters | Purpose |
 | --- | --- | --- |
-| `relay_status` | none | Reads the relay state of this session: pressure and the three lines, `state` (`NORMAL` / `SOFT` / `RELAY_DUE` / `UNKNOWN`), whether the notice was injected, whether it is a bootstrap session, the permission preset, whether the current route is on the whitelist, the matched workspace, the reviewer catalog, a statistics summary, the persistence mode and the backfill status; with the no-compaction guard on it also reports `compaction: { block, engine, methods, engines, detail }` (`detail` carries the self-heal diagnostics `inject` / `attempts` / `lastError` / `host` / `realm` / `failed` / `healed` / `lostAt` / `lostReason` and more), the effective relay line `relayLineTokens` (the hard line capped by the model's message budget), `projectedTokens` (the backend's own `measure`, the size of the next request) and `budget` (the finding that the hard / emergency line exceeds the budget; `null` when none) |
+| `relay_status` | none | Reads the relay state of this session: pressure and the three lines, `state` (`NORMAL` / `SOFT` / `RELAY_DUE` / `UNKNOWN`), whether the notice was injected, `bootstrapSession` (whether it is a bootstrap session: chain checked at grant, not at recognition), the permission preset, whether the current route is on the whitelist, the matched workspace, the reviewer catalog, a statistics summary, the persistence mode and the backfill status; with the no-compaction guard on it also reports `compaction: { block, engine, methods, engines, detail }` (`detail` carries the self-heal diagnostics `inject` / `attempts` / `lastError` / `host` / `realm` / `failed` / `healed` / `lostAt` / `lostReason` and more), the effective relay line `relayLineTokens` (the hard line capped by the model's message budget), `projectedTokens` (the backend's own `measure`, the size of the next request) and `budget` (the finding that the hard / emergency line exceeds the budget; `null` when none) |
 | `relay_route` | `{provider, model, reasoningEffort?}` | Selects the lead route for the next model step. Accepts the configured lead chain only (the defaults are A / B / C above; `lock` allows only the first enabled candidate); `reasoningEffort` is omitted or equal to the route's effort; the provider must be registered; every applied switch and every refused call is one `route_switch` row (a call without an owning agent, a re-affirmation of the current route, a disabled plugin, an off-workspace cwd or an excluded subagent record nothing) |
 | `relay_stats` | `{action: summary\|sessions\|ledger, range?, limit?}` | The aggregate (default `summary` + `all`), the session list or the latest events; `limit` is 1–500 |
-| `relay_reviewers` | `{action: list\|pick}` | Lists the candidates with `catalogAvailable`; `pick` selects one by the strategy, records `reviewer_pick` on success and returns the hint for creating the read-only review subagent |
-| `relay_handoff_check` | `{handoff, sha256?, approval_suffix?}` | Read-only pre-flight before scheduling: reuses `src/handoff-gate.js` and the bootstrap gate's own rules to check that the handoff, approval record and reviewer receipt bind; grants nothing and writes no ledger row. Returns `ok: true` with the `proof` on success, otherwise `reasons` (`review-verdict-block-missing`, `review-sha-mismatch`, `approval-missing`, `handoff-sha-mismatch`, `expected-sha-invalid`, …) plus a `next` hint |
+| `relay_reviewers` | `{action: list\|pick}` | Lists the candidates with `catalogAvailable` (and the `enforce` flag); `pick` selects one by the strategy, records `reviewer_pick` on success and returns the hint for creating the read-only review subagent — with `enforce` on, the hint says the record's and the receipt's `reviewer` must name that candidate |
+| `relay_handoff_check` | `{handoff, sha256?, approval_suffix?}` | Read-only pre-flight before scheduling: reuses `src/handoff-gate.js` and the bootstrap gate's own rules to check that the handoff, approval record and reviewer receipt bind (reviewer chain included); grants nothing and writes no ledger row. Returns `ok: true` with the `proof` on success, otherwise `reasons` (`review-verdict-block-missing`, `review-sha-mismatch`, `approval-missing`, `handoff-sha-mismatch`, `expected-sha-invalid`, `approval-reviewer-not-in-chain`, `approval-reviewer-disabled`, `review-reviewer-not-in-chain`, `review-reviewer-mismatch`, …) plus a `next` hint |
 | `relay_lead` | `{probe?}` | Read-only view of the lead strategy, candidates (with catalog facts), the candidate it would pick now, whether the current session route is allowed, and the worker role; `probe: true` refreshes the catalog cache first |
 | `relay_worker` | `{action: list\|pick}` | Read-only probe of the worker candidates; `pick` returns the first catalog-visible account whose effort is supported, and **never** creates a subagent |
 
@@ -608,6 +648,7 @@ Every field has a built-in default; day to day you change them on the Settings t
   "reviewers": {
     "strategy": "first-available",
     "effort": "high",
+    "enforce": true,
     "candidates": [
       { "id": "kimi-a/k3.1-pro", "provider": "kimi-a", "model": "k3.1-pro", "label": "Kimi A · K3.1 Pro", "enabled": true },
       { "id": "kimi-b/k3.1-pro", "provider": "kimi-b", "model": "k3.1-pro", "label": "Kimi B · K3.1 Pro", "enabled": true },
@@ -671,6 +712,7 @@ Every field has a built-in default; day to day you change them on the Settings t
 | `worker.candidates` | `glm-5.4` under `智谱-glm-a` / `智谱-glm-b` | 1–8 entries, at least 1 enabled | Takes the first catalog-visible account whose effort is supported |
 | `reviewers.strategy` | `first-available` | `first-available` \| `priority` | The reviewer selection strategy |
 | `reviewers.effort` | `high` | `off` \| `low` \| `medium` \| `high` \| `max` | The reasoning tier written into the relay notice and the `relay_reviewers` hint |
+| `reviewers.enforce` | `true` | boolean | The approval gate accepts only an **enabled** candidate of the chain at the turn-1 grant (both record and receipt block pass the chain and must agree); recognition of an existing bootstrap never checks the chain; off restores the byte-binding checks alone |
 | `reviewers.candidates` | 3 example candidates | 1–8 entries, at least 1 enabled | The ordered candidate list |
 | `reviewers.candidates[].provider` / `.model` | — | `^[\p{L}\p{N}._:/@+-]{1,80}$` (Unicode; CJK provider ids allowed) | Provider route id and model id |
 | `reviewers.candidates[].id` | `provider/model` | ≤ 160 characters, unique | Candidate id |
@@ -892,7 +934,10 @@ at most 200 rows are kept; the result is cached for 60 seconds.
   text is recorded; field names shaped like `apiKey`, `token`, `secret`, `password` or `credential` are dropped, and
   free-form values have a length limit. The plugin does not read credentials.
 - **The grant has a bar**: only a bootstrap session delivered by the schedule whose handoff, approval record and
-  reviewer receipt bind completely by sha256 is granted full access. Paths pass a lexical and a realpath containment
+  reviewer receipt bind completely by sha256 is granted full access; with `reviewers.enforce` on, the reviewers named in
+  the approval record and the receipt's terminal block must also be enabled chain candidates at the turn-1 / step-1 grant
+  (recognition of an already-delivered session never re-checks the chain and granted permissions are not rolled back).
+  Paths pass a lexical and a realpath containment
   check and may not be a symbolic link; all three files have a size cap and the read verifies that size / mtime did not
   change. **The gate denies the auto-grant, never the execution**: the session keeps its default preset and only gains a
   notice explaining why, while the ledger records `handoff_seen`.
@@ -930,6 +975,7 @@ plugin never makes a model inference call.
 ### Known limitations (current behaviour)
 
 - "Probe" of a reviewer or a lead/worker route is catalog visibility only; quota, credentials and the reasoning tier are unverified.
+- The gate binds the reviewer the **record and receipt name**: it decides whether a review earns the next session's grant; it cannot stop a session from first running a review on an off-chain model and redoing it — that call's cost is the dispatching session's.
 - The lead chain and its per-route efforts live under Settings → Lead command chain (the defaults are the same A / B / C); `lead.strategy` defaults to `inherit`, so the plugin never changes the session model on its own.
 - The soft line is only displayed in the state of `relay_status`.
 - **The no-compaction guard exposes a configuration fact that compaction used to hide**: with the glm-5.4 adapter's
@@ -1091,14 +1137,14 @@ schema against the real `@deepseek-ai/schemastery` when it resolves and skips ot
 | `test/full-access.test.mjs` | The host authorization file: format, path normalisation, mode / owner / symlink / size / count bounds, fail closed on invalid input |
 | `test/guard.test.mjs` | Below and above the lines, injected once, the disabled short-circuit, urgent wording, no event from the soft line, and the host-file lift: once only, never rolled back, subagents and a cwd containing the file protected |
 | `test/decision.test.mjs` | Per-turn decision rule injection & deduplication, mid-turn mount, cross-remount surface idempotency, independent `source.kind` not suppressing `relay_due`, turn-end terminal nudge (earlier ask no longer exempts / exact completion line exempts / completion line buried in prose does not / at most one attempt / no-assistant turn, 20,000 cap, holes and scan errors skip with a warning / 5,000-entry map cap), config & `relay_status` / native schema |
-| `test/bootstrap.test.mjs` | Bound grant and its event, multi-round review, tampered / forged sha / mismatching / missing / oversized approval, receipt negatives, the legacy weak approval refusal, path escapes and symlinks for handoff / receipt / approval, the archive fallback, a denial not suppressing `relay_due` |
-| `test/handoff-gate.test.mjs` | Final-block parsing (multi-round / last block wins / no fence), complete-sha validation, unbound, several field-level reasons |
+| `test/bootstrap.test.mjs` | Bound grant and its event, multi-round review, tampered / forged sha / mismatching / missing / oversized approval, receipt negatives, the legacy weak approval refusal, the reviewer chain (an off-chain K3.2 approval denied / on-chain granted in both bare and `provider/model` spellings / `enforce: false` grants without the chain sentence in the notice / disabling the reviewer after grant and remounting keeps `bootstrapSession` and failover while new turn-1 deliveries are refused), path escapes and symlinks for handoff / receipt / approval, the archive fallback, a denial not suppressing `relay_due` |
+| `test/handoff-gate.test.mjs` | Final-block parsing (multi-round / last block wins / no fence / `reviewer:` line), complete-sha validation, unbound, several field-level reasons, the reviewer-chain check of `checkApproval` / `evaluateBootstrap` (bare record with off-chain/disabled receipt reviewer refused, enabled account allowed, custom id ↔ `provider/model`, slash-bearing bare model names, case-insensitivity, 120-char echo truncation) and the receipt reviewer agreement |
 | `test/failover.test.mjs` | A → B → C, the switch limit, no switch on a non-route failure, the `relay_route` whitelist; the automatic continuation through `whenIdle()`, no resume after a user stop, the `agent/created` and mount sweeps that unstick a parked session, Unicode `relay-meta` |
 | `test/stats.test.mjs` | Append / rotate / prune, aggregates and ranges, `activeMs`, live + forced backfill counted once |
 | `test/zstd-frames.test.mjs` | Single frame / multi-frame / truncated tail / fake magic |
 | `test/backfill.test.mjs` | Multi-frame log parsing, the watermark, repeated backfills, `bootstrap_seen`, a read-only sample of the real store (skipped when absent) |
 | `test/handoffs.test.mjs` | Ledger scan, approval parsing, sha de-duplication, scan bounds |
-| `test/reviewers.test.mjs` | Both strategies, the catalog cache, the `catalogAvailable` / `probed` semantics |
+| `test/reviewers.test.mjs` | Both strategies, the catalog cache, the `catalogAvailable` / `probed` semantics, `checkReviewerChain` / `parseReviewerName` (disabled / off-chain / bare name / exact custom-`id` branch / slash-bearing bare model names / case-insensitivity / `enabledChainLabel` / no chain), the `enforce` flag |
 | `test/lead.test.mjs` | The four lead strategies, worker selection, both read-only tools, the `relay_due` division-of-labour line, one attempt per session (no retry), the round-robin cursor, config-driven failover |
 | `test/api.test.mjs` | Status codes of every route, the same-origin guard, body rules, error sanitising, and the read-only `fullAccess` boundary (HTTP drops it, `/state` reports the host file) |
 | `test/host-wiring.test.mjs` | Route registration and removal, config editor wiring, assembly in both persistence modes |
@@ -1118,12 +1164,12 @@ backfill would make of them. It writes nothing, and its output names no path, us
 | `src/config.js` | Defaults, semantic validation, schema, file fallback |
 | `src/workspaces.js` | Workspace matching and cache |
 | `src/protocol.js` | Markers, decoding and builders of the injected messages (the route chain is driven by the configuration) |
-| `src/handoff-gate.js` | Bootstrap approval gate: threefold path checks, bounded reads, receipt binding |
+| `src/handoff-gate.js` | Bootstrap approval gate: threefold path checks, bounded reads, receipt binding, the reviewer-chain check (`reviewers.enforce`) |
 | `src/stats.js` | Event ledger, session index, aggregates |
 | `src/backfill.js` | Session-log listing and parsing |
 | `src/zstd-frames.js` | Multi-frame zstd decoding |
 | `src/handoffs.js` | Handoff document scan |
-| `src/reviewers.js` | Reviewer candidates, catalog visibility, selection strategy |
+| `src/reviewers.js` | Reviewer candidates, catalog visibility, selection strategy, the `checkReviewerChain` binding |
 | `src/lead.js` | Lead strategies (inherit / lock / availability / round-robin), the candidate directory and worker account selection |
 | `src/http.js` | Same-origin guard, route table, shared JSON and error handling |
 | `locale/{zh,en}.json` | Title and description shown in Plugin Manager |

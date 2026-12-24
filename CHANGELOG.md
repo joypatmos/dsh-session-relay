@@ -5,6 +5,44 @@
 
 ## [Unreleased]
 
+## [0.7.8] - 2026-12-24
+
+### 修复
+
+- **复核方链从「建议」变成「门禁」：审批门禁核对审批记录里的复核方是否在已启用链内（`reviewers.enforce`，默认开）。**
+  - 根因（2026-12-23 22:46 的一次接力）：profile 已把 `kimi-a/b/c` 的 `k3.2-flash` 从复核链禁用、只留 `ollama/deepseek-v4.1-flash:1214`，但 `relay_reviewers(action=pick)` 只是帮手——旧会话从未调用它（台账无 `reviewer_pick`），而是按项目自己的 `SESSION_RELAY_POLICY` §5 / `ACCOUNT_DISPATCH_POLICY` §3-8（明文写着「handoff 复核方仍 K3.2 Flash 不变」）派了 `kimi-a/k3.2-flash` 复核子代理，再用项目工具 `session_relay.py approve --reviewer k3.2-flash` 封包；`relay_handoff_check` 与 bootstrap 门禁只校验字节绑定，对 `reviewer` 字段只查非空，于是 `bootstrap_grant` 带着错误的复核方放行。链外复核方之所以能一路通过，是因为插件此前**没有任何一处**拿配置的链去核对实际复核方。
+  - `src/reviewers.js`：新增 `checkReviewerChain(reviewer, config)`——名称经 `parseReviewerName` 解析（候选 `id` 精确 → `provider/model` → 整串裸模型名，provider/model 忽略大小写）后须命中已启用候选；裸模型名在命中集**任一**候选启用时通过、命中候选全部禁用时拒绝（带 `provider/model` 只匹配该 provider 候选）；链里没有 → `reviewer-not-in-chain`，命中候选全禁用 → `reviewer-disabled`；链无已启用候选或未传配置 → `enforced: false`（交给字节绑定）。另导出 `parseReviewerName`、`enabledChainLabel`；`list()` 输出新增 `enforce`。
+  - `src/handoff-gate.js`：`checkBinding` / `checkApproval` / `evaluateBootstrap` 新增可选 `reviewers` 入参；`enforce !== false` 时审批记录的 `reviewer` 与回执终审块的 `reviewer:` 行（如有）都过链核对，拒绝码 `approval-reviewer-not-in-chain` / `approval-reviewer-disabled`（回执侧链外或禁用为 `review-reviewer-not-in-chain`；消息列出 `relay_reviewers(action=pick)` 的修复路径与「已启用候选：…」，回显 reviewer 截到 120 字符加 `…`）。`parseReceiptVerdict` 另读终审块的 `reviewer:` 行（无则不添加该键，老调用方的 `{ verdict, p0 }` 深比较不受影响）；回执终审块与审批记录指的不是同一个复核方（先按候选解析共享 `id` 判同，否则退回 `{provider, model}` 忽略大小写比较、裸名匹配任一 provider）→ `review-reviewer-mismatch`。
+  - `index.js`：bootstrap 门禁与 `relay_handoff_check` 传入 `cfg.reviewers`（turn 1 / step 1 授予与预检核链），`isBootstrapSession` 识别不传 `reviewers`（识别不核链，既有提权与故障转移识别不受改链 / 禁用影响）；预检对四个链拒绝码给出 `next`（区分模型不在链 / 候选已禁用 / 回执复核方不在已启用链内，列出已启用候选并要求用链内候选重做复核、重新 approve）；`relay_reviewers` 的 `pick` 提示在 `enforce` 开时写明审批记录与回执的 `reviewer` 必须写该候选；`/state.reviewers` 新增 `enforce`。
+  - `src/protocol.js`：接力提醒（`reviewerEnforce` 开时）写明「审批门禁只接受链内已启用候选，拿干活模型复核不会换来提权」；门禁拒绝通知的硬性要求加入复核方链规则。
+  - `src/config.js` / 面板 `client.js`：`reviewers.enforce`（默认 `true`，严格布尔，`reviewers.enforce:not_boolean`）；复核方卡片新增「链外复核方拒绝提权 / Refuse off-chain reviewers」开关，随 `reviewers` 组保存。
+  - 文档：`README.md` / `README.en.md` / `docs/DETAIL.md` 写明链的约束力、四个拒绝码、`enforce` 的退出口径，并在已知限制里如实注明：门禁约束的是审批记录与回执里**写的**复核方（决定一次复核能否换来提权），拦不住会话先用链外模型跑一遍复核再重做。
+
+### 测试
+
+- `test/config.test.mjs`：`reviewers.enforce` 默认 / 严格布尔 / 两种返回路径都带该字段；`test/reviewers.test.mjs`：`checkReviewerChain` / `parseReviewerName` 以用户 2026-12-24 的真实链（K3.2 Flash 三账号禁用 + DeepSeek 启用）覆盖禁用 / 链外 / 裸名 / 自定义 `id`（`id === text` 精确分支及优先级）/ 含 `/` 裸模型名 / 大小写不敏感 / `enabledChainLabel` / 单账号启用 / 无链 / `enforce: false`，`pick` 提示随 `enforce` 变化、`list` 回报标志；`test/handoff-gate.test.mjs`：`checkApproval` / `evaluateBootstrap` 过链（含 2026-12-23 那张 `k3.2-flash` 审批被拒、DeepSeek 两种拼写放行、同模型异 provider 仍链外、裸审批配链外或禁用回执拒绝、自定义 id 与 `provider/model` 互通、含 `/` 模型裸名、大小写不敏感、120 字符截断、无链 / `enforce: false` 不 enforced）、终审块 `reviewer:` 行读取与一致性；`test/bootstrap.test.mjs`：门禁对 K3.2 审批 deny（台账码 `approval-reviewer-disabled`、无 `bootstrap_grant`、通知含链规则与已启用候选）、链内重审 grant、`enforce: false` 放行且非链拒绝通知不含链硬性要求、授权后禁用复核方并**重挂**仍识别 `bootstrapSession` 与故障转移而新 turn-1 投递拒提权；`test/api.test.mjs`：`relay_handoff_check` 的链提示（区分「不在链」「候选已禁用」与回执链外提示）与 `/state.reviewers.enforce` 经 HTTP 配置往返；`test/decision.test.mjs`：`reviewerEnforce` 开 / 关时 `relay_due` 与门禁通知的链规则句断言；`test/client.test.mjs`：开关渲染 / 保存 / 英文标签 / 旧版无字段视为开。
+
+### 复核修订（DeepSeek R1 → R2）
+
+针对独立复核回执 `docs/relay/REVIEWER_CHAIN_GATE_0.7.8_DS_REVIEW.md`（结论 `CHANGES_REQUESTED`，P0×1 / P1×3 / P2×4）逐项修订：
+
+- **P0-1（回执终审块复核方也过链）**：`checkBinding` 在 `chainEnforced` 且回执终审块带非空 `reviewer` 时另调 `checkReviewerChain`——链外或已禁用均拒绝并追加新码 `review-reviewer-not-in-chain`（消息区分「不在当前复核方链中」与「在复核方链中已被禁用」，末尾附「已启用候选：…」），修复「审批写裸模型名 + 回执写链外 provider 或禁用账号」漏检；保留 `sameReviewer` 一致性检查（`review-reviewer-mismatch`）。`relay_handoff_check` 为该码新增 `next`（列已启用候选、要求回执与审批记录写同一个链内候选后重新 approve）。
+- **P1-1（名称解析统一）**：`src/reviewers.js` 新增导出 `parseReviewerName(text, candidates)`，按 ① 候选 `id === text` 精确 → ② 首个 `/` 切 `provider/model`（大小写不敏感）→ ③ ② 为空或无 `/` 时整串当 model（大小写不敏感，覆盖含 `/` 的模型 id）解析；`checkReviewerChain` 与 `sameReviewer(left, right, candidates)` 共用。`sameReviewer` 在两侧都解析到候选时按共享候选 `id` 判同，否则退回 `{provider, model}` 比较；`checkBinding` 传 `normalizeCandidates(reviewers)`，使自定义 `id`（如 `primary`）与 `provider/model` 互通、含 `/` 裸模型名与大小写差异不再误判。
+- **P1-2（门禁通知与 `enforce` 一致、列已启用候选）**：`buildHandoffGateMessage` 新增 `reviewerEnforce = true` 入参，仅开启时输出链硬性要求句；`index.js` 传入 `cfg.reviewers.enforce !== false`。新增导出 `enabledChainLabel(config)`，两个 `approval-reviewer-*` 码与新码 `review-reviewer-not-in-chain` 的消息末尾都追加「已启用候选：…」（无则「无」），门禁通知与预检均列出候选，与 README 宣称一致。
+- **P1-3（链核对只管授予、不管识别）**：`isBootstrapSession` 的两处 `verifyBootstrap` 去掉 `reviewers` 入参（恢复 0.7.7 字节绑定识别语义；`verifyBootstrap` 保留可选 `reviewers` 参数供授予 / 预检使用）。链核对只在 turn 1 / step 1 授予时生效；0.7.7 凭链外复核提权的、被链拒绝未提权的、以及授权后复核方被禁用的会话，字节绑定完整时重挂 / 重启后仍被识别为 bootstrap 会话、保留自动故障转移与 `relay_status.bootstrapSession`，已授权限不回滚。
+- **P2-1（DETAIL 补齐与措辞收窄）**：`docs/DETAIL.md` 中英两段补四个拒绝码、`enforce: false` 退出口径、「约束的是记录 / 回执里写的复核方」已知限制及 bootstrap 链核对门槛；L17 改为「记录或回执写明链外 / 已禁用复核方的封包会被拦下」，故障转移条目改为「与 surface 路径同一套证明（授予时另核链；识别不核链）」。
+- **P2-2（测试修正与补齐）**：修正原「同模型异 provider」误标用例为 `ollama/k3.2-flash`（回执）对 `kimi-a/k3.2-flash`（审批，两边带 provider）；修正自定义 id 用例真正走 `id === text`；补 P0-1 四用例、P1-1 解析用例、P1-2 通知文案与 `decision.test.mjs` 开关断言、P1-3 禁用重挂识别 + 新投递拒提权用例。
+- **P2-3（预检提示措辞）**：`relay_handoff_check` 对 `approval-reviewer-disabled` 的 `next` 改说「候选已禁用」而非「不在链」（`approval-reviewer-not-in-chain` 仍说「不在当前复核方链」）；README 中英把 disabled 口径写明为「该写法命中的候选全部禁用（带 provider 的禁用账号即使同模型另有启用候选也拒）」。
+- **P2-4（回显截断与大小写统一）**：`src/handoff-gate.js` 所有把审批 / 回执 `reviewer` 回显进原因消息处统一截到 120 字符加 `…`（provider/model 匹配大小写不敏感已随 P1-1 统一）。
+
+#### R2（READY，P2×4）→ R3
+
+针对 R2 回执 `docs/relay/REVIEWER_CHAIN_GATE_0.7.8_DS_REVIEW_R2.md`（结论 `READY`，P0×0 / P1×0 / P2×4）：
+
+- **P2-1（多因并存时链提示不被挤掉）**：`relay_handoff_check` 的 `next` 先在 `result.reasons` 中按 `approval-reviewer-not-in-chain` → `approval-reviewer-disabled` → `review-reviewer-not-in-chain` → `review-reviewer-mismatch` 顺序找链码，命中则用对应链提示，无链码才退回首码分支；`buildHandoffGateMessage` 展示前对 `reasons` 做稳定排序把链码排前，再按前 3 条显示（「另有 N 项」计数不变）。补预检多因并存 `next` 断言与通知 5 条 reasons 截断断言；另补齐 P2-2 两面测试（见下）。
+- **P2-2（P1-3 裁决两面断言补齐）**：`test/bootstrap.test.mjs` 新增两例——① `surface` 带投递的新 turn-1 会话被链拒绝（`fullAccess` 0 次、`handoff_seen{gate:'deny'}`、无 `bootstrap_grant`）后，`relay_status.bootstrapSession` 仍为 `true`、`permissionPreset` 保持默认，路由失败仍故障转移且不附带提权；② `enforce:false` 下凭禁用复核方 `k3.2-flash` 提权后同配置重挂，仍识别 `bootstrapSession`、保留已授权限且路由失败仍故障转移。
+- **已知遗留（本轮不修）**：**P2-3**——库函数（`checkApproval` / `checkBinding` / `evaluateBootstrap` / `verifyBootstrap`）若被直接调用并传候选数组或空对象 `{}` 作为 `reviewers`，链核对会静默跳过（生产路径均传校验过的 `cfg.reviewers` 对象，不受影响）；**P2-4**——候选 `id` 精确匹配优先于忽略大小写的 provider/model 匹配，仅大小写不同的候选（如 `a/m` 启用与 `a/M` 禁用）可能让禁用候选遮蔽启用候选，且自定义 `id` 大小写错写只报普通链外 / 不一致（精确 `id` 区分大小写已在 README 注明，未发现误放行）。
+
 ## [0.7.7] - 2026-12-24
 
 ### 修复

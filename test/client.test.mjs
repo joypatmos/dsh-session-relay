@@ -88,6 +88,7 @@ function defaultConfig() {
     reviewers: {
       strategy: 'first-available',
       effort: 'high',
+      enforce: true,
       candidates: [
         { id: 'kimi-a/k3.1-pro', provider: 'kimi-a', model: 'k3.1-pro', label: 'Kimi A · K3.1 Pro', enabled: true },
         { id: 'kimi-b/k3.1-pro', provider: 'kimi-b', model: 'k3.1-pro', label: 'Kimi B · K3.1 Pro', enabled: true },
@@ -1736,6 +1737,37 @@ describe('client.js: settings form and writes', () => {
     assert.ok(tags.includes('目录未见'))
     assert.ok(tags.includes('未探测'))
     for (const tag of tags) assert.doesNotMatch(tag, /可用|已验证/, 'the catalog answer never claims a candidate works')
+  })
+
+  it('the reviewer card exposes the chain-enforcement switch: on by default, saved with the group, named in zh and en', async () => {
+    const fresh = createWorld()
+    let tree = await openSettings(fresh)
+    const enforceSwitch = () => byProp(tree, 'aria-labelledby', 'sr-reviewers-enforce-label')[0]
+    assert.ok(enforceSwitch(), 'the switch sits in the reviewer card')
+    assert.ok(byId(byProp(tree, 'aria-labelledby', 'sr-reviewers-title')[0], 'sr-reviewers-enforce-label'), '…inside that card, not elsewhere')
+    assert.equal(enforceSwitch().props['aria-checked'], 'true', 'on by default: the gate binds the reviewer to the chain')
+    assert.equal(text(byId(tree, 'sr-reviewers-enforce-label')), '链外复核方拒绝提权')
+    assert.match(text(byClass(tree, 'sr-switchrow').find(node => byId(node, 'sr-reviewers-enforce-label'))), /审批门禁只接受当前链中已启用的候选/)
+    assert.equal(fresh.backend.state.config.reviewers.enforce, true)
+
+    click(enforceSwitch())
+    tree = await fresh.settle()
+    assert.equal(enforceSwitch().props['aria-checked'], 'false')
+    click(saveButton(tree))
+    tree = await fresh.settle()
+    const body = posts(fresh, '/config').at(-1).body.reviewers
+    assert.deepEqual([body.strategy, body.effort, body.enforce, body.candidates.length], ['first-available', 'high', false, 3], 'the whole group is saved with the flag')
+    assert.equal(fresh.backend.state.config.reviewers.enforce, false)
+    assert.match(statusText(tree), /所有更改均已保存/)
+
+    // The English panel names the same switch, and a stale server config
+    // without the field reads as on (the host default).
+    const english = createWorld(createHost({ language: 'en' }))
+    delete english.backend.state.config.reviewers.enforce
+    tree = await openSettings(english)
+    assert.equal(text(byId(tree, 'sr-reviewers-enforce-label')), 'Refuse off-chain reviewers')
+    assert.equal(byProp(tree, 'aria-labelledby', 'sr-reviewers-enforce-label')[0].props['aria-checked'], 'true')
+    assert.equal(posts(english, '/config').length, 0, 'reading a stale config writes nothing')
   })
 
   it('probing a dirty reviewer list labels the answer as the current, unsaved list', async () => {
