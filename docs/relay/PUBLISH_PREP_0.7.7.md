@@ -50,6 +50,18 @@
    - 台账出现本次重挂载后的 `armed` 行（`meta.realm` 为 `preset`，`trigger` 常见为 `pre-step`）、无异常 `lost` / 持续 `failed`；本会话下一步决策规则第 5 条渲染为「已被插件拦截」。
 7. **发布记录**：在 `docs/relay/PUBLISH_PREP_0.7.7.md` 追加 §4.1 执行记录（push / tag / publish 实测 sha256 与 `dist.*`、registry/CDN 传播耗时、重挂载方式与验收后的 `relay_status.compaction` 实测值、`healed:0` 确认、线上插件实际版本）；单独提交发布记录（**不移动已推送的 `v0.7.7` tag**，与 0.7.6 的 `1c1642f` 发布记录做法一致）。
 
+## 4.1 执行记录（2026-12-24，+08）
+
+1. **release 提交（本地）**：`05317fc` `chore: release 0.7.7 — version, install examples, release notes and publish prep`（7 个文件：`package.json`、`index.js`、`README.md`、`README.en.md`、`CHANGELOG.md`、`docs/relay/RELEASE_0.7.7_NOTES.md`、`docs/relay/PUBLISH_PREP_0.7.7.md`）。发布包复核（`ollama/deepseek-v4.1-flash:1214`，只读）：**READY**（P0 0 / P1 0 / P2 0 / P3 2），绑定 `05317fc`，`git diff 1c1642f..HEAD | shasum -a 256` = `5de472964767ac22ca56dd671c3fbcadccb4676e2a74fb42988c44ddfc7868c0`；两条 P3（干净 checkout 的 hygiene 文件数 116 → 107；用例 11 注释写明接受的 fiber 状态）由 `e30132f` 修正（只动预检文档与测试注释，不进发布包）。
+2. **`git push origin main`（用户批准）**：`1c1642f..e30132f`，5 个提交 `56d9a78` → `dbafb46` → `eade882` → `05317fc` → `e30132f`；推送后 `origin/main` = `e30132f`。
+3. **tag（用户批准）**：`git tag -a v0.7.7 05317fc -m "…"`（annotated，与远端 `v0.7.6` 类型一致；首次无 `-m` 的 `git tag` 因 EDITOR 未设失败、未创建任何标签）并 `git push origin v0.7.7`；远端 `refs/tags/v0.7.7` = `9ca3835d…`，解引用 `^{}` = `05317fc6efff69c8f2c03f95a36578bc9fc1e367`。
+4. **`npm publish --access public`（用户批准，在 `05317fc` 内容上执行；工作树 HEAD 为 `e30132f`，与 `05317fc` 的差异只有不进包的 `docs/relay/PUBLISH_PREP_0.7.7.md` 与 `test/compaction-cordis.test.mjs`）**：`prepack` 的 `npm run check` 全绿；`+ @joypatmos/dsh-session-relay@0.7.7`；26 文件；package size 339.0 kB（338,976 字节）；unpacked 1.1 MB（1,096,944）；shasum `7d05996993bb3cdd2906d1e444051b191676ab29`；integrity `sha512-BtYfr2v1dqrB2[…]pUz7GhNJfoIGg==`（npm 输出截断显示，完整值见 registry）。lead 另在发布前把真实 tarball 解包做包内 hygiene：26 个文本文件 0 findings；tarball 文件 sha256 `ac2c8d911aa77aa902a9c2760bdbf435ddc192bd5cff796ada802cfb016f35da`（这是 tgz 文件的 sha256，与 registry 的 shasum（sha1）不同，注意区分）。
+5. **发布后核验**：`dist-tags.latest` 从 0.7.6 切换到 0.7.7 用了约 **105 s**（0.7.6 时约 3 分钟）；registry `dist.shasum` = `7d05996993bb3cdd2906d1e444051b191676ab29`、`dist.fileCount` = 26、`dist.unpackedSize` = 1096944，与本地一致；真实 `npm install @joypatmos/dsh-session-relay@0.7.7`（临时目录、`--ignore-scripts`）成功，`package.json` version 0.7.7，包内容完整。
+6. **重挂载（用户批准）**：`plugin_manager set_plugin include:session-relay enabled=false` → `applied`，随即 `enabled=true` → `applied`（14:35）。验收 `relay_status.compaction`：`{ block:true, engine:true, engines:1, methods:[compactIfNeeded, compactPressure, compactRegion], detail:{ realm:'preset', inject:'pending', host:'engine-unavailable', lastError:null, healed:0, attempts:1, level:'instance', failed:[], lostAt:null, lostReason:null } }`。
+   台账：`compaction_guard{ state:'lost', reason:'dispose', realm:'host' }`（14:35:21，卸载旧挂载）→ `compaction_guard{ state:'armed', trigger:'pre-step', realm:'preset', attempts:1, level:'instance' }`（14:35:32，本会话首步），`armed` 行**无 `meta.error`**。`statsSummary.compactionGuardLost` = 2（两次重挂载各一条 `lost{dispose}`），`compactionBlocked` 仍为 0。
+   **0.7.7 口径的线上佐证**：重挂载后 `healed:0`（0.7.6 下首次附着会计 1）；`attempts:1` 从新挂载重新计数（旧包装随卸载全部还原）。
+7. **发布记录**：本节（`docs/relay/PUBLISH_PREP_0.7.7.md` §4.1），作为 `e30132f` 之后的独立文档提交入库；已推送的 `v0.7.7` tag（指向 `05317fc`）不移动。
+
 ## 5. 阻塞项
 
 - 无。GitHub Release 用户未提，本次不做（与 0.7.4 / 0.7.5 / 0.7.6 一致）。
