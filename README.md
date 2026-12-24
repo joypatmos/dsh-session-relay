@@ -301,7 +301,7 @@ plugin_manager install_bundle <plugin-dir>
 `dsh-session-relay` 是另一个不相关的插件，不要安装它。让 DSH 里的 agent 执行：
 
 ```
-plugin_manager install_bundle @joypatmos/dsh-session-relay@0.7.6
+plugin_manager install_bundle @joypatmos/dsh-session-relay@0.7.7
 ```
 
 从 0.4.2 起，npm 包名与仓库里的 `package.json` 一致；在此之前本地安装的包名是不带 scope 的
