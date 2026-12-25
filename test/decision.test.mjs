@@ -129,6 +129,13 @@ test('decision rule requires automatic new session creation and forbids manual-s
   assert.ok(direct.includes('不得要求用户手动'))
   assert.ok(direct.includes('不得把「手动开新会话」列为'))
   assert.ok(direct.includes('自动开启失败先重试一次'))
+  for (const body of [text, direct]) {
+    assert.ok(body.includes('suggested_rrule'))
+    assert.ok(body.includes('not_future'))
+    assert.ok(body.includes('核对年份'))
+    assert.ok(body.includes('不归因 TZID'))
+    assert.ok(body.indexOf('suggested_rrule') < body.indexOf('+%Y%m%dT%H%M%S'), 'suggested_rrule is named before the date fallback')
+  }
 
   plugin.dispose()
 })
@@ -246,6 +253,21 @@ test('alreadyInjected only recognises relay_due notices, never failover notices 
   assert.equal(alreadyInjected(withSpoof), false, 'non-RELAY_SOURCE text carrying RELAY_DUE_MARKER must not count as alreadyInjected')
 
   plugin.dispose()
+})
+
+test('relay_due step 4 routes DTSTART through relay_handoff_check suggested_rrule (not_future is not TZID)', () => {
+  const text = textOf(buildRelayDueMessage({
+    pressure: 401_463,
+    thresholds: { soft: 380_000, hard: 400_000, emergency: 430_000 },
+    policyPath: 'docs/SESSION_RELAY_POLICY.md',
+    reviewerLines: [],
+  }))
+  assert.ok(text.includes('relay_handoff_check 预检（必须 ok=true；可传 rrule 让其预检 DTSTART）'))
+  assert.ok(text.includes('suggested_rrule'))
+  assert.ok(text.includes('not_future'))
+  assert.ok(text.includes('年份=当前年份'))
+  assert.ok(text.includes('严禁归因 TZID 形式'))
+  assert.ok(text.includes('不要自行放大余量'))
 })
 
 test('reviewerEnforce toggles the reviewer-chain sentence in relay_due and handoff-gate notices (P1-2)', () => {

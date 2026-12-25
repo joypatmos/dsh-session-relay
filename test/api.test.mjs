@@ -20,6 +20,7 @@ import {
   BODY_LIMIT, HttpError, PREFIX, checkRequestGuard, createRouter, hostnameOfHostHeader, isLoopbackHost, originOfHost, resolveOrigin,
   sameOrigin, sanitizeError, sanitizeMessage,
 } from '../src/http.js'
+import { precheckRRule } from '../src/rrule-precheck.js'
 import { demoConfig, fakeWebServer, makeAgent, makeCtx, mountPlugin, preStep, sha256, tempHome, writeFullAccess } from './helpers.mjs'
 
 /** A fixed local "now": 2026-12-10 12:00:00 local time. */
@@ -625,7 +626,7 @@ test('relay_handoff_check is a read-only pre-flight: registered, scoped to a mat
   const tool = made.tools.get('relay_handoff_check')
   assert.ok(tool, 'the tool is registered')
   assert.deepEqual([tool.parameters.type, tool.parameters.additionalProperties, tool.parameters.required], ['object', false, ['handoff']])
-  assert.deepEqual(Object.keys(tool.parameters.properties), ['handoff', 'sha256', 'approval_suffix'])
+  assert.deepEqual(Object.keys(tool.parameters.properties), ['handoff', 'sha256', 'approval_suffix', 'rrule'])
   assert.match(tool.description, /read-only dry-run/i)
   assert.match(tool.description, /after approve and before schedule_create/)
   assert.deepEqual(tool.output.render({}, { ok: true }), [{ type: 'text', text: '{\n  "ok": true\n}' }])
@@ -650,10 +651,39 @@ test('relay_handoff_check is a read-only pre-flight: registered, scoped to a mat
     reviewer: 'kimi-a/k3.1-pro', verdict: 'READY', review_file: review, review_sha256: sha256(receipt),
   }))
   const inside = makeAgent({ cwd: join(workspace, 'docs'), id: 'session-fixture-check' })
-  const granted = await tool.execute({ handoff: file, sha256: sha256(handoff) }, { agent: inside })
+  // Pin Date.now() for tool.execute so suggested_rrule / rrule prechecks are deterministic
+  // across New Year rollovers and DST fold windows (relay_handoff_check reads Date.now()).
+  const FIXED_NOW = Date.UTC(2026, 11, 25, 0, 12, 23)
+  const atFixedNow = async run => {
+    const realNow = Date.now
+    Date.now = () => FIXED_NOW
+    try {
+      return await run()
+    } finally {
+      Date.now = realNow
+    }
+  }
+  const granted = await atFixedNow(() => tool.execute({ handoff: file, sha256: sha256(handoff) }, { agent: inside }))
   assert.deepEqual([granted.ok, granted.status, granted.handoff, granted.sha], [true, 'grant', file, sha256(handoff)])
   assert.deepEqual([granted.proof.reviewer, granted.proof.verdict, granted.proof.relayId, granted.proof.review.file], ['kimi-a/k3.1-pro', 'READY', 'relay-fixture-check-0001', review])
-  assert.match(granted.next, /预检通过.*schedule_create\(target=new_once, \+1min\)/)
+  assert.match(granted.next, /预检通过.*suggested_rrule.*not_future.*TZID 合法/)
+  assert.match(granted.next, /%Y%m%dT%H%M%S/)
+  assert.equal(granted.gate_ok, true)
+  assert.equal(granted.rrule_check.ok, true)
+  assert.equal(granted.rrule_check.skipped, true)
+  assert.match(granted.suggested_rrule, /^(DTSTART;TZID=[^\s:]+:\d{8}T\d{6}|DTSTART:\d{8}T\d{6}Z)\nRRULE:FREQ=DAILY;COUNT=1$/)
+  assert.equal(precheckRRule(granted.suggested_rrule, { nowMs: FIXED_NOW, localTz: 'Asia/Shanghai' }).ok, true, 'suggested_rrule passes its own precheck')
+
+  // rrule precheck combines with the approval gate: ok = gate_ok && rrule_check.ok.
+  const badYearRrule = 'DTSTART;TZID=Asia/Shanghai:20251225T081500\nRRULE:FREQ=DAILY;COUNT=1'
+  const rruleFailed = await atFixedNow(() => tool.execute({ handoff: file, rrule: badYearRrule }, { agent: inside }))
+  assert.deepEqual([rruleFailed.ok, rruleFailed.gate_ok, rruleFailed.rrule_check.ok, rruleFailed.status], [false, true, false, 'grant'])
+  assert.ok(rruleFailed.rrule_check.codes.includes('dtstart-year-mismatch'))
+  assert.match(rruleFailed.next, /审批门禁通过，但 rrule 预检未过：.*疑似年份笔误.*suggested_rrule/)
+
+  const futureRrule = 'DTSTART:20261225T001500Z\nRRULE:FREQ=DAILY;COUNT=1'
+  const bothPass = await atFixedNow(() => tool.execute({ handoff: file, rrule: futureRrule }, { agent: inside }))
+  assert.deepEqual([bothPass.ok, bothPass.gate_ok, bothPass.rrule_check.ok], [true, true, true])
   assert.equal(made.calls.fullAccess, 0, 'a pre-flight never grants full access')
   assert.deepEqual(plugin.stats.recent({ limit: 100 }).filter(event => event.kind !== 'compaction_guard'), [], 'a grant writes no ledger row either')
 
@@ -668,6 +698,12 @@ test('relay_handoff_check is a read-only pre-flight: registered, scoped to a mat
   assert.deepEqual([denied.ok, denied.status, denied.handoff, denied.sha], [false, 'deny', file, sha256(handoff)])
   assert.deepEqual(denied.reasons.map(item => item.code), ['review-verdict-block-missing'])
   assert.match(denied.next, /```yaml 代码块（verdict: READY \/ p0: 0）后重新 approve/)
+  assert.equal(denied.gate_ok, false)
+  const gateFailBadRrule = await atFixedNow(() => tool.execute({ handoff: file, rrule: badYearRrule }, { agent: inside }))
+  assert.deepEqual([gateFailBadRrule.ok, gateFailBadRrule.gate_ok, gateFailBadRrule.rrule_check.ok], [false, false, false])
+  assert.equal(gateFailBadRrule.next, denied.next, 'gate failure keeps its original next text even when rrule also fails')
+  const gateFailGoodRrule = await atFixedNow(() => tool.execute({ handoff: file, rrule: futureRrule }, { agent: inside }))
+  assert.deepEqual([gateFailGoodRrule.ok, gateFailGoodRrule.gate_ok, gateFailGoodRrule.rrule_check.ok], [false, false, true])
   assert.equal(made.calls.fullAccess, 0)
 
   // The other next-step hints follow the first reason code.

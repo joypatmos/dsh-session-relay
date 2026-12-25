@@ -5,6 +5,18 @@
 
 ## [Unreleased]
 
+## [0.7.9] - 2026-12-25
+
+### 修复
+
+- **接力排程防复发（A′+B）：排程前预检 DTSTART 年份并提供可直接复制的 `suggested_rrule`，纠正「`not_future` = TZID 失准」的误诊。**（事故报告：`docs/relay/INCIDENT_20261225_schedule_gap_c5d98baf.md`）
+  - 根因回顾：2026-12-25 旧会话三次把 `DTSTART` 年份写成 `2025`（系统时间为 2026），`COUNT=1` 无未来出现被 DSH 正确拒绝 `not_future`；第四次恰好写对年份（同时改用 UTC `Z`）成功，旧 lead 误归因 TZID 形式并把错误经验写进新会话 bootstrap。TZID 语法/时区错误在 DSH 走 `invalid_time_zone` / `invalid_rule`，`not_future` 只代表规则无未来出现；快照中 46 个历史 TZID 任务全部被接受并投递（45 个误差 ≤2 s，1 个晚 27.4 s）。
+  - 新增 `src/rrule-precheck.js`（纯函数、零依赖、仅用内置 `Intl`）：**DTSTART 与 RRULE 语法按 DSH 接受集校验**（`parseDTstart` 强制 6 位 `HHMMSS` 秒位、TZID 限 `UTC` 或 IANA `Area/Location`、年份 0100–9999；两行结构与精确大写 `RRULE:` 前缀、`SUPPORTED_PARTS` 键唯一、拒 `SECONDLY`/`COUNT>1000`/`COUNT`+`UNTIL` 并存，含 `startDefaults` 默认部件后的 `checkCost`/`BYSETPOS` 校验；DST 跳时不存在的本地时刻报 `rrule-malformed`，其余 `unknown` 不猜）。`wallToInstantMs`（两趟偏移 + 候选校验，秋季重复取较早者；春季跳后映射仅作通用换算）。**出现次数/耗尽的本地预检刻意收窄：含 BY* 部件的出现次数/耗尽由 DSH 裁决，预检不判定**（不报 `rrule-no-future-occurrence` 或 `dtstart-in-past-count1`，过去时给非阻断 `dtstart-in-past` 提示）；无 BY* 的 `COUNT=1` 过去报 `dtstart-in-past-count1`，无 BY* 且不跨 DST 转换的简单 `COUNT`/`UNTIL` 耗尽才报 `rrule-no-future-occurrence`，跨 DST 转换的 `COUNT` 规则也保守给非阻断提示。另输出按 DTSTART 自身时区比对的 `dtstart-year-mismatch`（年差 1 且 <24h 跨年宽限，past-count1 照常报）、`dtstart-too-close` 与非阻断 `by-impossible-date`（如 `BYMONTH=2;BYMONTHDAY=30` 在任意年份都无日期，提示可能 `not_future`）。`suggestRRule` 与 `suggestLeadMs`（默认 120,000 ms 即政策 `+1min` 的安全实现；DST 回拨第二轮、缩写时区或 `leadMs` 过小自校验不过时回退 UTC `Z` 并自检）。
+  - `index.js`：`relay_handoff_check` 新增可选参数 `rrule`，返回 `gate_ok`（原审批门禁结果）、`rrule_check`、`suggested_rrule`，`ok = gate_ok && rrule_check.ok`（不传 `rrule` 时 `rrule_check` 为 `{ ok: true, skipped: true }`；注意 `ok: false` 可与 `status: 'grant'`/`proof` 并存，排程以 `ok`/`gate_ok` 区分）；门禁通过时的 `next` 改为引导优先原样复制 `suggested_rrule`（自写兜底用 `date '+%Y%m%dT%H%M%S'` 含秒格式并核对年份），rrule 预检失败时逐条列出原因；门禁失败分支 `next` 保持原样。
+  - `src/protocol.js`：`relay_due` 第 4 步与每回合 `decision_rule` 第 4 条同步写入「先 `relay_handoff_check`（可传 `rrule`）→ 优先复制 `suggested_rrule`（仅当无法调用预检工具时用 `date '+%Y%m%dT%H%M%S'` 生成含秒时间）并核对年份、`not_future` 先查年份严禁归因 TZID、只按政策重试一次不放大余量」，不再只依赖排程成功后才注入的 `relay_due`。
+  - 文档与测试：`docs/SESSION_RELAY_POLICY_2b9998bd.md`、`README.md` / `README.en.md`、`docs/DETAIL.md` 同步；事故报告按复核回执链修订至 **r4**（r2 历史 P2×8 → r3 第一轮代码复核 P1×3+P2×8 → r4 第二轮代码复核 P1×1+P2×4 与观察项收口）；新增 `test/rrule-precheck.test.mjs`，更新 `test/api.test.mjs`、`test/decision.test.mjs`、`test/guard.test.mjs`。
+  - 第三轮终审（READY）后收口两处 P2：`by-impossible-date` 的负 `BYMONTHDAY` 上限改用该月闰年最大日（2 月 `-29` 在闰年合法、`-30` 不可能）；无 BY* 规则下 `DTSTART` 晚于 `UNTIL` 时即使 `UNTIL` 尚在未来也判 `rrule-no-future-occurrence`（对齐 DSH `scanWindow` 取 `min(now, UNTIL)`）。
+
 ## [0.7.8] - 2026-12-24
 
 ### 修复

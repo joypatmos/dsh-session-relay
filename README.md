@@ -317,7 +317,7 @@ plugin_manager install_bundle <plugin-dir>
 `dsh-session-relay` 是另一个不相关的插件，不要安装它。让 DSH 里的 agent 执行：
 
 ```
-plugin_manager install_bundle @joypatmos/dsh-session-relay@0.7.8
+plugin_manager install_bundle @joypatmos/dsh-session-relay@0.7.9
 ```
 
 从 0.4.2 起，npm 包名与仓库里的 `package.json` 一致；在此之前本地安装的包名是不带 scope 的
@@ -448,8 +448,9 @@ p0: 0
 
 bootstrap 审批门禁只在**下一会话启动（turn 1 / step 1）时**才执行校验；若复核回执漏写 ` ```yaml ` 终审块、签批后又改动回执或审批记录缺失，直接排程会白跑一轮排程并产生一个未提权的废弃会话。
 
-因此封包排程的推荐顺序为：`approve` → `relay_handoff_check`（确认返回 `ok: true`）→ `schedule_create(target=new_once, +1min)`。
-`relay_handoff_check` 是纯只读 dry-run 工具，直接复用 `src/handoff-gate.js` 的路径、读取与绑定校验（与门禁同口径、不写文件/台账、不放宽门禁、不授权），拒绝时按首个 reason code 给出可执行的修复建议。
+因此封包排程的推荐顺序为：`approve` → `relay_handoff_check`（可传 `rrule`，确认返回 `ok: true`）→ 复制 `suggested_rrule` 调 `schedule_create(target=new_once)`（`+1min` 政策，默认实现为 `suggested_rrule` 的 `now+2min`）。
+`relay_handoff_check` 是纯只读 dry-run 工具，直接复用 `src/handoff-gate.js` 的路径、读取与绑定校验（与门禁同口径、不写文件/台账、不放宽门禁、不授权），门禁拒绝时按首个 reason code 给出可执行的修复建议。
+可选参数 `rrule` 用于在排程前预检计划使用的两行 rrule（**DTSTART 与 RRULE 语法按 DSH 接受集校验**：必须一行 `DTSTART` + 一行精确大写 `RRULE:`；时间必须含 6 位 `HHMMSS`；`TZID` 只接受 `UTC` 或 IANA `Area/Location`，`EST`/`GMT` 等缩写会被 DSH 拒 `invalid_time_zone`；RRULE 键唯一且在 DSH `SUPPORTED_PARTS` 内、拒 `SECONDLY`/`COUNT>1000`/`COUNT`+`UNTIL` 并存，并按 DSH `startDefaults` 补默认部件后校验 `checkCost`/`BYSETPOS`）：核对年份（按 DTSTART 自身时区比较，年差 1 且 <24h 跨年宽限）、无 BY* 规则的 `COUNT=1` 过去（`dtstart-in-past-count1`）与简单 `COUNT`/`UNTIL` 耗尽（`rrule-no-future-occurrence`）、DST 春季跳时不存在的本地时刻（`rrule-malformed`）。**含 BY* 部件的出现次数/耗尽由 DSH 裁决，预检不判定**（BY* 规则不报 `rrule-no-future-occurrence` / `dtstart-in-past-count1`；跨 DST 转换的非 BY* COUNT 规则也退为非阻断提示）：DTSTART 过去时给非阻断 `dtstart-in-past`（`ok` 仍 `true`）。另有 `dtstart-too-close` 与非阻断 `by-impossible-date`（如 2 月 30 日，提示可能没有合法出现、DSH 会拒 `not_future`）。返回值中 `gate_ok` 为原审批门禁结果，`ok = gate_ok && rrule_check.ok`（未传 `rrule` 时 `rrule_check` 为 `{ ok: true, skipped: true }`）；无论门禁是否通过，都会按 host 时钟返回可直接复制的 `suggested_rrule`（本地时区 TZID，DST 回拨第二轮或缩写时区等自校验不通过时回退 UTC `Z` 并自检）。**注意：`ok: false` 可能与 `status: 'grant'` / `proof` 并存——这表示审批门禁已通过（`gate_ok: true`），但 rrule 预检未过，此时不可排程；门禁结果看 `gate_ok`，排程放行须 `ok: true`（即 `gate_ok && rrule_check.ok`）。** 自写 DTSTART 请用 `date '+%Y%m%dT%H%M%S'` 生成（必须含秒）并核对年份。`not_future` 只表示规则没有未来出现（先查年份），TZID 形式本身合法（历史 TZID 任务全部正常投递）。
 
 ### 路由故障转移（`agent/request-error`）
 
@@ -509,7 +510,7 @@ Lead 链来自「设置 → Lead 指挥链」（默认即下表三组，顺序�
 | `relay_route` | `{provider, model, reasoningEffort?}` | 为下一步选择主模型路由。只接受配置的 Lead 链（默认上表 A / B / C；`lock` 只放行第一条启用候选）；`reasoningEffort` 省略或等于该路由的档位；provider 需已注册；每次实际切换与每次被拒绝的调用都记一条 `route_switch`（无 owning agent 的调用、重申当前路由、插件禁用 / 未命中工作区 / 被排除的子代理不记） |
 | `relay_stats` | `{action: summary\|sessions\|ledger, range?, limit?}` | 聚合统计（默认 `summary` + `all`）、会话列表或最近事件，`limit` 1–500 |
 | `relay_reviewers` | `{action: list\|pick}` | 列出候选及 `catalogAvailable`（含 `enforce` 标志）；`pick` 按策略选定一个，成功时记 `reviewer_pick` 并返回创建只读复核子代理的提示——`enforce` 开时注明审批记录与回执的 `reviewer` 必须写该候选 |
-| `relay_handoff_check` | `{handoff, sha256?, approval_suffix?}` | 纯只读封包前预检：复用 `src/handoff-gate.js` 与 bootstrap 门禁同口径校验 handoff、审批记录与复核回执绑定（含复核方链核对），不授权、不写台账；通过返回 `ok: true` 与 `proof`，拒绝返回 `reasons`（如 `review-verdict-block-missing`、`review-sha-mismatch`、`approval-missing`、`handoff-sha-mismatch`、`expected-sha-invalid`、`approval-reviewer-not-in-chain`、`approval-reviewer-disabled`、`review-reviewer-not-in-chain`、`review-reviewer-mismatch` 等）与 `next` 修复建议 |
+| `relay_handoff_check` | `{handoff, sha256?, approval_suffix?, rrule?}` | 纯只读封包前预检：复用 `src/handoff-gate.js` 与 bootstrap 门禁同口径校验 handoff、审批记录与复核回执绑定（含复核方链核对），不授权、不写台账；传 `rrule` 时按 DSH 语法另预检 DTSTART 年份/过去时刻/COUNT 与 UNTIL 耗尽/DST 跳时缺口/RRULE 严格性。返回 `gate_ok`（审批门禁结果）、`rrule_check`、`suggested_rrule`（host 时钟 now+2min，TZID 或回退 UTC `Z`），且 `ok = gate_ok && rrule_check.ok`；**`ok: false` 可与 `status: 'grant'`/`proof` 并存**（门禁已过但 rrule 未过，不可据此排程，看 `gate_ok` 区分）；门禁通过返回 `proof`，门禁拒绝返回 `reasons`（如 `review-verdict-block-missing`、`review-sha-mismatch`、`approval-missing`、`handoff-sha-mismatch`、`expected-sha-invalid`、`approval-reviewer-not-in-chain` 等）与 `next` 修复建议 |
 | `relay_lead` | `{probe?}` | 只读查看 Lead 策略、候选（含目录事实）、当前会选中的候选、当前会话路由是否允许，以及 worker 角色；`probe: true` 先刷新目录缓存 |
 | `relay_worker` | `{action: list\|pick}` | 只读探测干活模型候选；`pick` 返回第一个目录可见且 effort 受支持的账号，**不会**创建子代理 |
 

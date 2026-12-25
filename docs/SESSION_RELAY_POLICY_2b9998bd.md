@@ -31,7 +31,7 @@
    （`verdict: READY` / `p0: 0`），并给出被审 handoff 的完整 sha256。
 3. **审批记录**：`.approval.json` 绑定 handoff 的 sha256，含 `review_file` 与完整 `review_sha256`；缺一不可。
 4. **最多 3 轮复核**；3 轮仍 `P0>0` → `WAIT_USER`，不自动开新会话，列 2–4 个选项交用户裁决。
-5. **开启新会话**：approve + bootstrap 后，用 `schedule_create(target=new_once, +1min)` 自动开启；旧会话转只读。
+5. **开启新会话**：approve + bootstrap 后先调 `relay_handoff_check`（可传 `rrule` 让其预检 DTSTART，必须 `ok=true`）→ 优先原样复制返回的 `suggested_rrule`（`+1min` 政策，默认实现为 `suggested_rrule` 的 `now+2min`；本地时区 TZID 或回退 UTC `Z`，年份已核对；仅当无法调用预检工具时用 `date '+%Y%m%dT%H%M%S'` 程序生成含秒 DTSTART 并核对年份=当前年份）→ `schedule_create(target=new_once)` 自动开启；旧会话转只读。TZID 形式合法；`not_future` = 规则没有未来出现，先查年份/日期，严禁归因 TZID 形式（历史 TZID 任务全部正常投递）。
 
 ## 3. 新会话一律自动开启（用户 2026-12-14 指令）
 
@@ -41,8 +41,8 @@
   也禁止把「手动开新会话」写成 `ask_user_question` 的选项。
 - **唯一例外**：门禁拒绝且无法自动修复，或插件未安装/未生效时，才允许只读报告并请用户在知情下决定重装/重启或手工授权；
   这属故障恢复，不得作为常规接力路径或默认选项。
-- **自动开启失败**：先重试一次（新的 +1min 排程）；仍失败则本会话只读，报告失败原因与可执行的重试参数并停止。
-  这是工具故障，不属常规路径；不得因此改回让用户手动开。
+- **自动开启失败**：先重试一次——重新调 `relay_handoff_check`（可传 `rrule`）取新的 `suggested_rrule` 原样排程，不自行放大余量（不把 +2min 改成 +12min/+13min）；仍失败则本会话只读，报告失败原因与可执行的重试参数（附最新 `suggested_rrule`）并停止。
+  这是工具故障，不属常规路径；不得因此改回让用户手动开。TZID 形式合法；`not_future` = 无未来出现，先查年份。
 - **`WAIT_USER` 恢复**：用户答复后若本会话仍可用则继续；否则按同一机制自动开新会话，
   bootstrap 里带上待决项与用户答复。
 

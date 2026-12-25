@@ -381,7 +381,7 @@ plugin_manager install_bundle <plugin-dir>
 `dsh-session-relay` is a different, unrelated plugin — do not install it. Ask the agent in DSH to run:
 
 ```
-plugin_manager install_bundle @joypatmos/dsh-session-relay@0.7.8
+plugin_manager install_bundle @joypatmos/dsh-session-relay@0.7.9
 ```
 
 Since 0.4.2 the npm name equals the `name` in this repository's `package.json`; before that, a local installation
@@ -541,10 +541,21 @@ The bootstrap approval gate runs only when the **next session starts (turn 1 / s
 its ` ```yaml ` verdict block, was edited after the approval, or the approval record is missing, scheduling anyway wastes a
 scheduling round and leaves an abandoned session that was never elevated.
 
-The recommended order before scheduling is therefore: `approve` → `relay_handoff_check` (must return `ok: true`) →
-`schedule_create(target=new_once, +1min)`. `relay_handoff_check` is a read-only dry-run tool that reuses the path, bounded-read
-and binding checks of `src/handoff-gate.js` — the same rules as the gate: it writes no file or ledger entry, grants nothing and
-never relaxes the gate — and on a denial names the fix for the first reason code.
+The recommended order before scheduling is therefore: `approve` → `relay_handoff_check` (optionally pass `rrule`; must return `ok: true`) →
+copy `suggested_rrule` into `schedule_create(target=new_once)` (policy `+1min`, whose default implementation is `suggested_rrule` at `now+2min`).
+`relay_handoff_check` is a read-only dry-run tool that reuses the path, bounded-read and binding checks of `src/handoff-gate.js` — the same rules
+as the gate: it writes no file or ledger entry, grants nothing and never relaxes the gate — and on a gate denial names the fix for the first reason code.
+The optional `rrule` parameter validates DTSTART and RRULE syntax against DSH's acceptance set (two lines, exact `RRULE:` prefix, 6-digit `HHMMSS`, TZID limited
+to `UTC` or IANA `Area/Location` — abbreviations like `EST`/`GMT` fail in DSH; unique `SUPPORTED_PARTS` keys, no `SECONDLY`/`COUNT>1000`/`COUNT`+`UNTIL` combination,
+`checkCost`/`BYSETPOS` after DSH `startDefaults` defaults) and checks year mismatch (in the DTSTART's own zone, with a symmetric <24h / year-diff-1 New-Year grace
+window), past `COUNT=1` (`dtstart-in-past-count1`) and simple non-BY* `COUNT`/`UNTIL` exhaustion (`rrule-no-future-occurrence`) plus nonexistent spring-forward wall
+times (`rrule-malformed`). **Occurrence counts and exhaustion for rules with BY* parts are decided by DSH, not by the precheck** (BY* rules never emit
+`rrule-no-future-occurrence` or `dtstart-in-past-count1`; COUNT rules crossing a DST transition are likewise conservative). Past DTSTART with unverified future
+occurrences yields a non-blocking `dtstart-in-past` (`ok` stays `true`), alongside non-blocking `dtstart-too-close` and `by-impossible-date` (e.g. Feb 30; warns that
+`not_future` is possible). Results carry `gate_ok` (the approval gate result), `rrule_check`, and a ready-to-copy `suggested_rrule` from the host clock (local TZID,
+falling back to UTC `Z` during DST folds or for non-IANA zones, with self-check), with `ok = gate_ok && rrule_check.ok`. **`ok: false` can coexist with `status: 'grant'` and `proof` — that means the approval gate passed (`gate_ok: true`) but the
+rrule precheck failed, so do not schedule; use `gate_ok` to distinguish the gate and schedule only when `ok` is `true`.** Write DTSTART with
+`date '+%Y%m%dT%H%M%S'` (seconds required). `not_future` only means no future occurrence (check the year); TZID is valid (all historical TZID tasks were delivered).
 
 ### Route failover (`agent/request-error`)
 
@@ -623,7 +634,7 @@ candidate, recording `meta.fromModelKnown` / `meta.exactRoute` in the ledger.
 | `relay_route` | `{provider, model, reasoningEffort?}` | Selects the lead route for the next model step. Accepts the configured lead chain only (the defaults are A / B / C above; `lock` allows only the first enabled candidate); `reasoningEffort` is omitted or equal to the route's effort; the provider must be registered; every applied switch and every refused call is one `route_switch` row (a call without an owning agent, a re-affirmation of the current route, a disabled plugin, an off-workspace cwd or an excluded subagent record nothing) |
 | `relay_stats` | `{action: summary\|sessions\|ledger, range?, limit?}` | The aggregate (default `summary` + `all`), the session list or the latest events; `limit` is 1–500 |
 | `relay_reviewers` | `{action: list\|pick}` | Lists the candidates with `catalogAvailable` (and the `enforce` flag); `pick` selects one by the strategy, records `reviewer_pick` on success and returns the hint for creating the read-only review subagent — with `enforce` on, the hint says the record's and the receipt's `reviewer` must name that candidate |
-| `relay_handoff_check` | `{handoff, sha256?, approval_suffix?}` | Read-only pre-flight before scheduling: reuses `src/handoff-gate.js` and the bootstrap gate's own rules to check that the handoff, approval record and reviewer receipt bind (reviewer chain included); grants nothing and writes no ledger row. Returns `ok: true` with the `proof` on success, otherwise `reasons` (`review-verdict-block-missing`, `review-sha-mismatch`, `approval-missing`, `handoff-sha-mismatch`, `expected-sha-invalid`, `approval-reviewer-not-in-chain`, `approval-reviewer-disabled`, `review-reviewer-not-in-chain`, `review-reviewer-mismatch`, …) plus a `next` hint |
+| `relay_handoff_check` | `{handoff, sha256?, approval_suffix?, rrule?}` | Read-only pre-flight before scheduling: reuses `src/handoff-gate.js` and the bootstrap gate's own rules to check that the handoff, approval record and reviewer receipt bind (reviewer chain included); grants nothing and writes no ledger row. With `rrule` it also prechecks DSH grammar, DTSTART year/past occurrence, COUNT/UNTIL exhaustion and DST gaps. Returns `gate_ok` (approval gate result), `rrule_check`, `suggested_rrule` (host `now+2min`, TZID or UTC `Z` fallback) and `ok = gate_ok && rrule_check.ok`; **`ok: false` can coexist with `status: 'grant'`/`proof`** (gate passed, rrule failed — check `gate_ok`; do not schedule). `proof` when the gate passes, or gate `reasons` (`review-verdict-block-missing`, `review-sha-mismatch`, `approval-missing`, `handoff-sha-mismatch`, `expected-sha-invalid`, `approval-reviewer-not-in-chain`, …) plus a `next` hint |
 | `relay_lead` | `{probe?}` | Read-only view of the lead strategy, candidates (with catalog facts), the candidate it would pick now, whether the current session route is allowed, and the worker role; `probe: true` refreshes the catalog cache first |
 | `relay_worker` | `{action: list\|pick}` | Read-only probe of the worker candidates; `pick` returns the first catalog-visible account whose effort is supported, and **never** creates a subagent |
 

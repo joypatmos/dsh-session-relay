@@ -454,7 +454,7 @@ export function buildRelayDueMessage({ pressure, thresholds, policyPath, reviewe
     + '1) 停止新增写入/付费调用/新批次，把当前步骤收到安全点；\n'
     + draft
     + validate
-    + '4) approve 后先调 relay_handoff_check 预检（必须 ok=true），再用 schedule_create(target=new_once, +1min) 自动开启下一会话（不得要求用户手动新建/开启会话）；\n'
+    + '4) approve 后先调 relay_handoff_check 预检（必须 ok=true；可传 rrule 让其预检 DTSTART），再用 schedule_create(target=new_once) 自动开启下一会话（+1min 政策，默认实现为 suggested_rrule 的 now+2min）——DTSTART 优先原样复制 suggested_rrule；仅当无法调用预检工具时用 `date \'+%Y%m%dT%H%M%S\'` 程序生成并核对年份=当前年份；被拒 not_future 只代表规则没有未来出现（先查年份/日期），严禁归因 TZID 形式（TZID 合法、历史 TZID 任务全部正常投递）；排程失败只按政策重试一次（重新预检取新的 suggested_rrule），不要自行放大余量（不得要求用户手动新建/开启会话）；\n'
     + '5) 交接完成后，若还需要用户决定下一步（例如先审阅 handoff / 暂停 / 调整范围），必须调用 ask_user_question 给出 2–4 个选项；选项里不得出现「手动新建/开启会话」；已经自动排程后不得重复排程，排程失败时选项只写「重试自动开新会话」或「暂停」；只有用户已明确停止时才直接转只读并报告 RELAY-APPROVED（旧会话只读，不再续写）。\n'
     + '复核回执末尾必须有 ```yaml 代码块（verdict: READY / p0: 0），审批记录必须带 review_file 与完整 review_sha256；'
     + '否则下一会话不会自动提权（bootstrap 审批门禁会拒绝并说明原因）。\n'
@@ -588,7 +588,7 @@ export function buildDecisionRuleMessage({ turn, id, compaction = null, compacti
     + '1) 凡需要用户拍板的事项（方案取舍、范围/预算/权限、发布/删除/覆盖等不可逆动作、是否继续），必须调用 ask_user_question 给出 2–4 个明确、互斥、可执行的选项，标明推荐项与后果；不得把选项写在正文里然后结束回合。\n'
     + '2) 除用户已明确下达停止/结束指令外，不得停在「只输出文本」的状态：要么用 ask_user_question 把下一步交给用户，要么在回合末明确声明「已完成，无需决策」。\n'
     + '3) 一次只问一个决策点；自己能判断的不要问。\n'
-    + '4) 接力/续作一律自动开新会话：用 schedule_create(target=new_once) 投递 bootstrap 自动开启；不得要求用户手动新建/开启会话，也不得把「手动开新会话」列为 ask_user_question 选项；自动开启失败先重试一次，仍失败才报告并给出可执行的重试参数。'
+    + '4) 接力/续作一律自动开新会话：用 schedule_create(target=new_once) 投递 bootstrap 自动开启（DTSTART 优先复制 relay_handoff_check 的 suggested_rrule；仅当无法调用预检工具时用 `date \'+%Y%m%dT%H%M%S\'` 生成（含秒）并核对年份；被拒 not_future 先查年份不归因 TZID）；不得要求用户手动新建/开启会话，也不得把「手动开新会话」列为 ask_user_question 选项；自动开启失败先重试一次，仍失败才报告并给出可执行的重试参数。'
     + (block ? '\n' : '')
     + (block
       ? `5) 禁止上下文压缩：本工作区的会话不允许压缩（${compactionEnforced ? 'DSH 的自动压缩已被插件拦截' : '插件设置已开启拦截，拦截器正在自动重接，模型不得自行触发任何压缩'}），只允许到接力线后写 handoff 交给新会话；不得用摘要、子代理代记、删减历史等方式变相压缩上下文来延长本会话。`

@@ -62,6 +62,7 @@ import {
 } from './src/protocol.js'
 import { RouteDirectory, enabledRoutes, normalizeRoutes, priorityOf, routeMatches, selectableRoutes } from './src/lead.js'
 import { ReviewerDirectory } from './src/reviewers.js'
+import { precheckRRule, suggestRRule } from './src/rrule-precheck.js'
 import { SESSIONS_LIMIT, StatsStore, packMetaList, rangeStart } from './src/stats.js'
 import { UpdateCheckError, createUpdateChecker } from './src/update-check.js'
 import { WorkspaceMatcher, createdAtOf, isSubagentHeader, pathWithin } from './src/workspaces.js'
@@ -69,7 +70,7 @@ import { WorkspaceMatcher, createdAtOf, isSubagentHeader, pathWithin } from './s
 export const name = 'session-relay'
 export const inject = ['tools', 'tokenMeter', 'llm']
 /** Keep in sync with package.json (the packaging test asserts it). */
-export const version = '0.7.8'
+export const version = '0.7.9'
 export const REPOSITORY_URL = 'https://github.com/joypatmos/dsh-session-relay'
 export const START_DELAY_MS = 30_000
 /** Wait past a window's stated reset before resuming on it (clock skew, propagation). */
@@ -3271,7 +3272,8 @@ export function mount(ctx, config, options = {}) {
       description:
         'Read-only dry-run pre-flight check of a handoff document, its approval record, and the bound reviewer receipt against the matched workspace root. '
         + 'Uses the exact same binding rules as the bootstrap approval gate without granting full access, relaxing gate semantics, or writing any file/ledger entry. '
-        + 'Call this after approve and before schedule_create(target=new_once, +1min) to verify ok=true.',
+        + 'Call this after approve and before schedule_create(target=new_once) to verify ok=true (+1min policy, default implementation is suggested_rrule at now+2min).'
+        + " Prechecks the planned rrule's DTSTART and returns a ready-to-copy suggested_rrule (local TZID or UTC Z fallback) computed from the host clock; if writing DTSTART via date, use date '+%Y%m%dT%H%M%S' (seconds required).",
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -3280,6 +3282,7 @@ export function mount(ctx, config, options = {}) {
           handoff: { type: 'string', description: 'Workspace-relative path to the handoff document.' },
           sha256: { type: 'string', description: 'Optional expected 64-hex sha256 of the handoff document.' },
           approval_suffix: { type: 'string', description: 'Optional approval file suffix (defaults to policy.approvalSuffix).' },
+          rrule: { type: 'string', description: 'Optional two-line rrule (DTSTART + RRULE) planned for schedule_create; prechecks DTSTART syntax (DSH 6-digit time, IANA TZID, DST gaps), year mismatch and past occurrence, plus non-BY* COUNT/UNTIL exhaustion (BY* recurrence/exhaustion is left to DSH).' },
         },
       },
       output: { schema: OPEN_OUTPUT, render: okRender },
@@ -3301,9 +3304,18 @@ export function mount(ctx, config, options = {}) {
             : cfg.policy.approvalSuffix,
           reviewers: cfg.reviewers,
         })
+        const nowMs = Date.now()
+        const rrule_check = precheckRRule(input.rrule, { nowMs })
+        const suggested_rrule = suggestRRule({ nowMs })
+        const gate_ok = result.ok
         let next
-        if (result.ok) {
-          next = '预检通过：审批记录、handoff 与复核回执相互匹配，可以 schedule_create(target=new_once, +1min)。'
+        if (gate_ok) {
+          if (rrule_check.ok) {
+            next = '预检通过：审批记录、handoff 与复核回执相互匹配。排程请原样复制 suggested_rrule（host 时钟生成，+1min 政策的安全实现 now+2min；本地时区 TZID 或回退 UTC Z，年份已核对）；若自写 DTSTART，用 `date \'+%Y%m%dT%H%M%S\'` 程序生成（含秒）并核对年份=当前年份。被 schedule_create 拒 `not_future` 只代表规则没有未来出现（先查年份/日期），严禁归因 TZID 形式——TZID 合法、历史 TZID 任务全部正常投递。'
+          } else {
+            const details = (rrule_check.reasons ?? []).map(item => item.message).join('；')
+            next = `审批门禁通过，但 rrule 预检未过：${details}。改用 suggested_rrule 原样排程，或修正后重新预检。`
+          }
         } else {
           const chainCodeOrder = ['approval-reviewer-not-in-chain', 'approval-reviewer-disabled', 'review-reviewer-not-in-chain', 'review-reviewer-mismatch']
           const chainCode = chainCodeOrder.find(code => result.reasons.some(reason => reason.code === code))
@@ -3331,7 +3343,7 @@ export function mount(ctx, config, options = {}) {
             next = '按 reasons 修复后重新 approve，再预检。'
           }
         }
-        return { ...result, next }
+        return { ...result, ok: gate_ok && rrule_check.ok, gate_ok, rrule_check, suggested_rrule, next }
       },
     })
   }
